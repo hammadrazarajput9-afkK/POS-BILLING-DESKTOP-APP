@@ -44,6 +44,14 @@ import { smartMatch } from '../utils/smartSearch';
 import { cleanWhatsAppPhone, formatLedgerTimestamp, getInitials } from '../utils/ledgerFormatters';
 import { buildMergedContactDirectory } from '../utils/phoneContacts';
 import { PhoneContactInput, useSavedPhoneContacts } from './PhoneContactInput';
+import {
+  buildCustomerSalesPool,
+  classifyLedgerEntryOrigin,
+  findLinkedSaleForTx,
+  getDisplayLedgerNote,
+  isExplicitReturnTransaction,
+  phonesMatch,
+} from '../utils/ledgerSalesMatcher';
 
 export interface CustomerAccountUpdatePayload {
   id: string;
@@ -76,6 +84,8 @@ interface CustomerAccountModalProps {
   sales?: SaleRecord[];
   salesReturns?: SalesReturnRecord[];
   isAdmin?: boolean;
+  canManageEntries?: boolean;
+  canEditDeleteEntries?: boolean;
   onAddTransaction: (
     customerId: string,
     type: 'credit' | 'payment',
@@ -115,6 +125,8 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   sales = [],
   salesReturns = [],
   isAdmin = true,
+  canManageEntries = true,
+  canEditDeleteEntries = isAdmin,
   onAddTransaction,
   onEditTransaction,
   onUpdateCustomer,
@@ -274,71 +286,6 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     [history]
   );
 
-  const findLinkedSaleForTx = (
-    tx: KhataCustomer['history'][number],
-    customerPool: SaleRecord[],
-    allSalesPool: SaleRecord[]
-  ): SaleRecord | undefined => {
-    if (tx.originalInvNo) {
-      const targetOrig = tx.originalInvNo.trim().toLowerCase();
-      const byOrig =
-        customerPool.find(s => s.invNo.trim().toLowerCase() === targetOrig) ||
-        allSalesPool.find(s => s.invNo.trim().toLowerCase() === targetOrig);
-      if (byOrig) return byOrig;
-    }
-    const noteStr = tx.note || '';
-    const invMatch =
-      noteStr.match(/(INV-[A-Z0-9-]+)/i) ||
-      noteStr.match(/Invoice\s*#?\s*([A-Z0-9-]+)/i) ||
-      noteStr.match(/#([A-Z0-9-]{4,})/i);
-    if (invMatch && invMatch[1]) {
-      const targetInv = invMatch[1].trim().toLowerCase();
-      const byInv =
-        customerPool.find(s => s.invNo.trim().toLowerCase() === targetInv) ||
-        allSalesPool.find(s => s.invNo.trim().toLowerCase() === targetInv);
-      if (byInv) return byInv;
-    }
-    if (tx.type === 'credit' && tx.entrySource !== 'manual') {
-      const txTime = new Date(tx.date).getTime();
-      const txDay = tx.date ? tx.date.substring(0, 10) : '';
-      const candidates = customerPool.filter(s => {
-        if (s.status === 'CANCELLED') return false;
-        if (s.invoiceType !== 'credit' || (s.amountDue || 0) <= 0) return false;
-        const diffMs = Math.abs(new Date(s.date).getTime() - txTime);
-        const sameDay = txDay && s.date && s.date.substring(0, 10) === txDay;
-        const dueMatches = Math.abs((s.amountDue || 0) - tx.amount) < 1;
-        return (diffMs <= 5 * 60 * 1000 || sameDay) && dueMatches;
-      });
-      if (candidates.length > 0) {
-        candidates.sort(
-          (a, b) =>
-            Math.abs(new Date(a.date).getTime() - txTime) -
-            Math.abs(new Date(b.date).getTime() - txTime)
-        );
-        return candidates[0];
-      }
-    }
-    return undefined;
-  };
-
-  const getDisplayTransactionNote = (
-    tx: KhataCustomer['history'][number],
-    linkedSale?: SaleRecord
-  ): string => {
-    const note = tx.note || '';
-    if (linkedSale && linkedSale.items && linkedSale.items.length > 0) {
-      return linkedSale.items
-        .map(it => `${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} x${it.qty}`)
-        .join(', ');
-    }
-    if (note.includes('Invoice #') || note.includes('INV-')) {
-      const cleaned = note.replace(/Invoice\s*#?[A-Z0-9-]+(\s*\(\d+\s*items\))?/gi, '').trim();
-      if (cleaned) return cleaned;
-      return tx.type === 'credit' ? 'Credit Transaction' : 'Payment Received';
-    }
-    return note;
-  };
-
   const findLinkedReturnForTx = (
     tx: KhataCustomer['history'][number],
     pool: SalesReturnRecord[]
@@ -359,27 +306,19 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     return undefined;
   };
 
-  const customerSalesPool = useMemo(() => {
-    if (!customer) return [];
-    const normPhone = customer.phone.replace(/[^0-9]/g, '');
-    const normName = customer.name.trim().toLowerCase();
-    return sales.filter(s => {
-      if (s.khataCustomerId && s.khataCustomerId === customer.id) return true;
-      const sPhone = (s.custPhone || '').replace(/[^0-9]/g, '');
-      if (normPhone.length >= 7 && sPhone && sPhone === normPhone) return true;
-      if (normName && s.custName.trim().toLowerCase() === normName) return true;
-      return false;
-    });
-  }, [customer, sales]);
+  const customerSalesPool = useMemo(
+    () => buildCustomerSalesPool(customer, sales),
+    [customer, sales]
+  );
 
   const customerSalesReturns = useMemo(() => {
     if (!customer) return salesReturns;
-    const normPhone = customer.phone.replace(/[^0-9]/g, '');
-    const normName = customer.name.trim().toLowerCase();
+    const normName = (customer.name || '').trim().toLowerCase();
     const matched = salesReturns.filter(r => {
       if (r.khataCustomerId && r.khataCustomerId === customer.id) return true;
-      const rPhone = (r.customerPhone || '').replace(/[^0-9]/g, '');
-      if (normPhone.length >= 7 && rPhone && rPhone === normPhone) return true;
+      if (phonesMatch(r.customerPhone, customer.phone) || phonesMatch(r.customerPhone, customer.phone2)) {
+        return true;
+      }
       if (normName && (r.customerName || '').trim().toLowerCase() === normName) return true;
       return customerSalesPool.some(s => s.invNo === r.originalInvNo);
     });
@@ -446,23 +385,11 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         running -= tx.amount;
       }
       const linkedReturn = findLinkedReturnForTx(tx, customerSalesReturns);
-      const isSalesReturn =
-        tx.entrySource === 'return' ||
-        tx.type === 'debit' ||
-        Boolean(tx.returnNo) ||
-        Boolean(linkedReturn) ||
-        (tx.note || '').toLowerCase().includes('sales return');
+      const isSalesReturn = isExplicitReturnTransaction(tx, linkedReturn);
       const linkedSale = isSalesReturn
         ? undefined
         : findLinkedSaleForTx(tx, customerSalesPool, sales);
-      const entryOrigin: 'cart' | 'return' | 'manual' = isSalesReturn
-        ? 'return'
-        : tx.entrySource === 'cart' ||
-          Boolean(linkedSale) ||
-          Boolean(tx.originalInvNo) ||
-          /(INV-[A-Z0-9-]+|Invoice\s*#)/i.test(tx.note || '')
-        ? 'cart'
-        : 'manual';
+      const entryOrigin = classifyLedgerEntryOrigin(tx, linkedSale, linkedReturn);
       const rowKey = tx.id || `legacy-${tx.date}-${tx.amount}-${idx}`;
       return {
         ...tx,
@@ -517,20 +444,10 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   );
 
   const customerSales = useMemo(() => {
-    if (!customer) return [];
-    const normPhone = customer.phone.replace(/[^0-9]/g, '');
-    const normName = customer.name.trim().toLowerCase();
-    return sales
-      .filter(s => {
-        if (s.status === 'CANCELLED') return false;
-        if (s.khataCustomerId && s.khataCustomerId === customer.id) return true;
-        const sPhone = (s.custPhone || '').replace(/[^0-9]/g, '');
-        if (normPhone.length >= 7 && sPhone && sPhone === normPhone) return true;
-        if (normName && s.custName.trim().toLowerCase() === normName) return true;
-        return false;
-      })
+    return customerSalesPool
+      .filter(s => s.status !== 'CANCELLED')
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [customer, sales]);
+  }, [customerSalesPool]);
 
   const dueStatus = useMemo(() => {
     if (!customer?.dueDate || customer.balance <= 0) return null;
@@ -629,7 +546,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
       const tableRows = runningLedger.map(tx => [
         new Date(tx.date).toLocaleDateString(),
-        tx.note || (tx.type === 'credit' ? 'You Gave' : 'You Got'),
+        getDisplayLedgerNote(tx, tx.linkedSale) || (tx.type === 'credit' ? 'You Gave' : 'You Got'),
         tx.type === 'credit' ? `${currency} ${tx.amount.toLocaleString()}` : '-',
         tx.type !== 'credit' ? `${currency} ${tx.amount.toLocaleString()}` : '-',
         `${currency} ${tx.runningBalance.toLocaleString()}`,
@@ -670,7 +587,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         tx => `
         <tr>
           <td style="padding:8px;border-bottom:1px solid #eee;">${formatLedgerTimestamp(tx.date)}</td>
-          <td style="padding:8px;border-bottom:1px solid #eee;">${tx.note || '-'}</td>
+          <td style="padding:8px;border-bottom:1px solid #eee;">${getDisplayLedgerNote(tx, tx.linkedSale) || '-'}</td>
           <td style="padding:8px;border-bottom:1px solid #eee;text-align:right;color:#dc2626;font-weight:700;">
             ${tx.type === 'credit' ? tx.amount.toLocaleString() : ''}
           </td>
@@ -895,9 +812,9 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     const sale = selectedEntry.linkedSale;
     const retRecord = selectedEntry.linkedReturn;
     const canEditInCart = Boolean(
-      entryOrigin === 'cart' && sale && sale.status !== 'CANCELLED' && onEditSale
+      canManageEntries && entryOrigin === 'cart' && sale && sale.status !== 'CANCELLED' && onEditSale
     );
-    const canEditManually = Boolean(isAdmin && onEditTransaction);
+    const canEditManually = Boolean(canEditDeleteEntries && onEditTransaction);
     const returnedSummaryItems =
       selectedEntry.returnedItemsSummary && selectedEntry.returnedItemsSummary.length > 0
         ? selectedEntry.returnedItemsSummary
@@ -950,7 +867,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
               </div>
             </div>
 
-            {isAdmin && onEditTransaction && !isReturn && (
+            {canEditDeleteEntries && onEditTransaction && !isReturn && (
               <button
                 type="button"
                 onClick={handleFlipEntryDirection}
@@ -1083,7 +1000,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                 <div>
                   <span className="block text-[11px] font-semibold text-slate-400">Details</span>
                   <p className="text-sm font-bold text-slate-900 break-words">
-                    {selectedEntry.note || (isGave ? 'Credit Entry' : 'Payment Received')}
+                    {getDisplayLedgerNote(selectedEntry, sale) || (isGave ? 'Credit Entry' : 'Payment Received')}
                   </p>
                 </div>
 
@@ -1302,7 +1219,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
             </div>
 
             {/* Delete Entry Card */}
-            {isAdmin && onDeleteTransaction && (
+            {canEditDeleteEntries && onDeleteTransaction && (
               <div className="bg-white rounded-2xl border border-slate-200/90 overflow-hidden shadow-2xs">
                 {confirmDeleteTxId === selectedEntry.id ? (
                   <div className="p-3.5 flex items-center justify-between gap-2 bg-rose-50/60">
@@ -2124,7 +2041,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                     </span>
                     <div className="flex items-center gap-1 min-w-0">
                       <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                        {getDisplayTransactionNote(tx, tx.linkedSale) || (isGave ? 'Credit Added' : 'Cash Received')}
+                        {getDisplayLedgerNote(tx, tx.linkedSale) || (isGave ? 'Credit Added' : 'Cash Received')}
                       </span>
                       {tx.receiptImage && (
                         <ImageIcon className="w-3 h-3 text-emerald-600 shrink-0" />
@@ -2159,22 +2076,24 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         </div>
 
         {/* Floating Bottom Action Pills: YOU GAVE Rs | YOU GOT Rs (Transparent background — no white blur) */}
-        <div className="pointer-events-none absolute bottom-0 left-0 right-0 z-20 px-3 sm:px-5 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-2 grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            onClick={() => setCalculatorConfig({ type: 'credit' })}
-            className="pointer-events-auto h-11 rounded-full bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm tracking-wide shadow-lg shadow-rose-600/35 flex items-center justify-center transition active:scale-95 cursor-pointer"
-          >
-            YOU GAVE {currency}
-          </button>
-          <button
-            type="button"
-            onClick={() => setCalculatorConfig({ type: 'payment' })}
-            className="pointer-events-auto h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm tracking-wide shadow-lg shadow-emerald-600/35 flex items-center justify-center transition active:scale-95 cursor-pointer"
-          >
-            YOU GOT {currency}
-          </button>
-        </div>
+        {canManageEntries && (
+          <div className="pointer-events-none absolute bottom-0 left-0 right-0 z-20 px-3 sm:px-5 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-2 grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setCalculatorConfig({ type: 'credit' })}
+              className="pointer-events-auto h-11 rounded-full bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm tracking-wide shadow-lg shadow-rose-600/35 flex items-center justify-center transition active:scale-95 cursor-pointer"
+            >
+              YOU GAVE {currency}
+            </button>
+            <button
+              type="button"
+              onClick={() => setCalculatorConfig({ type: 'payment' })}
+              className="pointer-events-auto h-11 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm tracking-wide shadow-lg shadow-emerald-600/35 flex items-center justify-center transition active:scale-95 cursor-pointer"
+            >
+              YOU GOT {currency}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Quick Set Due Date Modal */}

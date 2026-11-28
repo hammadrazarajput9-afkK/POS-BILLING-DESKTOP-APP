@@ -8,7 +8,8 @@ import {
   Calculator,
   LayoutDashboard
 } from 'lucide-react';
-import { UserRole } from '../types';
+import { UserRole, RolePermissions } from '../types';
+import { getEffectiveRolePermissions } from '../utils/permissions';
 
 interface BottomNavigationProps {
   activeTab: string;
@@ -16,6 +17,7 @@ interface BottomNavigationProps {
   onOpenMenu: () => void;
   currentRole?: UserRole;
   cartItemCount?: number;
+  permissions?: RolePermissions;
 }
 
 export const BottomNavigation: React.FC<BottomNavigationProps> = ({
@@ -24,36 +26,49 @@ export const BottomNavigation: React.FC<BottomNavigationProps> = ({
   onOpenMenu,
   currentRole = 'admin',
   cartItemCount = 0,
+  permissions,
 }) => {
-  const isSalesman = currentRole === 'salesman';
+  const effectivePerms = permissions || getEffectiveRolePermissions(currentRole);
 
   const navButtons = [
-    ...(isSalesman
-      ? []
-      : [
+    ...(effectivePerms.canViewDashboard
+      ? [
           {
             id: 'dashboard',
             label: 'Dashboard',
             icon: LayoutDashboard,
           },
-        ]),
-    {
-      id: 'pos',
-      label: 'POS Sale',
-      icon: ShoppingCart,
-      badge: cartItemCount > 0 ? cartItemCount : undefined,
-    },
-    {
-      id: 'inventory',
-      label: 'Inventory',
-      icon: Boxes,
-    },
-    {
-      id: 'khata',
-      label: 'Khata',
-      icon: BookOpen,
-    },
-    ...(isSalesman
+        ]
+      : []),
+    ...(effectivePerms.canCreateSale
+      ? [
+          {
+            id: 'pos',
+            label: 'POS Sale',
+            icon: ShoppingCart,
+            badge: cartItemCount > 0 ? cartItemCount : undefined,
+          },
+        ]
+      : []),
+    ...(effectivePerms.canViewInventory
+      ? [
+          {
+            id: 'inventory',
+            label: 'Inventory',
+            icon: Boxes,
+          },
+        ]
+      : []),
+    ...(effectivePerms.canManageKhata
+      ? [
+          {
+            id: 'khata',
+            label: 'Khata',
+            icon: BookOpen,
+          },
+        ]
+      : []),
+    ...(!effectivePerms.canViewDashboard && effectivePerms.canManageExpenses
       ? [
           {
             id: 'expenses',

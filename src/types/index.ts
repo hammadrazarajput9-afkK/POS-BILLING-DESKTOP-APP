@@ -430,6 +430,35 @@ export interface ShopSettings {
   loginPageName?: string;
   loginPageLogo?: string;
   showDashboardGraph?: boolean;
+  salesmanPermissions?: Partial<RolePermissions>;
+}
+
+export interface RolePermissions {
+  canCreateSale: boolean;
+  canProcessReturns: boolean;
+  canDeleteSale: boolean;
+  canViewInventory: boolean;
+  canEditInventory: boolean;
+  canDeleteInventory: boolean;
+  canManagePurchases: boolean;
+  canViewSupplierFinancials: boolean;
+  canSettleSupplierPayments: boolean;
+  canEditPurchaseMultipleTimes: boolean;
+  canReversePurchase: boolean;
+  canDeletePurchase: boolean;
+  canViewCostAndProfit: boolean;
+  canManageKhata: boolean;
+  canDeleteKhata: boolean;
+  canManageExpenses: boolean;
+  canDeleteExpenses: boolean;
+  canManageDailyClosing: boolean;
+  canDeleteDailyClosing: boolean;
+  canViewDashboard: boolean;
+  canViewReports: boolean;
+  canChangeSettings: boolean;
+  canRestoreBackup: boolean;
+  canExportBackup: boolean;
+  canViewAuditLogs: boolean;
 }
 
 export interface DeletedTombstone {

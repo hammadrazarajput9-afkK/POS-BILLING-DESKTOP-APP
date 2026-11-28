@@ -43,6 +43,7 @@ interface SupplierAccountModalProps {
   onClose: () => void;
   currency: string;
   isAdmin: boolean;
+  permissions?: import('../types').RolePermissions;
   canSalesmanEditPurchase: (p: SupplierPurchase) => boolean;
   onAddInwardForSupplier: (partyName: string, partyPhone?: string) => void;
   onViewBill: (p: SupplierPurchase) => void;
@@ -69,6 +70,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
   onClose,
   currency,
   isAdmin,
+  permissions,
   canSalesmanEditPurchase,
   onAddInwardForSupplier,
   onViewBill,
@@ -80,6 +82,10 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
   onZoomImage,
   onSettlePurchaseDue,
 }) => {
+  const canViewSupplierMoney = permissions?.canViewSupplierFinancials ?? isAdmin;
+  const canSettleSupplier = permissions?.canSettleSupplierPayments ?? isAdmin;
+  const canEditMultiple = permissions?.canEditPurchaseMultipleTimes ?? isAdmin;
+  const canReverse = permissions?.canReversePurchase ?? isAdmin;
   const [activeTab, setActiveTab] = useState<AccountSubTab>('bills');
   const [searchQuery, setSearchQuery] = useState('');
   const [billStatusFilter, setBillStatusFilter] = useState<BillFilterStatus>('ALL');
@@ -278,7 +284,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {isAdmin && account.partyPhone && (
+            {canViewSupplierMoney && account.partyPhone && (
               <a
                 href={`tel:${account.partyPhone.replace(/[^0-9+]/g, '')}`}
                 className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center transition"
@@ -311,7 +317,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                     >
                       <Plus className="w-4 h-4 text-blue-600" /> Add Stock Inward
                     </button>
-                    {isAdmin && account.totalDue > 0 && onSettlePurchaseDue && (
+                    {canSettleSupplier && account.totalDue > 0 && onSettlePurchaseDue && (
                       <button
                         type="button"
                         onClick={() => {
@@ -323,7 +329,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                         <CreditCard className="w-4 h-4 text-rose-600" /> Pay Supplier Due
                       </button>
                     )}
-                    {isAdmin && cleanPhoneForWhatsApp && (
+                    {canViewSupplierMoney && cleanPhoneForWhatsApp && (
                       <a
                         href={`https://wa.me/${cleanPhoneForWhatsApp}`}
                         target="_blank"
@@ -345,7 +351,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
       {/* Overlapping White Balance Card */}
       <div className="-mt-8 px-3 sm:px-5 shrink-0 relative z-10">
         <div className="max-w-5xl mx-auto bg-white rounded-2xl border border-slate-200/90 shadow-sm overflow-hidden">
-          {isAdmin ? (
+          {canViewSupplierMoney ? (
             <div className="px-4 py-3 flex items-center justify-between gap-2 border-b border-slate-100">
               <div className="min-w-0">
                 <p className="text-xs font-bold text-slate-700">
@@ -385,7 +391,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
           )}
 
           {/* Action Icon Strip */}
-          <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-2'} divide-x divide-slate-100 py-2`}>
+          <div className={`grid ${1 + (canSettleSupplier ? 1 : 0) + (canViewSupplierMoney ? 2 : 1) === 4 ? 'grid-cols-4' : 1 + (canSettleSupplier ? 1 : 0) + (canViewSupplierMoney ? 2 : 1) === 3 ? 'grid-cols-3' : 'grid-cols-2'} divide-x divide-slate-100 py-2`}>
             <button
               type="button"
               onClick={() => onAddInwardForSupplier(account.partyName, account.partyPhone)}
@@ -395,7 +401,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
               <span className="text-[11px] font-bold text-slate-700">New Inward</span>
             </button>
 
-            {isAdmin && (
+            {canSettleSupplier && (
               <button
                 type="button"
                 onClick={() => {
@@ -411,7 +417,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
               </button>
             )}
 
-            {isAdmin && (
+            {canViewSupplierMoney && (
               <a
                 href={cleanPhoneForWhatsApp ? `https://wa.me/${cleanPhoneForWhatsApp}` : '#'}
                 target={cleanPhoneForWhatsApp ? '_blank' : undefined}
@@ -428,7 +434,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
               </a>
             )}
 
-            {isAdmin ? (
+            {canViewSupplierMoney ? (
               <a
                 href={account.partyPhone ? `tel:${account.partyPhone.replace(/[^0-9+]/g, '')}` : '#'}
                 onClick={e => {
@@ -490,7 +496,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
 
             {activeTab === 'bills' && (
               <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-[11px] font-bold overflow-x-auto no-scrollbar shrink-0">
-                {(isAdmin
+                {(canViewSupplierMoney
                   ? (['ALL', 'ACTIVE', 'DUE', 'PAID', 'REVERSED'] as const)
                   : (['ALL', 'ACTIVE', 'REVERSED'] as const)
                 ).map(f => (
@@ -546,7 +552,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
         <div className="px-3 sm:px-5 pb-1 shrink-0">
           <div className="max-w-5xl mx-auto grid grid-cols-12 text-[10px] font-bold uppercase tracking-wider text-slate-400 px-3">
             <div className="col-span-6">Bill &amp; Items</div>
-            {isAdmin ? (
+            {canViewSupplierMoney ? (
               <>
                 <div className="col-span-3 text-right">Paid</div>
                 <div className="col-span-3 text-right">Bill / Due</div>
@@ -576,9 +582,9 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                   const isReversed = p.status === 'REVERSED';
                   const isFullyPaid = (p.balanceDue || 0) <= 0;
                   const totalUnits = (p.items || []).reduce((sum, i) => sum + (i.qty || 0), 0);
-                  const salesmanCanEdit = !isAdmin && canSalesmanEditPurchase(p);
+                  const salesmanCanEdit = !canEditMultiple && canSalesmanEditPurchase(p);
                   const salesmanAlreadyEdited =
-                    !isAdmin &&
+                    !canEditMultiple &&
                     !isReversed &&
                     p.createdByRole === 'salesman' &&
                     (p.salesmanEditCount || 0) >= 1;
@@ -669,7 +675,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                         </div>
 
                         {/* 3 Metrics Mini Grid (Total, Paid, Due) */}
-                        {isAdmin && (
+                        {canViewSupplierMoney && (
                           <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-slate-100 text-center">
                             <div className="bg-slate-50/80 rounded-xl p-1.5">
                               <span className="text-[9.5px] font-bold text-slate-400 block uppercase">Bill Total</span>
@@ -717,7 +723,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                         onClick={e => e.stopPropagation()}
                       >
                         <div className="flex items-center gap-1.5">
-                          {isAdmin && !isReversed && (p.balanceDue || 0) > 0 && (
+                          {canSettleSupplier && !isReversed && (p.balanceDue || 0) > 0 && (
                             <button
                               type="button"
                               onClick={() => onPayBillDue(p)}
@@ -749,14 +755,14 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                             <span>View Bill</span>
                           </button>
 
-                          {!isReversed && (isAdmin || salesmanCanEdit) && (
+                          {!isReversed && (canEditMultiple || salesmanCanEdit) && (
                             <button
                               type="button"
                               onClick={() => onEditBill(p)}
                               className="h-7 px-2 bg-white hover:bg-slate-100 text-slate-700 font-bold rounded-lg text-[10px] inline-flex items-center gap-1 cursor-pointer active:scale-95 border border-slate-200"
                             >
                               <Edit2 className="w-3 h-3 text-indigo-600" />
-                              <span>{isAdmin ? 'Edit' : 'Edit (1x)'}</span>
+                              <span>{canEditMultiple ? 'Edit' : 'Edit (1x)'}</span>
                             </button>
                           )}
 
@@ -767,7 +773,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                             </span>
                           )}
 
-                          {isAdmin && (
+                          {canViewSupplierMoney && (
                             <button
                               type="button"
                               onClick={() => onDownloadPdf(p)}
@@ -778,7 +784,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                             </button>
                           )}
 
-                          {isAdmin && (
+                          {canViewSupplierMoney && (
                             <button
                               type="button"
                               onClick={() => onShareWhatsApp(p)}
@@ -789,7 +795,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                             </button>
                           )}
 
-                          {isAdmin && !isReversed && (
+                          {canReverse && !isReversed && (
                             <button
                               type="button"
                               onClick={() => onReverseBill(p)}
@@ -844,7 +850,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
                       <span className="text-xs font-extrabold text-blue-600 block">
                         {entry.qty} pcs
                       </span>
-                      {isAdmin && (
+                      {canViewSupplierMoney && (
                         <span className="text-[11px] font-semibold text-slate-600">
                           Cost: {currency} {entry.costPrice.toLocaleString()}
                         </span>
@@ -897,7 +903,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
             <span>ADD STOCK INWARD</span>
           </button>
 
-          {isAdmin && account.totalDue > 0 && onSettlePurchaseDue && (
+          {canSettleSupplier && account.totalDue > 0 && onSettlePurchaseDue && (
             <button
               type="button"
               onClick={handleOpenAccountSettle}
@@ -911,7 +917,7 @@ export const SupplierAccountModal: React.FC<SupplierAccountModalProps> = ({
       </div>
 
       {/* Account-Level Pay Supplier Due Modal (Distributes FIFO across oldest unpaid bills) */}
-      {isSettleAccountOpen && isAdmin && (
+      {isSettleAccountOpen && canSettleSupplier && (
         <div className="fixed inset-0 z-[55] flex items-center justify-center p-2.5 sm:p-4 glass-modal-backdrop">
           <div className="glass-modal-panel animate-modal-pop rounded-2xl max-w-md w-full p-4 sm:p-5 space-y-4 max-h-[82dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">

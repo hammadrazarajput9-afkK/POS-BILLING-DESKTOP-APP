@@ -48,11 +48,11 @@ interface PosTabProps {
   onOpenPosSettings?: () => void;
   onCompleteSale: (sale: SaleRecord) => void;
   onCompleteEditedSale?: (originalInvNo: string, updatedSale: SaleRecord) => void;
-  onOpenAddStock: () => void;
+  onOpenAddStock?: () => void;
   onOpenPdfReport?: () => void;
   onOpenSalesReturn?: (sale?: SaleRecord | null) => void;
   onViewReceipt: (sale: SaleRecord) => void;
-  onCancelSale: (invNo: string, reason: string) => void;
+  onCancelSale?: (invNo: string, reason: string) => void;
   onDeleteSale?: (invNo: string, permanent?: boolean, reason?: string) => void;
   onUpdateSale?: (sale: SaleRecord) => void;
   onUpdateOnlineAccount?: (account: OnlineAccount, silent?: boolean) => void;
@@ -371,7 +371,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     if (!deleteModalSale) return;
     if (onDeleteSale) {
       onDeleteSale(deleteModalSale.invNo, deleteMode === 'permanent', cancelReason);
-    } else {
+    } else if (onCancelSale) {
       onCancelSale(deleteModalSale.invNo, cancelReason);
     }
     setDeleteModalSale(null);
@@ -2322,13 +2322,15 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                   <div className="text-center py-12 ios-liquid-surface rounded-2xl text-xs text-slate-400 space-y-2">
                     <Package className="w-8 h-8 mx-auto text-slate-300" />
                     <p className="font-semibold text-slate-600">No matching products found</p>
-                    <button
-                      type="button"
-                      onClick={onOpenAddStock}
-                      className="mt-1.5 inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition cursor-pointer shadow-sm"
-                    >
-                      <Plus className="w-3.5 h-3.5" /> Add Product
-                    </button>
+                    {onOpenAddStock && (
+                      <button
+                        type="button"
+                        onClick={onOpenAddStock}
+                        className="mt-1.5 inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition cursor-pointer shadow-sm"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Add Product
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-3 pb-28 lg:pb-4">
@@ -2798,18 +2800,20 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() => handleOpenDeleteModal(sale)}
-                            className={`h-8 w-8 inline-flex items-center justify-center rounded-lg border transition cursor-pointer ${
-                              isCancelled
-                                ? 'bg-rose-100 hover:bg-rose-200 text-rose-800 border-rose-200'
-                                : 'bg-rose-50/90 hover:bg-rose-100 text-rose-700 border-rose-200/70'
-                            }`}
-                            title={isCancelled ? 'Delete Cancelled Invoice Permanently' : 'Delete / Void Invoice'}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {(onDeleteSale || onCancelSale) && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenDeleteModal(sale)}
+                              className={`h-8 w-8 inline-flex items-center justify-center rounded-lg border transition cursor-pointer ${
+                                isCancelled
+                                  ? 'bg-rose-100 hover:bg-rose-200 text-rose-800 border-rose-200'
+                                  : 'bg-rose-50/90 hover:bg-rose-100 text-rose-700 border-rose-200/70'
+                              }`}
+                              title={isCancelled ? 'Delete Cancelled Invoice Permanently' : 'Delete / Void Invoice'}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>

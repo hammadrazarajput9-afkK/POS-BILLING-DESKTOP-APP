@@ -70,6 +70,7 @@ interface PurchasesTabProps {
   onlineAccounts?: OnlineAccount[];
   appData?: AppData;
   isAdmin?: boolean;
+  permissions?: import('../types').RolePermissions;
   currentUserId?: string;
   currentUserName?: string;
   onSavePurchase: (
@@ -147,6 +148,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   salesReturns = [],
   appData,
   isAdmin = true,
+  permissions,
   currentUserId,
   currentUserName,
   onSavePurchase,
@@ -165,8 +167,14 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const { showToast } = useToast();
   const [isRecovering, setIsRecovering] = useState(false);
 
+  const canViewSupplierMoney = permissions?.canViewSupplierFinancials ?? isAdmin;
+  const canSettleSupplier = permissions?.canSettleSupplierPayments ?? isAdmin;
+  const canEditMultiple = permissions?.canEditPurchaseMultipleTimes ?? isAdmin;
+  const canReverse = permissions?.canReversePurchase ?? isAdmin;
+  const canSeeCost = permissions?.canViewCostAndProfit ?? isAdmin;
+
   const canSalesmanEditPurchase = (p: SupplierPurchase): boolean => {
-    if (isAdmin) return true;
+    if (canEditMultiple) return true;
     if (p.status === 'REVERSED') return false;
     if (p.createdByRole !== 'salesman') return false;
     if (p.createdByUserId && currentUserId && p.createdByUserId !== currentUserId) return false;
@@ -188,7 +196,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const [inwardTab, setInwardTab] = useState<'suppliers' | 'bills' | 'due'>('suppliers');
   const [hideAmounts, setHideAmounts] = useState(false);
   const [showFilterPanel, setShowFilterPanel] = useState(false);
-  const [sortBy, setSortBy] = useState<'due' | 'latest' | 'name'>(isAdmin ? 'due' : 'latest');
+  const [sortBy, setSortBy] = useState<'due' | 'latest' | 'name'>(canViewSupplierMoney ? 'due' : 'latest');
   const [isSearchScannerOpen, setIsSearchScannerOpen] = useState(false);
   const [isScannerModalOpen, setIsScannerModalOpen] = useState(false);
   const [scannerTarget, setScannerTarget] = useState<{ itemIdx: number; imeiIdx: number } | null>(null);
@@ -554,7 +562,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   };
 
   const openEditModal = (purchase: SupplierPurchase) => {
-    if (!isAdmin && !canSalesmanEditPurchase(purchase)) {
+    if (!canEditMultiple && !canSalesmanEditPurchase(purchase)) {
       showToast('You can only edit your own stock-inward entry once.', 'warning');
       return;
     }
@@ -1092,17 +1100,17 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       };
     });
 
-    const effectivePaymentMethod = isAdmin
+    const effectivePaymentMethod = canSettleSupplier
       ? 'Cash'
       : editingPurchaseId && originalPurchase
       ? originalPurchase.paymentMethod || 'Credit'
       : 'Credit';
-    const effectivePaidAmount = isAdmin
+    const effectivePaidAmount = canSettleSupplier
       ? calculatedPaidAmount
       : editingPurchaseId && originalPurchase
       ? originalPurchase.paidAmount || 0
       : 0;
-    const effectiveBalanceDue = isAdmin
+    const effectiveBalanceDue = canSettleSupplier
       ? balanceDue
       : Math.max(0, totalBillAmount - effectivePaidAmount);
 
@@ -1135,7 +1143,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
     onSavePurchase(newPurchaseData, autoAddToInventory);
     showToast(
-      isAdmin
+      canViewSupplierMoney
         ? `Stock inward recorded in ${newPurchaseData.partyName} account (${currency} ${totalBillAmount.toLocaleString()})`
         : `Stock inward saved in ${newPurchaseData.partyName} account!`,
       'success'
@@ -1289,12 +1297,12 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
     });
 
     return accounts.sort((a, b) => {
-      if (isAdmin && b.totalDue !== a.totalDue) {
+      if (canViewSupplierMoney && b.totalDue !== a.totalDue) {
         return b.totalDue - a.totalDue;
       }
       return new Date(b.latestDate).getTime() - new Date(a.latestDate).getTime();
     });
-  }, [purchases, isAdmin]);
+  }, [purchases, canViewSupplierMoney]);
 
   const activeSupplierAccount = useMemo(
     () => (activeSupplierKey ? supplierAccounts.find(s => s.key === activeSupplierKey) || null : null),
@@ -1309,7 +1317,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
     return supplierAccounts.filter(acc => {
       const accountMatchByHeader =
         !q ||
-        smartMatch(qLower, [acc.partyName], [isAdmin ? acc.partyPhone : '']);
+        smartMatch(qLower, [acc.partyName], [canViewSupplierMoney ? acc.partyPhone : '']);
 
       const matchingBills = acc.bills.filter(p => {
         const isReversed = p.status === 'REVERSED';
@@ -1342,14 +1350,14 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           smartMatch(
             qLower,
             [p.partyName, p.billNo, itemsText],
-            [isAdmin ? p.partyPhone : '', p.notes]
+            [canViewSupplierMoney ? p.partyPhone : '', p.notes]
           )
         );
       });
 
       return matchingBills.length > 0;
     });
-  }, [supplierAccounts, search, statusFilter, dateFilter, billNosFromImeiRecords, isAdmin]);
+  }, [supplierAccounts, search, statusFilter, dateFilter, billNosFromImeiRecords, canViewSupplierMoney]);
 
   const savedPhoneContacts = useSavedPhoneContacts();
   const inwardContacts = useMemo(
@@ -1372,10 +1380,10 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       .filter(
         s =>
           s.partyName.toLowerCase().includes(q) ||
-          (isAdmin && s.partyPhone && s.partyPhone.toLowerCase().includes(q))
+          (canViewSupplierMoney && s.partyPhone && s.partyPhone.toLowerCase().includes(q))
       )
       .slice(0, 12);
-  }, [supplierAccounts, partyName, isAdmin]);
+  }, [supplierAccounts, partyName, canViewSupplierMoney]);
 
   const matchingExtraContacts = useMemo(() => {
     const supplierNames = new Set(matchingFormSuppliers.map(s => normalizeSupplierKey(s.partyName)));
@@ -1413,12 +1421,12 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
     return [...base].sort((a, b) => {
       if (sortBy === 'name') return a.partyName.localeCompare(b.partyName);
-      if (sortBy === 'due' && isAdmin) {
+      if (sortBy === 'due' && canViewSupplierMoney) {
         if (b.totalDue !== a.totalDue) return b.totalDue - a.totalDue;
       }
       return new Date(b.latestDate).getTime() - new Date(a.latestDate).getTime();
     });
-  }, [filteredSupplierAccounts, inwardTab, sortBy, isAdmin]);
+  }, [filteredSupplierAccounts, inwardTab, sortBy, canViewSupplierMoney]);
 
   // Flat chronological bills for the "All Bills" ledger view
   const filteredAllBills = useMemo(() => {
@@ -1445,7 +1453,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           .join(' ');
         return (
           billNosFromImeiRecords.has((p.billNo || '').trim().toLowerCase()) ||
-          smartMatch(q, [p.partyName, p.billNo, itemsText], [isAdmin ? p.partyPhone : '', p.notes])
+          smartMatch(q, [p.partyName, p.billNo, itemsText], [canViewSupplierMoney ? p.partyPhone : '', p.notes])
         );
       })
       .sort(
@@ -1453,7 +1461,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           new Date(b.date).getTime() - new Date(a.date).getTime() ||
           new Date(b.updatedAt || b.date).getTime() - new Date(a.updatedAt || a.date).getTime()
       );
-  }, [purchases, search, statusFilter, dateFilter, billNosFromImeiRecords, isAdmin]);
+  }, [purchases, search, statusFilter, dateFilter, billNosFromImeiRecords, canViewSupplierMoney]);
 
   const dueSupplierCount = useMemo(
     () => supplierAccounts.filter(a => a.totalDue > 0).length,
@@ -1485,7 +1493,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
               </div>
             </div>
 
-            {isAdmin ? (
+            {canViewSupplierMoney ? (
               <button
                 type="button"
                 onClick={() => setInwardTab(prev => (prev === 'due' ? 'suppliers' : 'due'))}
@@ -1510,7 +1518,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
           {/* Row 2: Clean Underline Sub-Tabs */}
           <div className="mt-3.5 flex items-center gap-6 border-b border-white/15">
-            {(isAdmin
+            {(canViewSupplierMoney
               ? ([
                   { id: 'suppliers', label: 'Suppliers' },
                   { id: 'bills', label: 'All Bills' },
@@ -1544,7 +1552,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         {/* Overlapping Frosted Summary Card */}
         <div className="animate-card-in animate-stagger-1 -mt-8 mx-2 sm:mx-4 ios-liquid-surface rounded-2xl px-3.5 py-3 relative z-10">
           <div className="flex items-center justify-between mb-1.5">
-            {isAdmin ? (
+            {canViewSupplierMoney ? (
               <button
                 type="button"
                 onClick={() => setHideAmounts(prev => !prev)}
@@ -1569,7 +1577,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
             </button>
           </div>
 
-          {isAdmin ? (
+          {canViewSupplierMoney ? (
             <>
               <button
                 type="button"
@@ -1673,7 +1681,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           <SlidersHorizontal className="w-4 h-4" />
         </button>
 
-        {isAdmin && onOpenPdfReport && (
+        {canViewSupplierMoney && onOpenPdfReport && (
           <button
             type="button"
             onClick={onOpenPdfReport}
@@ -1693,7 +1701,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">
               Status:
             </span>
-            {(isAdmin
+            {(canViewSupplierMoney
               ? (['ALL', 'ACTIVE', 'DUE', 'PAID', 'REVERSED'] as const)
               : (['ALL', 'ACTIVE', 'REVERSED'] as const)
             ).map(tab => (
@@ -1726,7 +1734,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                 Sort:
               </span>
               {([
-                ...(isAdmin ? [{ id: 'due', label: 'Highest Due' } as const] : []),
+                ...(canViewSupplierMoney ? [{ id: 'due', label: 'Highest Due' } as const] : []),
                 { id: 'latest', label: 'Latest Inward' } as const,
                 { id: 'name', label: 'Name A–Z' } as const,
               ]).map(opt => (
@@ -1800,7 +1808,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                     <span className="font-extrabold text-xs sm:text-sm text-slate-900 truncate">
                       {m.partyName}
                     </span>
-                    {isAdmin && m.partyPhone && (
+                    {canViewSupplierMoney && m.partyPhone && (
                       <span className="text-[11px] font-medium text-slate-500 tabular-nums">
                         ({m.partyPhone})
                       </span>
@@ -1874,7 +1882,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                     </div>
                   </div>
 
-                  {isAdmin ? (
+                  {canViewSupplierMoney ? (
                     <div className="text-right shrink-0 tabular-nums">
                       <p
                         className={`text-[13px] sm:text-sm font-extrabold ${
@@ -1936,7 +1944,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       ) : (
         <div className="animate-card-in animate-stagger-2 ios-liquid-surface rounded-2xl divide-y divide-slate-200/60 overflow-hidden">
           {displayedSupplierAccounts.map(acc => {
-            const hasDue = isAdmin && acc.totalDue > 0;
+            const hasDue = canViewSupplierMoney && acc.totalDue > 0;
             const timeStr = formatLedgerTimestamp(acc.latestDate, true);
             return (
               <div
@@ -1981,7 +1989,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                     <Plus className="w-3 h-3" /> Inward
                   </button>
 
-                  {isAdmin ? (
+                  {canViewSupplierMoney ? (
                     <div className="text-right tabular-nums">
                       <p
                         className={`text-[13px] sm:text-sm font-extrabold ${
@@ -2151,10 +2159,10 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                               <p className="font-bold text-slate-900 truncate">{acc.partyName}</p>
                               <p className="text-[10px] text-slate-500 tabular-nums">
                                 {acc.activeBillsCount} bill{acc.activeBillsCount === 1 ? '' : 's'}
-                                {isAdmin && acc.partyPhone ? ` · ${acc.partyPhone}` : ''}
+                                {canViewSupplierMoney && acc.partyPhone ? ` · ${acc.partyPhone}` : ''}
                               </p>
                             </div>
-                            {isAdmin && acc.totalDue > 0 && (
+                            {canViewSupplierMoney && acc.totalDue > 0 && (
                               <span className="text-[10px] font-bold text-rose-600 shrink-0 tabular-nums">
                                 Due: {currency} {acc.totalDue.toLocaleString()}
                               </span>
@@ -2707,7 +2715,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                   </p>
                                 )}
 
-                              {isAdmin && (
+                              {canSeeCost && (
                                 <div className="flex items-center justify-end text-[11px] font-extrabold text-slate-800 tabular-nums">
                                   Subtotal: {currency} {rowTotal.toLocaleString()}
                                 </div>
@@ -2737,7 +2745,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                 />
                               </div>
 
-                              {isAdmin && (
+                              {canSeeCost && (
                                 <span className="text-xs font-extrabold text-slate-900 tabular-nums shrink-0">
                                   {currency} {rowTotal.toLocaleString()}
                                 </span>
@@ -2753,7 +2761,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
               {/* Row 3: Fluid Liquid Payment & Inventory Sync Bar */}
               <div className="ios-liquid-surface p-3 rounded-2xl border-blue-200/70 space-y-2">
-                {isAdmin && (
+                {canSettleSupplier && (
                   <div className="grid grid-cols-3 gap-2">
                     <div>
                       <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
@@ -3053,7 +3061,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                             </div>
 
                             {/* Compact Inline Pricing Strip */}
-                            {isAdmin && (
+                            {canSeeCost && (
                               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums mt-0.5">
                                 <span className="text-slate-600 font-bold">
                                   Cost: <strong className="text-slate-900">{currency} {item.costPrice.toLocaleString()}</strong>
@@ -3077,7 +3085,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                           <span className="inline-block px-2 py-0.5 rounded-lg bg-slate-100 text-slate-800 text-[11px] font-black">
                             {item.qty} {item.qty > 1 ? 'Pcs' : 'Pc'}
                           </span>
-                          {isAdmin && (
+                          {canSeeCost && (
                             <div className="text-xs font-black text-blue-700 mt-0.5">
                               {currency} {(item.costPrice * item.qty).toLocaleString()}
                             </div>
@@ -3136,7 +3144,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
               <div className="flex items-center gap-1.5 flex-wrap">
                 {selectedPurchaseForView.status !== 'REVERSED' &&
                   onUpdatePurchase &&
-                  (isAdmin || canSalesmanEditPurchase(selectedPurchaseForView)) && (
+                  (canEditMultiple || canSalesmanEditPurchase(selectedPurchaseForView)) && (
                     <button
                       type="button"
                       onClick={() => {
@@ -3147,11 +3155,11 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                       className="pointer-events-auto px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-extrabold rounded-full transition cursor-pointer flex items-center gap-1.5 active:scale-95 shadow-lg"
                     >
                       <Edit2 className="w-3.5 h-3.5" />
-                      <span>{isAdmin ? 'Edit' : 'Edit (1x)'}</span>
+                      <span>{canEditMultiple ? 'Edit' : 'Edit (1x)'}</span>
                     </button>
                   )}
 
-                {isAdmin && selectedPurchaseForView.balanceDue > 0 && selectedPurchaseForView.status !== 'REVERSED' && (
+                {canSettleSupplier && selectedPurchaseForView.balanceDue > 0 && selectedPurchaseForView.status !== 'REVERSED' && (
                   <button
                     type="button"
                     onClick={() => {
@@ -3169,7 +3177,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 flex-wrap">
-                {isAdmin && (
+                {canViewSupplierMoney && (
                   <button
                     type="button"
                     onClick={() => handleDownloadSinglePdf(selectedPurchaseForView)}
@@ -3180,7 +3188,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                   </button>
                 )}
 
-                {isAdmin && (
+                {canViewSupplierMoney && (
                   <button
                     type="button"
                     onClick={() => handleShareWhatsApp(selectedPurchaseForView)}
@@ -3191,7 +3199,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                   </button>
                 )}
 
-                {isAdmin && selectedPurchaseForView.status !== 'REVERSED' && onReversePurchase && (
+                {canReverse && selectedPurchaseForView.status !== 'REVERSED' && onReversePurchase && (
                   <button
                     type="button"
                     onClick={() => {
@@ -3552,6 +3560,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           onAddCategory={onAddCategory || (() => {})}
           onRenameCategory={onRenameCategory}
           isAdmin={isAdmin}
+          permissions={permissions}
           allowCostEntry={true}
         />
       )}
@@ -3688,6 +3697,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         onClose={() => setActiveSupplierKey(null)}
         currency={currency}
         isAdmin={isAdmin}
+        permissions={permissions}
         canSalesmanEditPurchase={canSalesmanEditPurchase}
         onAddInwardForSupplier={openAddModalForSupplier}
         onViewBill={p => setSelectedPurchaseForView(p)}

@@ -51,7 +51,7 @@
         },
         "settings": {
           "type": "object",
-          "description": "Shop customization and profile settings"
+          "description": "Shop customization, profile settings, and admin-configurable salesmanPermissions overrides"
         },
         "categories": {
           "type": "array",

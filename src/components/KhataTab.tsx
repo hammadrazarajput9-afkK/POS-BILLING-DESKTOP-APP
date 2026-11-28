@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import {
   KhataCustomer,
+  RolePermissions,
   SaleRecord,
   SalesReturnRecord,
   ShopSettings,
@@ -43,6 +44,7 @@ interface KhataTabProps {
   salesReturns?: SalesReturnRecord[];
   supplierPurchases?: SupplierPurchase[];
   isAdmin?: boolean;
+  permissions?: RolePermissions;
   onOpenAddModal: () => void;
   onOpenSettleModal: (customer: KhataCustomer) => void;
   onDeleteCustomer: (id: string) => void;
@@ -117,6 +119,7 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
   salesReturns = [],
   supplierPurchases = [],
   isAdmin = true,
+  permissions,
   onOpenAddModal,
   onDeleteCustomer,
   onAddTransaction,
@@ -133,6 +136,8 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
 }) => {
   const { showToast } = useToast();
   const currency = settings.currency || 'Rs';
+  const canManageKhata = permissions ? permissions.canManageKhata : true;
+  const canEditDeleteKhata = permissions ? permissions.canDeleteKhata : isAdmin;
 
   const [partyTab, setPartyTab] = useState<PartySubTab>('customers');
   const [search, setSearch] = useState('');
@@ -521,7 +526,7 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
                         <Navigation className="w-3.5 h-3.5" />
                       </a>
                     )}
-                    {isAdmin && (
+                    {canEditDeleteKhata && (
                       <button
                         type="button"
                         onClick={() => setCustomerToDelete(cust)}
@@ -552,10 +557,14 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
             sales={sales}
             salesReturns={salesReturns}
             isAdmin={isAdmin}
+            canManageEntries={canManageKhata}
+            canEditDeleteEntries={canEditDeleteKhata}
             onAddTransaction={onAddTransaction}
             onEditTransaction={onEditTransaction}
             onUpdateCustomer={onUpdateCustomer}
             onDeleteTransaction={onDeleteTransaction}
+            onViewReceipt={onViewReceipt}
+            onEditSale={onEditSale}
             initialTxId={initialEntryTxId}
             onClearInitialTxId={() => setInitialEntryTxId(null)}
           />
@@ -959,7 +968,7 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
                         <MessageSquare className="w-3.5 h-3.5" />
                       </a>
                     )}
-                    {isAdmin && (
+                    {canEditDeleteKhata && (
                       <button
                         type="button"
                         onClick={() => setCustomerToDelete(cust)}
@@ -1006,7 +1015,7 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
           <Building2 className="w-4 h-4" />
           <span>STOCK INWARD</span>
         </button>
-      ) : (
+      ) : canManageKhata ? (
         <button
           type="button"
           onClick={onOpenAddModal}
@@ -1015,7 +1024,7 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
           <UserPlus className="w-4 h-4" />
           <span>ADD CUSTOMER</span>
         </button>
-      )}
+      ) : null}
 
       {/* Fullscreen Customer Ledger Modal */}
       {currentActiveCustomer && (
@@ -1031,6 +1040,8 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
           sales={sales}
           salesReturns={salesReturns}
           isAdmin={isAdmin}
+          canManageEntries={canManageKhata}
+          canEditDeleteEntries={canEditDeleteKhata}
           onAddTransaction={onAddTransaction}
           onEditTransaction={onEditTransaction}
           onUpdateCustomer={onUpdateCustomer}

@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { ShopSettings, AppData, AppTheme, UserAccount, DailyBackupSnapshot } from '../types';
+import { ShopSettings, AppData, AppTheme, UserAccount, DailyBackupSnapshot, RolePermissions } from '../types';
 import {
   X,
   Settings as SettingsIcon,
@@ -11,7 +11,6 @@ import {
   Camera,
   Trash2,
   ShieldCheck,
-  FileText,
   AlertTriangle,
   Users,
   UserPlus,
@@ -20,11 +19,13 @@ import {
   Receipt,
   Key,
   RefreshCw,
-  QrCode,
   Clock,
   RotateCcw,
   Database,
   BarChart3,
+  ArrowLeft,
+  Sliders,
+  Shield,
 } from 'lucide-react';
 import { useToast } from './Toast';
 import {
@@ -40,16 +41,24 @@ import {
 import { firebaseConfig } from '../utils/firebase';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { TotpSetupModal } from './TotpSetupModal';
+import {
+  ROLE_PERMISSIONS,
+  SALESMAN_PERMISSION_GROUPS,
+  getEffectiveRolePermissions,
+} from '../utils/permissions';
 
 export interface SettingsProps {
-  isOpen: boolean;
+  isOpen?: boolean;
+  isFullScreenPage?: boolean;
   onClose: () => void;
+  onBackToHome?: () => void;
   settings: ShopSettings;
   onSaveSettings: (settings: ShopSettings) => void;
   fullData: AppData;
   onReplaceData: (data: AppData) => void;
   onUpdateUsers?: (users: UserAccount[]) => void;
   onRecoverMissingData?: () => Promise<number>;
+  permissions?: RolePermissions;
 }
 
 const THEME_OPTIONS: { id: AppTheme; label: string; accent: string; border: string }[] = [
@@ -64,14 +73,17 @@ const THEME_OPTIONS: { id: AppTheme; label: string; accent: string; border: stri
 ];
 
 export const Settings: React.FC<SettingsProps> = ({
-  isOpen,
+  isOpen = true,
+  isFullScreenPage = false,
   onClose,
+  onBackToHome,
   settings,
   onSaveSettings,
   fullData,
   onReplaceData,
   onUpdateUsers,
   onRecoverMissingData,
+  permissions,
 }) => {
   const { showToast } = useToast();
   const [cameraModalConfig, setCameraModalConfig] = useState<{
@@ -89,6 +101,7 @@ export const Settings: React.FC<SettingsProps> = ({
     loginPageName: settings.loginPageName || settings.shopName || 'FMZ SHOP POS',
     loginPageLogo: settings.loginPageLogo || '',
     showDashboardGraph: settings.showDashboardGraph !== false,
+    salesmanPermissions: settings.salesmanPermissions || {},
   });
 
   // Keep formData in sync when settings prop updates
@@ -103,23 +116,37 @@ export const Settings: React.FC<SettingsProps> = ({
       loginPageName: settings.loginPageName || settings.shopName || 'FMZ SHOP POS',
       loginPageLogo: settings.loginPageLogo || '',
       showDashboardGraph: settings.showDashboardGraph !== false,
+      salesmanPermissions: settings.salesmanPermissions || {},
     });
   }, [settings]);
 
-  const [activeSubTab, setActiveSubTab] = useState<'profile' | 'branding' | 'backup' | 'users' | 'password'>('profile');
+  const isAdminUser = (fullData.currentUser?.role || fullData.currentRole || 'admin') === 'admin';
+  const effectivePermissions = permissions || getEffectiveRolePermissions(fullData.currentRole || 'admin', settings.salesmanPermissions);
+  const canExportBackup = isAdminUser || effectivePermissions.canExportBackup;
+  const canRestoreBackup = isAdminUser || effectivePermissions.canRestoreBackup;
+
+  const [activeSubTab, setActiveSubTab] = useState<'profile' | 'branding' | 'backup' | 'restrictions' | 'users' | 'password'>('profile');
+  const [restrictionsDirty, setRestrictionsDirty] = useState(false);
+
+  React.useEffect(() => {
+    if (!isAdminUser && (activeSubTab === 'restrictions' || activeSubTab === 'users' || activeSubTab === 'password')) {
+      setActiveSubTab('profile');
+    }
+  }, [isAdminUser, activeSubTab]);
+
   const [automaticBackups, setAutomaticBackups] = useState<DailyBackupSnapshot[]>([]);
   const [loadingAutoBackups, setLoadingAutoBackups] = useState(false);
   const [isRecoveringData, setIsRecoveringData] = useState(false);
 
   React.useEffect(() => {
-    if (isOpen && activeSubTab === 'backup') {
+    if ((isFullScreenPage || isOpen) && activeSubTab === 'backup') {
       setLoadingAutoBackups(true);
       listAutomaticBackups()
         .then(list => setAutomaticBackups(list))
         .catch(() => setAutomaticBackups([]))
         .finally(() => setLoadingAutoBackups(false));
     }
-  }, [isOpen, activeSubTab]);
+  }, [isOpen, isFullScreenPage, activeSubTab]);
 
   // Salesman registration state
   const [salesmanName, setSalesmanName] = useState('');
@@ -180,7 +207,7 @@ export const Settings: React.FC<SettingsProps> = ({
   }, [fullData.users, fullData.currentUser, currentStoreId]);
 
   React.useEffect(() => {
-    if (!isOpen) return;
+    if (!isFullScreenPage && !isOpen) return;
     const handleHardwareBack = (e: Event) => {
       if (cameraModalConfig.isOpen || isTotpSetupOpen) return;
       if (userToDelete) {
@@ -200,13 +227,16 @@ export const Settings: React.FC<SettingsProps> = ({
         setPendingRestoreData(null);
         return;
       }
-      e.preventDefault();
-      onClose();
+      if (!isFullScreenPage) {
+        e.preventDefault();
+        onClose();
+      }
     };
     window.addEventListener('pos-hardware-back', handleHardwareBack);
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
   }, [
     isOpen,
+    isFullScreenPage,
     cameraModalConfig.isOpen,
     isTotpSetupOpen,
     userToDelete,
@@ -215,7 +245,7 @@ export const Settings: React.FC<SettingsProps> = ({
     onClose,
   ]);
 
-  if (!isOpen) return null;
+  if (!isFullScreenPage && !isOpen) return null;
 
   // Handle Logo Upload (Base64 conversion)
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -297,8 +327,8 @@ export const Settings: React.FC<SettingsProps> = ({
     showToast(`Switched theme to "${themeId}"`, 'info');
   };
 
-  const handleSave = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSave = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     const cleanedSettings: ShopSettings = {
       ...formData,
       lowStockThreshold: Number(formData.lowStockThreshold) >= 1 ? Number(formData.lowStockThreshold) : 2,
@@ -312,8 +342,91 @@ export const Settings: React.FC<SettingsProps> = ({
       document.documentElement.classList.remove('dark');
     }
     localStorage.setItem('mobile_pos_theme', selectedTheme);
-    showToast('Shop settings updated successfully', 'success');
-    onClose();
+    setRestrictionsDirty(false);
+    if (!isFullScreenPage) {
+      onClose();
+    }
+  };
+
+  // Resolved salesman permissions map for the Admin Restrictions editor
+  const resolvedSalesmanPerms = useMemo<RolePermissions>(
+    () => getEffectiveRolePermissions('salesman', formData.salesmanPermissions),
+    [formData.salesmanPermissions]
+  );
+
+  const salesmanPermSummary = useMemo(() => {
+    const keys = Object.keys(ROLE_PERMISSIONS.salesman) as Array<keyof RolePermissions>;
+    const allowedCount = keys.filter(k => resolvedSalesmanPerms[k]).length;
+    return {
+      total: keys.length,
+      allowed: allowedCount,
+      restricted: keys.length - allowedCount,
+    };
+  }, [resolvedSalesmanPerms]);
+
+  const handleToggleSalesmanPermission = (key: keyof RolePermissions) => {
+    if (!isAdminUser) return;
+    setFormData(prev => {
+      const current = getEffectiveRolePermissions('salesman', prev.salesmanPermissions);
+      const nextVal = !current[key];
+      return {
+        ...prev,
+        salesmanPermissions: {
+          ...(prev.salesmanPermissions || {}),
+          [key]: nextVal,
+        },
+      };
+    });
+    setRestrictionsDirty(true);
+  };
+
+  const handleApplyRestrictionsPreset = (preset: 'default' | 'pos_khata_only' | 'allow_all') => {
+    if (!isAdminUser) return;
+    const keys = Object.keys(ROLE_PERMISSIONS.salesman) as Array<keyof RolePermissions>;
+    const nextMap: Partial<RolePermissions> = {};
+
+    if (preset === 'default') {
+      keys.forEach(k => {
+        nextMap[k] = ROLE_PERMISSIONS.salesman[k];
+      });
+    } else if (preset === 'allow_all') {
+      keys.forEach(k => {
+        nextMap[k] = true;
+      });
+    } else {
+      const allowedSet = new Set<keyof RolePermissions>([
+        'canCreateSale',
+        'canViewInventory',
+        'canEditInventory',
+        'canManagePurchases',
+        'canManageKhata',
+      ]);
+      keys.forEach(k => {
+        nextMap[k] = allowedSet.has(k);
+      });
+    }
+
+    setFormData(prev => ({ ...prev, salesmanPermissions: nextMap }));
+    setRestrictionsDirty(true);
+    showToast(
+      preset === 'default'
+        ? 'Loaded Strict Default preset — click Save & Apply Restrictions'
+        : preset === 'allow_all'
+        ? 'All salesman permissions enabled — click Save & Apply Restrictions'
+        : 'Loaded POS & Khata Only preset — click Save & Apply Restrictions',
+      'info'
+    );
+  };
+
+  const handleSaveRestrictionsOnly = () => {
+    if (!isAdminUser) return;
+    const cleanedSettings: ShopSettings = {
+      ...formData,
+      lowStockThreshold: Number(formData.lowStockThreshold) >= 1 ? Number(formData.lowStockThreshold) : 2,
+    };
+    onSaveSettings(cleanedSettings);
+    setRestrictionsDirty(false);
+    showToast('Salesman permissions & restrictions saved and applied!', 'success');
   };
 
   // Export JSON Database Backup with versioning
@@ -393,7 +506,9 @@ export const Settings: React.FC<SettingsProps> = ({
     showToast('Database backup successfully restored!', 'success');
     setIsRestoreConfirmOpen(false);
     setPendingRestoreData(null);
-    onClose();
+    if (!isFullScreenPage) {
+      onClose();
+    }
   };
 
   const handleSelectAutomaticBackup = (backup: DailyBackupSnapshot) => {
@@ -654,81 +769,136 @@ export const Settings: React.FC<SettingsProps> = ({
     setUserToDelete(null);
   };
 
+  const handleCloseOrBack = () => {
+    if (onBackToHome) {
+      onBackToHome();
+    } else {
+      onClose();
+    }
+  };
+
   return (
     <>
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 glass-modal-backdrop">
-      <div className="glass-modal-panel animate-modal-pop rounded-xl sm:rounded-2xl max-w-2xl w-full p-3.5 sm:p-5 space-y-3 sm:space-y-4 my-auto max-h-[82dvh] sm:max-h-[85dvh] flex flex-col overflow-hidden">
-        {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-slate-100 pb-2 sm:pb-3 shrink-0">
-          <div className="flex items-center gap-2">
-            <div className="p-1.5 sm:p-2 bg-blue-600 text-white rounded-lg sm:rounded-xl shadow-md shadow-blue-500/20">
+    <div
+      className={
+        isFullScreenPage
+          ? 'w-full min-h-full space-y-3.5 sm:space-y-4 pb-6'
+          : 'fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 glass-modal-backdrop'
+      }
+    >
+      <div
+        className={
+          isFullScreenPage
+            ? 'ios-liquid-surface rounded-2xl sm:rounded-3xl w-full p-3.5 sm:p-6 space-y-4 shadow-sm'
+            : 'glass-modal-panel animate-modal-pop rounded-xl sm:rounded-2xl max-w-2xl w-full p-3.5 sm:p-5 space-y-3 sm:space-y-4 my-auto max-h-[82dvh] sm:max-h-[85dvh] flex flex-col overflow-hidden'
+        }
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {isFullScreenPage && (
+              <button
+                type="button"
+                onClick={handleCloseOrBack}
+                className="w-9 h-9 rounded-xl ios-liquid-chip text-slate-700 hover:text-blue-600 flex items-center justify-center transition cursor-pointer shrink-0 active:scale-95"
+                title="Back"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            )}
+            <div className="p-2 bg-blue-600 text-white rounded-xl shadow-md shadow-blue-500/20 shrink-0">
               <SettingsIcon className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
-            <div>
-              <h3 className="font-black text-slate-900 text-sm sm:text-base leading-tight">
-                Shop Settings & Branding
+            <div className="min-w-0">
+              <h3 className="font-black text-slate-900 text-sm sm:text-lg leading-tight truncate">
+                Shop Settings &amp; Controls
               </h3>
-              <p className="text-[10px] sm:text-[11px] text-slate-400 line-clamp-1">
-                Customize shop logo, receipts, currency, themes & backups
+              <p className="text-[10.5px] sm:text-xs text-slate-400 line-clamp-1">
+                Customize shop profile, receipts, themes, backups &amp; salesman permissions
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 transition cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4 sm:w-5 sm:h-5" />
-          </button>
+          {!isFullScreenPage && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 transition cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4 sm:w-5 sm:h-5" />
+            </button>
+          )}
         </div>
 
         {/* Subtabs Selector */}
-        <div className="no-scrollbar flex items-center gap-1 border-b border-slate-100 pb-2 shrink-0 overflow-x-auto max-w-full">
+        <div className="no-scrollbar flex items-center gap-1.5 border-b border-slate-100 pb-2.5 shrink-0 overflow-x-auto max-w-full">
           <button
             type="button"
             onClick={() => setActiveSubTab('profile')}
-            className={`px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
+            className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
               activeSubTab === 'profile'
-                ? 'bg-blue-600 text-white shadow-2xs'
+                ? 'bg-blue-600 text-white shadow-xs'
                 : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            Store Profile & Logo
+            Store Profile &amp; Logo
           </button>
 
           <button
             type="button"
             onClick={() => setActiveSubTab('branding')}
-            className={`px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
+            className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
               activeSubTab === 'branding'
-                ? 'bg-blue-600 text-white shadow-2xs'
+                ? 'bg-blue-600 text-white shadow-xs'
                 : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            Themes & Print
+            Themes &amp; Print
           </button>
 
           <button
             type="button"
             onClick={() => setActiveSubTab('backup')}
-            className={`px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
+            className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
               activeSubTab === 'backup'
-                ? 'bg-blue-600 text-white shadow-2xs'
+                ? 'bg-blue-600 text-white shadow-xs'
                 : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            Backup & Restore
+            Backup &amp; Restore
           </button>
 
-          {fullData.currentUser?.role === 'admin' && (
+          {isAdminUser && (
             <>
               <button
                 type="button"
+                onClick={() => setActiveSubTab('restrictions')}
+                className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap flex items-center gap-1.5 ${
+                  activeSubTab === 'restrictions'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>Salesman Restrictions</span>
+                {salesmanPermSummary.restricted > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-black tabular-nums ${
+                      activeSubTab === 'restrictions'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {salesmanPermSummary.restricted}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveSubTab('users')}
-                className={`px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
                   activeSubTab === 'users'
-                    ? 'bg-blue-600 text-white shadow-2xs'
+                    ? 'bg-blue-600 text-white shadow-xs'
                     : 'text-slate-600 hover:bg-slate-100'
                 }`}
               >
@@ -737,20 +907,20 @@ export const Settings: React.FC<SettingsProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveSubTab('password')}
-                className={`px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap ${
                   activeSubTab === 'password'
-                    ? 'bg-blue-600 text-white shadow-2xs'
+                    ? 'bg-blue-600 text-white shadow-xs'
                     : 'text-slate-600 hover:bg-slate-100'
                 }`}
               >
-                Security & Password
+                Security &amp; Password
               </button>
             </>
           )}
         </div>
 
-        {/* Scrollable Form Body */}
-        <div className="overflow-y-auto pr-1 flex-1">
+        {/* Form Body */}
+        <div className={isFullScreenPage ? 'space-y-4' : 'overflow-y-auto pr-1 flex-1'}>
           {activeSubTab === 'profile' && (
             <form onSubmit={handleSave} className="space-y-3 sm:space-y-4">
               {/* Logo Management Grid: Main Shop Logo & Dedicated Invoice Logo */}
@@ -1447,13 +1617,19 @@ export const Settings: React.FC<SettingsProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handleExportData(false)}
-                    className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg sm:rounded-xl transition cursor-pointer shadow-sm shadow-emerald-600/20"
-                  >
-                    Download JSON Backup
-                  </button>
+                  {canExportBackup ? (
+                    <button
+                      type="button"
+                      onClick={() => handleExportData(false)}
+                      className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg sm:rounded-xl transition cursor-pointer shadow-sm shadow-emerald-600/20"
+                    >
+                      Download JSON Backup
+                    </button>
+                  ) : (
+                    <div className="w-full py-2 px-3 bg-slate-100 text-slate-500 text-[11px] font-bold rounded-lg text-center border border-slate-200 flex items-center justify-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5" /> Restricted by Admin
+                    </div>
+                  )}
                 </div>
 
                 {/* Import / Restore Backup */}
@@ -1466,15 +1642,21 @@ export const Settings: React.FC<SettingsProps> = ({
                     </div>
                   </div>
 
-                  <label className="block w-full text-center py-2 px-3 bg-white border border-blue-300 text-blue-700 hover:bg-blue-50 text-xs font-bold rounded-lg sm:rounded-xl transition cursor-pointer shadow-2xs">
-                    <span>Select JSON File</span>
-                    <input
-                      type="file"
-                      accept=".json"
-                      onChange={handleImportData}
-                      className="hidden"
-                    />
-                  </label>
+                  {canRestoreBackup ? (
+                    <label className="block w-full text-center py-2 px-3 bg-white border border-blue-300 text-blue-700 hover:bg-blue-50 text-xs font-bold rounded-lg sm:rounded-xl transition cursor-pointer shadow-2xs">
+                      <span>Select JSON File</span>
+                      <input
+                        type="file"
+                        accept=".json"
+                        onChange={handleImportData}
+                        className="hidden"
+                      />
+                    </label>
+                  ) : (
+                    <div className="w-full py-2 px-3 bg-slate-100 text-slate-500 text-[11px] font-bold rounded-lg text-center border border-slate-200 flex items-center justify-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5" /> Restricted by Admin
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1524,23 +1706,27 @@ export const Settings: React.FC<SettingsProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => downloadJsonBackup(snap.data, `auto_backup_${snap.date}_`)}
-                            className="inline-flex items-center gap-1 h-7 px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md sm:rounded-lg text-[10.5px] font-bold transition cursor-pointer"
-                            title="Download this automatic backup as JSON"
-                          >
-                            <Download className="w-3 h-3" />
-                            <span>Download</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSelectAutomaticBackup(snap)}
-                            className="inline-flex items-center gap-1 h-7 px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md sm:rounded-lg text-[10.5px] font-bold transition cursor-pointer shadow-xs"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Restore</span>
-                          </button>
+                          {canExportBackup && (
+                            <button
+                              type="button"
+                              onClick={() => downloadJsonBackup(snap.data, `auto_backup_${snap.date}_`)}
+                              className="inline-flex items-center gap-1 h-7 px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md sm:rounded-lg text-[10.5px] font-bold transition cursor-pointer"
+                              title="Download this automatic backup as JSON"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Download</span>
+                            </button>
+                          )}
+                          {canRestoreBackup && (
+                            <button
+                              type="button"
+                              onClick={() => handleSelectAutomaticBackup(snap)}
+                              className="inline-flex items-center gap-1 h-7 px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md sm:rounded-lg text-[10.5px] font-bold transition cursor-pointer shadow-xs"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Restore</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1549,7 +1735,7 @@ export const Settings: React.FC<SettingsProps> = ({
               </div>
 
               {/* Manual Data Recovery (Respects Deleted Tombstones) */}
-              {onRecoverMissingData && (
+              {onRecoverMissingData && isAdminUser && (
                 <div className="p-2.5 sm:p-4 bg-white rounded-xl sm:rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-start gap-2">
                     <Database className="w-4 h-4 sm:w-5 sm:h-5 text-blue-600 shrink-0 mt-0.5" />
@@ -1558,7 +1744,7 @@ export const Settings: React.FC<SettingsProps> = ({
                         Recover Missing Records (Manual Scan)
                       </h4>
                       <p className="text-[10px] text-slate-500 leading-snug">
-                        Scans local caches & Cloud Firestore for unmerged records while respecting deleted tombstones.
+                        Scans local caches &amp; Cloud Firestore for unmerged records while respecting deleted tombstones.
                       </p>
                     </div>
                   </div>
@@ -1578,7 +1764,171 @@ export const Settings: React.FC<SettingsProps> = ({
             </div>
           )}
 
-          {activeSubTab === 'users' && (
+          {activeSubTab === 'restrictions' && isAdminUser && (
+            <div className="space-y-4 animate-in fade-in duration-200">
+              {/* Top Summary & Presets Card */}
+              <div className="p-3.5 sm:p-5 bg-gradient-to-br from-indigo-50/90 via-blue-50/70 to-white rounded-2xl border border-indigo-200/90 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <div className="p-2 bg-indigo-600 text-white rounded-xl shadow-sm shrink-0">
+                      <Shield className="w-4 h-4 sm:w-5 sm:h-5" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="font-black text-slate-900 text-sm sm:text-base leading-tight">
+                          Salesman Access &amp; Restrictions Control
+                        </h4>
+                        <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 text-[10px] font-black tabular-nums">
+                          {salesmanPermSummary.allowed} / {salesmanPermSummary.total} Allowed
+                        </span>
+                      </div>
+                      <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5 leading-snug">
+                        Enable or disable any screen, cost privacy, supplier balance, or edit/delete action for all Salesman accounts. Admin always retains 100% full access.
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSaveRestrictionsOnly}
+                    className={`px-4 py-2 rounded-xl text-xs font-extrabold transition cursor-pointer shrink-0 shadow-md flex items-center justify-center gap-1.5 ${
+                      restrictionsDirty
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-600/25 ring-2 ring-emerald-300'
+                        : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-600/20'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5 stroke-[3]" />
+                    <span>{restrictionsDirty ? 'Save & Apply Changes' : 'Save Restrictions'}</span>
+                  </button>
+                </div>
+
+                {/* Quick Presets */}
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-indigo-100">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 mr-1">
+                    Quick Presets:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyRestrictionsPreset('default')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-bold transition cursor-pointer shadow-2xs"
+                  >
+                    Strict Default
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyRestrictionsPreset('pos_khata_only')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-bold transition cursor-pointer shadow-2xs"
+                  >
+                    POS &amp; Khata Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyRestrictionsPreset('allow_all')}
+                    className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold transition cursor-pointer shadow-2xs"
+                  >
+                    Allow Everything
+                  </button>
+                </div>
+              </div>
+
+              {/* Permission Groups Grid */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+                {SALESMAN_PERMISSION_GROUPS.map(group => {
+                  const groupAllowed = group.items.filter(it => resolvedSalesmanPerms[it.key]).length;
+                  return (
+                    <div
+                      key={group.id}
+                      className="p-3.5 sm:p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs space-y-2.5 flex flex-col"
+                    >
+                      <div className="flex items-start justify-between gap-2 pb-2 border-b border-slate-100">
+                        <div>
+                          <h5 className="font-black text-slate-900 text-xs sm:text-sm leading-tight">
+                            {group.title}
+                          </h5>
+                          <p className="text-[10.5px] text-slate-500 leading-snug mt-0.5">
+                            {group.subtitle}
+                          </p>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-extrabold tabular-nums shrink-0">
+                          {groupAllowed}/{group.items.length}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2 flex-1">
+                        {group.items.map(item => {
+                          const isAllowed = resolvedSalesmanPerms[item.key];
+                          return (
+                            <div
+                              key={item.key}
+                              onClick={() => handleToggleSalesmanPermission(item.key)}
+                              className={`p-2.5 rounded-xl border transition cursor-pointer flex items-center justify-between gap-3 ${
+                                isAllowed
+                                  ? 'bg-emerald-50/45 border-emerald-200/80 hover:bg-emerald-50/75'
+                                  : 'bg-slate-50/80 border-slate-200 hover:bg-slate-100/70'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-extrabold text-slate-800 leading-tight">
+                                  {item.label}
+                                </p>
+                                <p className="text-[10.5px] text-slate-500 leading-snug mt-0.5">
+                                  {item.description}
+                                </p>
+                              </div>
+
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isAllowed}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleSalesmanPermission(item.key);
+                                }}
+                                className={`px-2.5 py-1.5 rounded-lg text-[10.5px] font-black transition cursor-pointer shrink-0 flex items-center gap-1 border ${
+                                  isAllowed
+                                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+                                    : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
+                                }`}
+                              >
+                                {isAllowed ? (
+                                  <>
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                    <span>Allowed</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Lock className="w-3 h-3" />
+                                    <span>Restricted</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Sticky/Bottom Save Bar */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 p-3 bg-slate-50 border border-slate-200 rounded-2xl">
+                <p className="text-[11px] font-semibold text-slate-600">
+                  Changes sync automatically to Cloud Firestore and apply immediately across all Salesman sessions.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSaveRestrictionsOnly}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-extrabold shadow-md shadow-indigo-600/20 transition cursor-pointer flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  <Check className="w-4 h-4 stroke-[3]" />
+                  <span>Save &amp; Apply Restrictions</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeSubTab === 'users' && isAdminUser && (
             <div className="space-y-3 sm:space-y-4 animate-in fade-in duration-200">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-5">
                 {/* Add Salesman Form */}
@@ -1724,7 +2074,7 @@ export const Settings: React.FC<SettingsProps> = ({
             </div>
           )}
 
-          {activeSubTab === 'password' && (
+          {activeSubTab === 'password' && isAdminUser && (
             <div className="space-y-3 sm:space-y-4 animate-in fade-in duration-200">
               {/* Authenticator 2FA Security Section */}
               <div className="bg-gradient-to-r from-indigo-50/90 to-purple-50/90 p-2.5 sm:p-4 rounded-xl sm:rounded-2xl border-2 border-indigo-200/90 space-y-2">

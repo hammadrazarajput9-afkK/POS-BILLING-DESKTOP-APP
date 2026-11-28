@@ -58,8 +58,8 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
     openingBalance?: number;
     initialBalanceType?: 'payable' | 'receivable';
   }) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canManageKhata')) {
-      showToast('Permission Denied: Khata ledger operations are restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canManageKhata', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Khata ledger operations are restricted by Admin', 'error');
       return;
     }
 
@@ -170,6 +170,7 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
                   date: now,
                   type: actualOpeningBalance > 0 ? 'credit' : 'debit',
                   amount: Math.abs(actualOpeningBalance),
+                  entrySource: 'manual' as const,
                   note: `Opening Balance (${initialBalanceType === 'payable' ? 'Payable / Advance' : 'Receivable / Due'})`,
                 },
               ]
@@ -219,6 +220,10 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
     accountId?: string,
     note?: string
   ) => {
+    if (!hasPermission(data.currentRole || 'admin', 'canManageKhata', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Khata ledger operations are restricted by Admin', 'error');
+      return;
+    }
     const existingCust = data.khata.find(c => c.id === customerId);
     if (!existingCust) return;
 
@@ -230,6 +235,7 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
       amount,
       paymentMethod,
       accountId,
+      entrySource: 'manual' as const,
       note: note || `Payment of ${data.settings.currency} ${amount.toLocaleString()} received via ${paymentMethod}`,
     };
 
@@ -275,6 +281,10 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
     receiptImage?: string,
     customDate?: string
   ) => {
+    if (!hasPermission(data.currentRole || 'admin', 'canManageKhata', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Khata ledger operations are restricted by Admin', 'error');
+      return;
+    }
     const existingCust = data.khata.find(c => c.id === customerId);
     if (!existingCust) return;
 
@@ -287,6 +297,7 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
       amount,
       paymentMethod,
       accountId,
+      entrySource: 'manual' as const,
       note: note || (type === 'credit' ? 'Credit balance added' : 'Payment received'),
       receiptImage: receiptImage || undefined,
     };
@@ -337,8 +348,8 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
       receiptImage?: string;
     }
   ) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canManageKhata')) {
-      showToast('Permission Denied: Editing ledger entries is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteKhata', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Editing ledger entries is restricted by Admin', 'error');
       return;
     }
 
@@ -398,8 +409,8 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
    * Delete a single mistaken transaction entry and recalculate balance (Admin only)
    */
   const handleDeleteKhataTransaction = (customerId: string, txId: string) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canDeleteKhata')) {
-      showToast('Permission Denied: Only Administrators can delete ledger entries', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteKhata', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Deleting ledger entries is restricted by Admin', 'error');
       return;
     }
 
@@ -449,8 +460,8 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
    * Delete customer account from ledger (with tombstone)
    */
   const handleDeleteKhataCustomer = (customerId: string) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canDeleteKhata')) {
-      showToast('Permission Denied: Deleting customer ledgers is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteKhata', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Deleting customer ledgers is restricted by Admin', 'error');
       return;
     }
 

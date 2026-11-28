@@ -71,6 +71,7 @@ export interface StockModalProps {
     adjustment: Omit<StockAdjustment, 'id' | 'adjustedAt'>
   ) => void;
   isAdmin?: boolean;
+  permissions?: import('../types').RolePermissions;
   allowCostEntry?: boolean;
   initialCategory?: string;
   khata?: KhataCustomer[];
@@ -314,13 +315,15 @@ export const StockModal: React.FC<StockModalProps> = ({
   onRenameCategory,
   onStockAdjustment,
   isAdmin = true,
+  permissions,
   allowCostEntry = false,
   initialCategory,
   khata = [],
   supplierPurchases = [],
 }) => {
-  const canSeeCostAndWholesale = true;
-  const canSeeProfitSummary = isAdmin;
+  const canViewCost = permissions?.canViewCostAndProfit ?? isAdmin;
+  const canSeeCostAndWholesale = editItem ? canViewCost : (allowCostEntry || canViewCost);
+  const canSeeProfitSummary = canViewCost;
   const { showToast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const customerFileInputRef = useRef<HTMLInputElement>(null);

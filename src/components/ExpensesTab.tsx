@@ -23,6 +23,7 @@ interface ExpensesTabProps {
   currency: string;
   categories?: string[];
   isAdmin?: boolean;
+  permissions?: import('../types').RolePermissions;
   onOpenAddModal: () => void;
   onOpenManageCategories?: () => void;
   onDeleteExpense: (id: string) => void;
@@ -36,6 +37,7 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
   currency,
   categories = ['Refreshment', 'Utilities', 'Rent', 'Salaries', 'Shop Maintenance', 'Misc'],
   isAdmin = true,
+  permissions,
   onOpenAddModal,
   onOpenManageCategories,
   onDeleteExpense,
@@ -43,6 +45,8 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
   onBackToHome,
 }) => {
   const { showToast } = useToast();
+  const canManage = permissions?.canManageExpenses ?? true;
+  const canDelete = permissions?.canDeleteExpenses ?? isAdmin;
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [expenseToDelete, setExpenseToDelete] = useState<ExpenseItem | null>(null);
   const [search, setSearch] = useState('');
@@ -148,7 +152,7 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {onOpenManageCategories && (
+              {canManage && onOpenManageCategories && (
                 <button
                   type="button"
                   onClick={onOpenManageCategories}
@@ -378,7 +382,7 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
                   )}
                 </div>
 
-                {isAdmin && (
+                {canDelete && (
                   <button
                     type="button"
                     onClick={() => setExpenseToDelete(expense)}
@@ -456,7 +460,7 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
                     </td>
 
                     <td className="p-3.5 text-center">
-                      {isAdmin ? (
+                      {canDelete ? (
                         <button
                           type="button"
                           onClick={() => setExpenseToDelete(expense)}
@@ -478,14 +482,16 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
       </div>
 
       {/* Floating Bottom Rose CTA */}
-      <button
-        type="button"
-        onClick={onOpenAddModal}
-        className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom,0px))] right-4 z-30 h-11 px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white font-black text-xs tracking-wide uppercase shadow-lg shadow-rose-600/30 flex items-center gap-2 transition active:scale-95 cursor-pointer"
-      >
-        <Plus className="w-4 h-4" />
-        <span>Add Expense</span>
-      </button>
+      {canManage && (
+        <button
+          type="button"
+          onClick={onOpenAddModal}
+          className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom,0px))] right-4 z-30 h-11 px-4 rounded-full bg-rose-600 hover:bg-rose-700 text-white font-black text-xs tracking-wide uppercase shadow-lg shadow-rose-600/30 flex items-center gap-2 transition active:scale-95 cursor-pointer"
+        >
+          <Plus className="w-4 h-4" />
+          <span>Add Expense</span>
+        </button>
+      )}
 
       {/* Delete Confirmation Modal */}
       <ConfirmModal

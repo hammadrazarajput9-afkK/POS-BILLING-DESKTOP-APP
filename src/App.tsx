@@ -13,8 +13,9 @@ import {
   UserAccount,
   SyncCollectionKey,
   KhataCustomer,
+  RolePermissions,
 } from './types';
-import { hasPermission } from './utils/permissions';
+import { hasPermission, getEffectiveRolePermissions } from './utils/permissions';
 import {
   loadStoredData,
   saveStoredData,
@@ -86,7 +87,7 @@ import { StockModal } from './components/StockModal';
 import { AddKhataModal, SettleKhataModal } from './components/KhataModal';
 import { ExpenseModal } from './components/ExpenseModal';
 import { ExpenseCategoryModal } from './components/ExpenseCategoryModal';
-import { SettingsModal } from './components/SettingsModal';
+import { Settings } from './components/Settings';
 import { DailyClosingTab } from './components/DailyClosingTab';
 import { TabSettingsModal } from './components/TabSettingsModal';
 import { PdfExportModal } from './components/PdfExportModal';
@@ -100,11 +101,61 @@ import { useInventory } from './hooks/useInventory';
 import { useKhata } from './hooks/useKhata';
 import { useCashDrawer } from './utils/useCashDrawer';
 
+const isTabAllowed = (tab: string, perms: RolePermissions): boolean => {
+  switch (tab) {
+    case 'home':
+      return true;
+    case 'dashboard':
+      return perms.canViewDashboard;
+    case 'pos':
+      return perms.canCreateSale;
+    case 'inventory':
+    case 'barcode':
+      return perms.canViewInventory;
+    case 'purchases':
+      return perms.canManagePurchases;
+    case 'khata':
+      return perms.canManageKhata;
+    case 'expenses':
+      return perms.canManageExpenses;
+    case 'dailyClosing':
+      return perms.canManageDailyClosing;
+    case 'reports':
+      return perms.canViewReports;
+    case 'activity':
+      return perms.canViewAuditLogs;
+    case 'settings':
+      return perms.canChangeSettings;
+    default:
+      return true;
+  }
+};
+
+const getFirstAllowedDesktopTab = (perms: RolePermissions): string => {
+  const priority = [
+    'dashboard',
+    'pos',
+    'inventory',
+    'khata',
+    'purchases',
+    'expenses',
+    'dailyClosing',
+    'reports',
+    'activity',
+    'settings',
+  ];
+  return priority.find(t => isTabAllowed(t, perms)) || 'pos';
+};
+
 function AppContent() {
   const { showToast } = useToast();
   const [data, setData] = useState<AppData>(() => loadStoredData());
   const dataRef = useRef<AppData>(data);
   dataRef.current = data;
+  const effectivePermissions = useMemo(
+    () => getEffectiveRolePermissions(data.currentRole || 'admin', data.settings?.salesmanPermissions),
+    [data.currentRole, data.settings?.salesmanPermissions]
+  );
   const [activeTab, setActiveTab] = useState<string>(() =>
     typeof window !== 'undefined' && window.innerWidth < 1024 ? 'home' : 'dashboard'
   );
@@ -121,7 +172,6 @@ function AppContent() {
 
   const [expenseModalOpen, setExpenseModalOpen] = useState(false);
   const [expenseCategoryModalOpen, setExpenseCategoryModalOpen] = useState(false);
-  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [tabSettingsModalOpen, setTabSettingsModalOpen] = useState(false);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
 
@@ -270,25 +320,30 @@ function AppContent() {
     });
   }, []);
 
-  // Safeguard: Ensure salesman role is never on admin-only tabs & desktop never stays on mobile 'home'
+  // Safeguard: Ensure active role is never on restricted tabs & desktop never stays on mobile 'home'
   useEffect(() => {
-    if (data.currentRole === 'salesman') {
-      const restrictedTabs = ['dashboard', 'reports', 'activity'];
-      if (restrictedTabs.includes(activeTab)) {
-        setActiveTab(typeof window !== 'undefined' && window.innerWidth < 1024 ? 'home' : 'pos');
-      }
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024 && activeTab === 'home') {
+      setActiveTab(getFirstAllowedDesktopTab(effectivePermissions));
+      return;
     }
-  }, [data.currentRole, activeTab]);
+    if (!isTabAllowed(activeTab, effectivePermissions)) {
+      setActiveTab(
+        typeof window !== 'undefined' && window.innerWidth < 1024
+          ? 'home'
+          : getFirstAllowedDesktopTab(effectivePermissions)
+      );
+    }
+  }, [effectivePermissions, activeTab]);
 
   useEffect(() => {
     const handleResize = () => {
       if (window.innerWidth >= 1024 && activeTab === 'home') {
-        setActiveTab(data.currentRole === 'salesman' ? 'pos' : 'dashboard');
+        setActiveTab(getFirstAllowedDesktopTab(effectivePermissions));
       }
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [activeTab, data.currentRole]);
+  }, [activeTab, effectivePermissions]);
 
   // Navigation History Stack & Android/Browser Hardware Back Button Interception
   const tabHistoryRef = useRef<string[]>([]);
@@ -297,7 +352,11 @@ function AppContent() {
 
   const getRootTab = useCallback(() => {
     if (typeof window !== 'undefined' && window.innerWidth < 1024) return 'home';
-    return (dataRef.current.currentRole || 'admin') === 'salesman' ? 'pos' : 'dashboard';
+    const perms = getEffectiveRolePermissions(
+      dataRef.current.currentRole || 'admin',
+      dataRef.current.settings?.salesmanPermissions
+    );
+    return getFirstAllowedDesktopTab(perms);
   }, []);
 
   const handleSelectTab = useCallback((nextTab: string) => {
@@ -320,7 +379,6 @@ function AppContent() {
     isMenuOpen,
     pdfModalOpen,
     tabSettingsModalOpen,
-    settingsModalOpen,
     expenseCategoryModalOpen,
     expenseModalOpen,
     salesReturnModalOpen,
@@ -330,13 +388,13 @@ function AppContent() {
     usedMobilesModalOpen,
     receiptModalOpen,
     currentRole: data.currentRole || 'admin',
+    effectivePermissions,
   });
   navGuardRef.current = {
     activeTab,
     isMenuOpen,
     pdfModalOpen,
     tabSettingsModalOpen,
-    settingsModalOpen,
     expenseCategoryModalOpen,
     expenseModalOpen,
     salesReturnModalOpen,
@@ -346,6 +404,7 @@ function AppContent() {
     usedMobilesModalOpen,
     receiptModalOpen,
     currentRole: data.currentRole || 'admin',
+    effectivePermissions,
   };
 
   const isAuthenticated = Boolean(data.currentUser);
@@ -473,11 +532,6 @@ function AppContent() {
         pushGuardSentinel();
         return;
       }
-      if (s.settingsModalOpen) {
-        setSettingsModalOpen(false);
-        pushGuardSentinel();
-        return;
-      }
       if (s.expenseCategoryModalOpen) {
         setExpenseCategoryModalOpen(false);
         pushGuardSentinel();
@@ -529,13 +583,12 @@ function AppContent() {
 
       // 3. Navigate back across tab history or return to Home / Dashboard
       const rootTab = getRootTab();
-      const restrictedForSalesman = s.currentRole === 'salesman' ? ['dashboard', 'reports', 'activity'] : [];
       while (tabHistoryRef.current.length > 0) {
         const prevTab = tabHistoryRef.current.pop()!;
         if (
           prevTab &&
           prevTab !== s.activeTab &&
-          !restrictedForSalesman.includes(prevTab) &&
+          isTabAllowed(prevTab, s.effectivePermissions) &&
           (window.innerWidth < 1024 || prevTab !== 'home')
         ) {
           setActiveTab(prevTab);
@@ -1098,8 +1151,8 @@ function AppContent() {
     paymentMethod?: string;
     accountId?: string;
   }) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canManageExpenses')) {
-      showToast('Permission Denied: Expense creation is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canManageExpenses', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Expense creation is restricted for your role', 'error');
       return;
     }
 
@@ -1132,8 +1185,8 @@ function AppContent() {
   };
 
   const handleDeleteExpense = (id: string) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canDeleteExpenses')) {
-      showToast('Permission Denied: Deleting expenses is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteExpenses', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Deleting expenses is restricted for your role', 'error');
       return;
     }
 
@@ -1298,8 +1351,8 @@ function AppContent() {
 
   // Daily Closing Handlers
   const handleSaveDailyClosing = (record: Omit<DailyClosingRecord, 'id'>) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canManageDailyClosing')) {
-      showToast('Permission Denied: Daily closing modification is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canManageDailyClosing', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Daily closing modification is restricted for your role', 'error');
       return;
     }
 
@@ -1337,8 +1390,8 @@ function AppContent() {
   };
 
   const handleDeleteDailyClosing = (id: string) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canDeleteDailyClosing')) {
-      showToast('Permission Denied: Deleting historical daily closings is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteDailyClosing', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Deleting historical daily closings is restricted for your role', 'error');
       return;
     }
 
@@ -1880,21 +1933,25 @@ function AppContent() {
     autoAddToInventory: boolean
   ) => {
     const activeRole = data.currentRole || 'admin';
-    if (!hasPermission(activeRole, 'canManagePurchases')) {
+    if (!hasPermission(activeRole, 'canManagePurchases', data.settings?.salesmanPermissions)) {
       showToast('Permission Denied: Stock inward entry is not permitted for your role', 'error');
       return;
     }
 
-    const isSalesmanUser = activeRole === 'salesman';
+    const hideSupplierSettlement = !hasPermission(
+      activeRole,
+      'canSettleSupplierPayments',
+      data.settings?.salesmanPermissions
+    );
     const now = new Date().toISOString();
     const newPurchaseId = generateEntityId('PUR');
     const newPurchase: SupplierPurchase = {
       ...purchaseData,
       id: newPurchaseId,
       partyPhone: purchaseData.partyPhone?.trim() || undefined,
-      paidAmount: isSalesmanUser ? 0 : purchaseData.paidAmount,
-      balanceDue: isSalesmanUser ? purchaseData.totalAmount : purchaseData.balanceDue,
-      paymentMethod: isSalesmanUser ? 'Credit' : purchaseData.paymentMethod,
+      paidAmount: hideSupplierSettlement ? 0 : purchaseData.paidAmount,
+      balanceDue: hideSupplierSettlement ? purchaseData.totalAmount : purchaseData.balanceDue,
+      paymentMethod: hideSupplierSettlement ? 'Credit' : purchaseData.paymentMethod,
       createdByRole: purchaseData.createdByRole || activeRole,
       createdByUserId: purchaseData.createdByUserId || data.currentUser?.id,
       createdByName: purchaseData.createdByName || data.currentUser?.name,
@@ -1952,7 +2009,7 @@ function AppContent() {
     );
 
     showToast(
-      isSalesmanUser
+      hideSupplierSettlement
         ? `Stock inward #${newPurchase.billNo} saved!`
         : `Purchase bill #${newPurchase.billNo} registered!`,
       'success'
@@ -1978,7 +2035,7 @@ function AppContent() {
     autoAddToInventory: boolean
   ) => {
     const activeRole = data.currentRole || 'admin';
-    if (!hasPermission(activeRole, 'canManagePurchases')) {
+    if (!hasPermission(activeRole, 'canManagePurchases', data.settings?.salesmanPermissions)) {
       showToast('Permission Denied: Updating stock inward entries is not permitted for your role', 'error');
       return;
     }
@@ -1986,8 +2043,18 @@ function AppContent() {
     const oldPurchase = (data.supplierPurchases || []).find(p => p.id === purchaseId);
     if (!oldPurchase) return;
 
-    const isSalesmanUser = activeRole === 'salesman';
-    if (isSalesmanUser) {
+    const canEditMultiple = hasPermission(
+      activeRole,
+      'canEditPurchaseMultipleTimes',
+      data.settings?.salesmanPermissions
+    );
+    const canSettleSupplier = hasPermission(
+      activeRole,
+      'canSettleSupplierPayments',
+      data.settings?.salesmanPermissions
+    );
+    const isLimitedSingleEdit = activeRole === 'salesman' && !canEditMultiple;
+    if (isLimitedSingleEdit) {
       const isOwnEntry =
         oldPurchase.createdByRole === 'salesman' &&
         (!oldPurchase.createdByUserId || !data.currentUser?.id || oldPurchase.createdByUserId === data.currentUser.id);
@@ -2002,8 +2069,8 @@ function AppContent() {
     }
 
     const now = new Date().toISOString();
-    const preservedPaidAmount = isSalesmanUser ? (oldPurchase.paidAmount || 0) : updatedPurchaseData.paidAmount;
-    const preservedBalanceDue = isSalesmanUser
+    const preservedPaidAmount = !canSettleSupplier ? (oldPurchase.paidAmount || 0) : updatedPurchaseData.paidAmount;
+    const preservedBalanceDue = !canSettleSupplier
       ? Math.max(0, updatedPurchaseData.totalAmount - preservedPaidAmount)
       : updatedPurchaseData.balanceDue;
     const updatedPurchase: SupplierPurchase = {
@@ -2012,12 +2079,12 @@ function AppContent() {
       partyPhone: updatedPurchaseData.partyPhone?.trim() || undefined,
       paidAmount: preservedPaidAmount,
       balanceDue: preservedBalanceDue,
-      paymentMethod: isSalesmanUser ? oldPurchase.paymentMethod : updatedPurchaseData.paymentMethod,
+      paymentMethod: !canSettleSupplier ? oldPurchase.paymentMethod : updatedPurchaseData.paymentMethod,
       status: oldPurchase.status,
       createdByRole: oldPurchase.createdByRole || activeRole,
       createdByUserId: oldPurchase.createdByUserId || data.currentUser?.id,
       createdByName: oldPurchase.createdByName || data.currentUser?.name,
-      salesmanEditCount: isSalesmanUser ? (oldPurchase.salesmanEditCount || 0) + 1 : (oldPurchase.salesmanEditCount || 0),
+      salesmanEditCount: isLimitedSingleEdit ? (oldPurchase.salesmanEditCount || 0) + 1 : (oldPurchase.salesmanEditCount || 0),
       updatedAt: now,
     };
 
@@ -2185,7 +2252,7 @@ function AppContent() {
     );
 
     showToast(
-      isSalesmanUser
+      isLimitedSingleEdit
         ? `Stock inward #${updatedPurchase.billNo} updated! (Single edit used)`
         : `Purchase bill #${updatedPurchase.billNo} updated & synced!`,
       'success'
@@ -2219,8 +2286,8 @@ function AppContent() {
     notes?: string;
     reversedBy?: string;
   }) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canReversePurchase')) {
-      showToast('Permission Denied: Reversing purchase bills is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canReversePurchase', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Reversing purchase bills is restricted for your role', 'error');
       return;
     }
 
@@ -2314,8 +2381,8 @@ function AppContent() {
     paymentMethod: string;
     notes?: string;
   }) => {
-    if ((data.currentRole || 'admin') === 'salesman') {
-      showToast('Permission Denied: Supplier payment settlement is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canSettleSupplierPayments', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Supplier payment settlement is restricted for your role', 'error');
       return;
     }
 
@@ -2364,7 +2431,7 @@ function AppContent() {
 
   // Settings & Theme
   const handleSaveSettings = (newSettings: ShopSettings) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canChangeSettings')) {
+    if (!hasPermission(data.currentRole || 'admin', 'canChangeSettings', data.settings?.salesmanPermissions)) {
       showToast('Permission Denied: Modifying shop settings is restricted to Administrators', 'error');
       return;
     }
@@ -2415,12 +2482,24 @@ function AppContent() {
 
   const handleOpenModal = (modal: 'stock' | 'khata' | 'expense') => {
     if (modal === 'stock') {
+      if (!effectivePermissions.canEditInventory) {
+        showToast('Permission Denied: Adding or editing stock is disabled for your role', 'error');
+        return;
+      }
       setEditStockItem(null);
       setStockInitialCategory(undefined);
       setStockModalOpen(true);
     } else if (modal === 'khata') {
+      if (!effectivePermissions.canManageKhata) {
+        showToast('Permission Denied: Adding Khata customers is disabled for your role', 'error');
+        return;
+      }
       setAddKhataModalOpen(true);
     } else if (modal === 'expense') {
+      if (!effectivePermissions.canManageExpenses) {
+        showToast('Permission Denied: Adding expenses is disabled for your role', 'error');
+        return;
+      }
       setExpenseModalOpen(true);
     }
   };
@@ -2457,11 +2536,11 @@ function AppContent() {
             setActiveStoreId(activeStoreId);
             saveCurrentSession(user, rememberMe);
 
-            if (user.role === 'salesman') {
-              setActiveTab(window.innerWidth < 1024 ? 'home' : 'pos');
-            } else {
-              setActiveTab(window.innerWidth < 1024 ? 'home' : 'dashboard');
-            }
+            const initialPerms = getEffectiveRolePermissions(
+              user.role,
+              dataRef.current.settings?.salesmanPermissions
+            );
+            setActiveTab(window.innerWidth < 1024 ? 'home' : getFirstAllowedDesktopTab(initialPerms));
 
             // 1. Open app IMMEDIATELY (<50ms) using already-mounted / local cached store data
             const localStoreData = loadStoredData(activeStoreId);
@@ -2595,10 +2674,11 @@ function AppContent() {
         onSelectTab={handleSelectTab}
         isOpen={isMenuOpen}
         onClose={() => setIsMenuOpen(false)}
-        onOpenSettings={() => setSettingsModalOpen(true)}
+        onOpenSettings={() => handleSelectTab('settings')}
         settings={data.settings}
         activityCount={(data.activities || []).length}
         currentRole={data.currentRole || 'admin'}
+        permissions={effectivePermissions}
       />
 
       {/* Main Viewport Container */}
@@ -2626,7 +2706,7 @@ function AppContent() {
           onToggleMenu={() => setIsMenuOpen(prev => !prev)}
           onSwitchTab={handleSelectTab}
           onOpenModal={handleOpenModal}
-          onOpenSettings={() => setSettingsModalOpen(true)}
+          onOpenSettings={() => handleSelectTab('settings')}
           onOpenTabSettings={() => setTabSettingsModalOpen(true)}
           onToggleTheme={handleToggleTheme}
           settings={data.settings}
@@ -2635,6 +2715,7 @@ function AppContent() {
           onLogout={handleLogout}
           onRefreshData={handleManualSyncData}
           appData={data}
+          permissions={effectivePermissions}
         />
 
         {/* Scrollable Tab Content - Optimized with Conditional Rendering (Unmounts Inactive Tabs) */}
@@ -2659,6 +2740,7 @@ function AppContent() {
             {activeTab === 'home' && (
               <MobileHomeLauncher
                 currentRole={data.currentRole || 'admin'}
+                permissions={effectivePermissions}
                 shopName={data.settings.shopName}
                 currency={data.settings.currency}
                 cashInHand={homeCashSummary.cashInHand}
@@ -2669,31 +2751,40 @@ function AppContent() {
                 inventory={data.inventory}
                 categories={data.categories}
                 onSelectTab={handleSelectTab}
-                onOpenSettings={() => setSettingsModalOpen(true)}
+                onOpenSettings={() => handleSelectTab('settings')}
                 onOpenAddUsedStock={() => {
+                  if (!effectivePermissions.canEditInventory) {
+                    showToast('Permission Denied: Adding stock is disabled for your role', 'error');
+                    return;
+                  }
                   setEditStockItem(null);
                   setStockInitialCategory('Used Android');
                   setStockModalOpen(true);
                 }}
-                onEditStockItem={item => {
-                  setStockInitialCategory(undefined);
-                  setEditStockItem(item);
-                  setStockModalOpen(true);
-                }}
+                onEditStockItem={
+                  effectivePermissions.canEditInventory
+                    ? item => {
+                        setStockInitialCategory(undefined);
+                        setEditStockItem(item);
+                        setStockModalOpen(true);
+                      }
+                    : undefined
+                }
                 onOpenUsedMobiles={() => setUsedMobilesModalOpen(true)}
               />
             )}
 
-            {activeTab === 'dashboard' && (data.currentRole || 'admin') === 'admin' && (
+            {activeTab === 'dashboard' && effectivePermissions.canViewDashboard && (
               <DashboardTab
                 data={data}
+                permissions={effectivePermissions}
                 onSwitchTab={handleSelectTab}
                 onOpenModal={handleOpenModal}
                 onOpenSettings={() => setTabSettingsModalOpen(true)}
               />
             )}
 
-            {activeTab === 'pos' && (
+            {activeTab === 'pos' && effectivePermissions.canCreateSale && (
               <PosTab
                 inventory={data.inventory}
                 sales={data.sales || []}
@@ -2706,19 +2797,23 @@ function AppContent() {
                 onOpenPosSettings={() => setTabSettingsModalOpen(true)}
                 onCompleteSale={handleCompleteSale}
                 onCompleteEditedSale={handleReplaceEditedSale}
-                onOpenAddStock={() => {
-                  setEditStockItem(null);
-                  setStockInitialCategory(undefined);
-                  setStockModalOpen(true);
-                }}
+                onOpenAddStock={
+                  effectivePermissions.canEditInventory
+                    ? () => {
+                        setEditStockItem(null);
+                        setStockInitialCategory(undefined);
+                        setStockModalOpen(true);
+                      }
+                    : undefined
+                }
                 onOpenPdfReport={() => handleOpenPdfReport('sales')}
-                onOpenSalesReturn={handleOpenSalesReturn}
+                onOpenSalesReturn={effectivePermissions.canProcessReturns ? handleOpenSalesReturn : undefined}
                 onViewReceipt={sale => {
                   setActiveReceiptSale(sale);
                   setReceiptModalOpen(true);
                 }}
-                onCancelSale={handleCancelSale}
-                onDeleteSale={handleDeleteSale}
+                onCancelSale={effectivePermissions.canDeleteSale ? handleCancelSale : undefined}
+                onDeleteSale={effectivePermissions.canDeleteSale ? handleDeleteSale : undefined}
                 onUpdateSale={handleUpdateSale}
                 onUpdateOnlineAccount={handleUpdateOnlineAccount}
                 saleToEdit={saleToEdit}
@@ -2727,7 +2822,7 @@ function AppContent() {
               />
             )}
 
-            {activeTab === 'inventory' && (
+            {activeTab === 'inventory' && effectivePermissions.canViewInventory && (
               <InventoryTab
                 inventory={data.inventory}
                 currency={data.settings.currency}
@@ -2738,6 +2833,7 @@ function AppContent() {
                 supplierPurchases={data.supplierPurchases || []}
                 imeiRecords={data.imeiRecords || []}
                 isAdmin={(data.currentRole || 'admin') === 'admin'}
+                permissions={effectivePermissions}
                 onOpenAddModal={() => {
                   setEditStockItem(null);
                   setStockInitialCategory(undefined);
@@ -2765,7 +2861,7 @@ function AppContent() {
               />
             )}
 
-            {activeTab === 'purchases' && (
+            {activeTab === 'purchases' && effectivePermissions.canManagePurchases && (
               <PurchasesTab
                 purchases={data.supplierPurchases || []}
                 currency={data.settings.currency}
@@ -2777,6 +2873,7 @@ function AppContent() {
                 onlineAccounts={data.onlineAccounts || []}
                 appData={data}
                 isAdmin={(data.currentRole || 'admin') === 'admin'}
+                permissions={effectivePermissions}
                 currentUserId={data.currentUser?.id}
                 currentUserName={data.currentUser?.name}
                 onSavePurchase={handleSavePurchase}
@@ -2793,11 +2890,11 @@ function AppContent() {
               />
             )}
 
-            {activeTab === 'barcode' && (
+            {activeTab === 'barcode' && effectivePermissions.canViewInventory && (
               <BarcodeGenerator inventory={data.inventory} settings={data.settings} />
             )}
 
-            {activeTab === 'khata' && (
+            {activeTab === 'khata' && effectivePermissions.canManageKhata && (
               <KhataTab
                 khata={data.khata}
                 settings={data.settings}
@@ -2805,6 +2902,7 @@ function AppContent() {
                 salesReturns={data.salesReturns || []}
                 supplierPurchases={data.supplierPurchases || []}
                 isAdmin={(data.currentRole || 'admin') === 'admin'}
+                permissions={effectivePermissions}
                 onOpenAddModal={() => setAddKhataModalOpen(true)}
                 onOpenSettleModal={cust => {
                   setSettleCustomer(cust);
@@ -2819,10 +2917,14 @@ function AppContent() {
                   setActiveReceiptSale(sale);
                   setReceiptModalOpen(true);
                 }}
-                onEditSale={sale => {
-                  setSaleToEdit(sale);
-                  handleSelectTab('pos');
-                }}
+                onEditSale={
+                  effectivePermissions.canCreateSale
+                    ? sale => {
+                        setSaleToEdit(sale);
+                        handleSelectTab('pos');
+                      }
+                    : undefined
+                }
                 selectedCustomerId={selectedKhataCustomerId}
                 onClearSelectedCustomer={() => setSelectedKhataCustomerId(null)}
                 onOpenPdfReport={() => handleOpenPdfReport('khata')}
@@ -2831,11 +2933,13 @@ function AppContent() {
               />
             )}
 
-            {activeTab === 'expenses' && (
+            {activeTab === 'expenses' && effectivePermissions.canManageExpenses && (
               <ExpensesTab
                 expenses={data.expenses}
                 currency={data.settings.currency}
                 categories={data.expenseCategories || defaultExpenseCategories}
+                isAdmin={(data.currentRole || 'admin') === 'admin'}
+                permissions={effectivePermissions}
                 onOpenAddModal={() => setExpenseModalOpen(true)}
                 onOpenManageCategories={() => setExpenseCategoryModalOpen(true)}
                 onDeleteExpense={handleDeleteExpense}
@@ -2845,9 +2949,11 @@ function AppContent() {
               />
             )}
 
-            {activeTab === 'dailyClosing' && (
+            {activeTab === 'dailyClosing' && effectivePermissions.canManageDailyClosing && (
               <DailyClosingTab
                 data={data}
+                isAdmin={(data.currentRole || 'admin') === 'admin'}
+                permissions={effectivePermissions}
                 onSaveClosing={handleSaveDailyClosing}
                 onDeleteClosing={handleDeleteDailyClosing}
                 onAddOnlineAccount={handleAddOnlineAccount}
@@ -2859,23 +2965,28 @@ function AppContent() {
               />
             )}
 
-            {activeTab === 'reports' && (data.currentRole || 'admin') === 'admin' && (
+            {activeTab === 'reports' && effectivePermissions.canViewReports && (
               <ReportsTab
                 data={data}
+                permissions={effectivePermissions}
                 onViewReceipt={sale => {
                   setActiveReceiptSale(sale);
                   setReceiptModalOpen(true);
                 }}
-                onOpenSalesReturn={handleOpenSalesReturn}
-                onEditSale={sale => {
-                  setSaleToEdit(sale);
-                  handleSelectTab('pos');
-                }}
-                onDeleteSale={handleDeleteSale}
+                onOpenSalesReturn={effectivePermissions.canProcessReturns ? handleOpenSalesReturn : undefined}
+                onEditSale={
+                  effectivePermissions.canCreateSale
+                    ? sale => {
+                        setSaleToEdit(sale);
+                        handleSelectTab('pos');
+                      }
+                    : undefined
+                }
+                onDeleteSale={effectivePermissions.canDeleteSale ? handleDeleteSale : undefined}
               />
             )}
 
-            {activeTab === 'activity' && (data.currentRole || 'admin') === 'admin' && (
+            {activeTab === 'activity' && effectivePermissions.canViewAuditLogs && (
               <ActivityCenterTab
                 activities={data.activities || []}
                 onClearActivities={() => {
@@ -2913,6 +3024,59 @@ function AppContent() {
                 onOpenPdfReport={() => handleOpenPdfReport('activity')}
               />
             )}
+
+            {activeTab === 'settings' && effectivePermissions.canChangeSettings && (
+              <Settings
+                isFullScreenPage
+                onClose={() => handleSelectTab(getRootTab())}
+                onBackToHome={() => handleSelectTab(getRootTab())}
+                settings={data.settings}
+                onSaveSettings={handleSaveSettings}
+                fullData={data}
+                onRecoverMissingData={handleRecoverMissingData}
+                permissions={effectivePermissions}
+                onReplaceData={(newData: AppData) => {
+                  const now = new Date().toISOString();
+                  const stamped: AppData = {
+                    ...newData,
+                    lastModified: now,
+                    settingsUpdatedAt: now,
+                    categoriesUpdatedAt: now,
+                    expenseCategoriesUpdatedAt: now,
+                    onlineAccountsUpdatedAt: now,
+                    tabPreferencesUpdatedAt: now,
+                    usersUpdatedAt: now,
+                    migrationDone: true,
+                    currentUser: data.currentUser,
+                    currentRole: data.currentRole || data.currentUser?.role || 'admin',
+                  };
+                  clearOfflineSaleJournal(DEFAULT_STORE_ID);
+                  setData(stamped);
+                  saveStoredData(stamped, DEFAULT_STORE_ID);
+                  saveAppDataToFirestore(stamped, DEFAULT_STORE_ID).catch(() => {});
+                  showToast('Backup restored successfully', 'success');
+                }}
+                onUpdateUsers={(users: UserAccount[]) => {
+                  const now = new Date().toISOString();
+                  const activeSid = DEFAULT_STORE_ID;
+                  const updatedData = {
+                    ...data,
+                    users,
+                    usersUpdatedAt: now,
+                    lastModified: now,
+                  };
+                  setData(updatedData);
+                  saveStoredData(updatedData, activeSid);
+                  saveRootConfigToFirestore(
+                    { users, usersUpdatedAt: now },
+                    activeSid
+                  ).catch(err => {
+                    console.warn('Firestore users sync warning:', err);
+                  });
+                  users.forEach(u => saveUserToFirestore(u, activeSid).catch(() => {}));
+                }}
+              />
+            )}
           </div>
         </main>
       </div>
@@ -2937,6 +3101,7 @@ function AppContent() {
         onRenameCategory={handleRenameCategory}
         onStockAdjustment={handleStockAdjustment}
         isAdmin={(data.currentRole || 'admin') === 'admin'}
+        permissions={effectivePermissions}
         khata={data.khata || []}
         supplierPurchases={data.supplierPurchases || []}
       />
@@ -2949,6 +3114,7 @@ function AppContent() {
         settings={data.settings}
         supplierPurchases={data.supplierPurchases || []}
         isAdmin={(data.currentRole || 'admin') === 'admin'}
+        permissions={effectivePermissions}
         onOpenAddUsedStock={() => {
           setEditStockItem(null);
           setStockInitialCategory('Used Android');
@@ -3005,55 +3171,6 @@ function AppContent() {
         onRenameCategory={handleRenameExpenseCategory}
       />
 
-      <SettingsModal
-        isOpen={settingsModalOpen}
-        onClose={() => setSettingsModalOpen(false)}
-        settings={data.settings}
-        onSaveSettings={handleSaveSettings}
-        fullData={data}
-        onRecoverMissingData={handleRecoverMissingData}
-        onReplaceData={(newData: AppData) => {
-          const now = new Date().toISOString();
-          const stamped: AppData = {
-            ...newData,
-            lastModified: now,
-            settingsUpdatedAt: now,
-            categoriesUpdatedAt: now,
-            expenseCategoriesUpdatedAt: now,
-            onlineAccountsUpdatedAt: now,
-            tabPreferencesUpdatedAt: now,
-            usersUpdatedAt: now,
-            migrationDone: true,
-            currentUser: data.currentUser,
-            currentRole: data.currentRole || data.currentUser?.role || 'admin',
-          };
-          clearOfflineSaleJournal(DEFAULT_STORE_ID);
-          setData(stamped);
-          saveStoredData(stamped, DEFAULT_STORE_ID);
-          saveAppDataToFirestore(stamped, DEFAULT_STORE_ID).catch(() => {});
-          showToast('Backup restored successfully', 'success');
-        }}
-        onUpdateUsers={(users: UserAccount[]) => {
-          const now = new Date().toISOString();
-          const activeSid = DEFAULT_STORE_ID;
-          const updatedData = {
-            ...data,
-            users,
-            usersUpdatedAt: now,
-            lastModified: now,
-          };
-          setData(updatedData);
-          saveStoredData(updatedData, activeSid);
-          saveRootConfigToFirestore(
-            { users, usersUpdatedAt: now },
-            activeSid
-          ).catch(err => {
-            console.warn('Firestore users sync warning:', err);
-          });
-          users.forEach(u => saveUserToFirestore(u, activeSid).catch(() => {}));
-        }}
-      />
-
       <TabSettingsModal
         isOpen={tabSettingsModalOpen}
         onClose={() => setTabSettingsModalOpen(false)}
@@ -3098,16 +3215,24 @@ function AppContent() {
         onClose={() => setReceiptModalOpen(false)}
         sale={activeReceiptSale}
         settings={data.settings}
-        onOpenSalesReturn={sale => {
-          setReceiptModalOpen(false);
-          handleOpenSalesReturn(sale);
-        }}
-        onEditSale={sale => {
-          setReceiptModalOpen(false);
-          setSaleToEdit(sale);
-          handleSelectTab('pos');
-        }}
-        onDeleteSale={handleDeleteSale}
+        onOpenSalesReturn={
+          effectivePermissions.canProcessReturns
+            ? sale => {
+                setReceiptModalOpen(false);
+                handleOpenSalesReturn(sale);
+              }
+            : undefined
+        }
+        onEditSale={
+          effectivePermissions.canCreateSale
+            ? sale => {
+                setReceiptModalOpen(false);
+                setSaleToEdit(sale);
+                handleSelectTab('pos');
+              }
+            : undefined
+        }
+        onDeleteSale={effectivePermissions.canDeleteSale ? handleDeleteSale : undefined}
       />
 
       <SalesReturnModal
@@ -3131,6 +3256,7 @@ function AppContent() {
         isOpen={pdfModalOpen}
         onClose={() => setPdfModalOpen(false)}
         data={data}
+        permissions={effectivePermissions}
         tab={pdfModalTab}
         initialCategory={pdfModalCategory}
       />

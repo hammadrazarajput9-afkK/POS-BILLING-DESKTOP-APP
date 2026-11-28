@@ -29,6 +29,7 @@ export interface PdfExportModalProps {
   onClose: () => void;
   tab: 'sales' | 'inventory' | 'khata' | 'expenses' | 'activity' | 'dailyClosing' | 'purchases';
   data: AppData;
+  permissions?: import('../types').RolePermissions;
   initialCategory?: string;
 }
 
@@ -37,10 +38,12 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
   onClose,
   tab,
   data,
+  permissions,
   initialCategory,
 }) => {
   const { showToast } = useToast();
   const isAdmin = (data.currentRole || 'admin') === 'admin';
+  const canViewCost = permissions?.canViewCostAndProfit ?? isAdmin;
   const [filterType, setFilterType] = useState<DateFilterRange['type']>('monthly');
   const [startDate, setStartDate] = useState(() => {
     const d = new Date();
@@ -216,7 +219,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
 
       return {
         count: `${filtered.length} Products (${totalUnits} Units)`,
-        detail: isAdmin
+        detail: canViewCost
           ? `Stock Cost: ${currency} ${totalCost.toLocaleString()} | Retail: ${currency} ${totalRetail.toLocaleString()} | Margin: ${currency} ${margin.toLocaleString()}`
           : '',
         scope: selectedCategory === 'all' ? 'All Categories (Entire Store)' : `Category: ${selectedCategory}`,
@@ -282,7 +285,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
       };
     }
     return { count: '0 items', detail: '', scope: label };
-  }, [tab, data, start, end, label, selectedCategory, stockStatusFilter]);
+  }, [tab, data, start, end, label, selectedCategory, stockStatusFilter, canViewCost]);
 
   if (!isOpen) return null;
 
@@ -296,7 +299,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
         categoryFilter: selectedCategory,
         stockStatusFilter,
         includePartyDetails,
-        includeCostValuation: isAdmin,
+        includeCostValuation: canViewCost,
       });
       showToast('PDF Report generated and downloaded successfully!', 'success');
       onClose();
@@ -506,7 +509,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
           {tab === 'inventory' ? (
             <ul className="list-disc pl-4 space-y-0.5">
               <li>Shop Business Header (Name, Phone, Address & Timestamp)</li>
-              <li>Clean columns only: Product Name, Qty, IMEI{isAdmin ? ', Cost Price,' : ''} &amp; Sale Price</li>
+              <li>Clean columns only: Product Name, Qty, IMEI{canViewCost ? ', Cost Price,' : ''} &amp; Sale Price</li>
               <li>Exact unique IMEIs per unit (no duplicate IMEI numbers)</li>
               <li>A4 Landscape layout with clean stock count summary</li>
             </ul>

@@ -16,9 +16,10 @@ import {
   Smartphone,
   Home,
 } from 'lucide-react';
-import { AppData, ShopSettings, UserRole, UserAccount } from '../types';
+import { AppData, ShopSettings, UserRole, UserAccount, RolePermissions } from '../types';
 import { OnlineStatusBadge } from './OnlineStatusBadge';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { getEffectiveRolePermissions } from '../utils/permissions';
 
 interface HeaderProps {
   activeTab: string;
@@ -35,6 +36,7 @@ interface HeaderProps {
   onLogout?: () => void;
   onRefreshData?: () => void;
   appData?: AppData;
+  permissions?: RolePermissions;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -52,9 +54,12 @@ export const Header: React.FC<HeaderProps> = ({
   onLogout,
   onRefreshData,
   appData,
+  permissions,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [logoError, setLogoError] = useState(false);
+
+  const effectivePerms = permissions || getEffectiveRolePermissions(currentRole, settings?.salesmanPermissions);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -71,16 +76,16 @@ export const Header: React.FC<HeaderProps> = ({
     dashboard: { title: 'Dashboard Overview', shortTitle: 'Dashboard', subtitle: 'Live business metrics & real-time cash drawer' },
     pos: { title: 'POS & Billing Terminal', shortTitle: 'POS Billing', subtitle: 'Search products, build cart, print bills' },
     inventory: { title: 'Inventory Master', shortTitle: 'Inventory', subtitle: 'Manage phone devices, IMEI tracking, and retail stock' },
-    purchases:
-      currentRole === 'salesman'
-        ? { title: 'Stock Inward', shortTitle: 'Stock Inward', subtitle: 'Record inward stock and party names' }
-        : { title: 'Supplier Purchases & Stock Inward', shortTitle: 'Purchases', subtitle: 'Record stock received from parties and suppliers' },
+    purchases: !effectivePerms.canViewSupplierFinancials
+      ? { title: 'Stock Inward', shortTitle: 'Stock Inward', subtitle: 'Record inward stock and party names' }
+      : { title: 'Supplier Purchases & Stock Inward', shortTitle: 'Purchases', subtitle: 'Record stock received from parties and suppliers' },
     barcode: { title: 'Barcode Label Generator', shortTitle: 'Barcodes', subtitle: 'Generate and print custom 1D Code128 barcodes' },
     khata: { title: 'Customer Credit & Ledger', shortTitle: 'Khata Ledger', subtitle: 'Track customer balances, phone numbers, and payment records' },
     expenses: { title: 'Daily Expense', shortTitle: 'Expenses', subtitle: 'Record shop rent, refreshment, utilities and operational costs' },
     dailyClosing: { title: 'Daily Closing', shortTitle: 'Daily Closing', subtitle: 'Physical cash notes tally, expected cash & WhatsApp export' },
     reports: { title: 'Financial Reports', shortTitle: 'Reports', subtitle: 'Business performance, sales analytics, and profit summary' },
     activity: { title: 'Activity Center', shortTitle: 'Activity', subtitle: 'Rolling 24-hour audit log (resets automatically)' },
+    settings: { title: 'Shop Settings & Controls', shortTitle: 'Settings', subtitle: 'Store profile, branding, backups & salesman permissions' },
   };
 
   const current = titles[activeTab] || { title: 'Dashboard', shortTitle: 'Dashboard', subtitle: '' };
@@ -196,37 +201,43 @@ export const Header: React.FC<HeaderProps> = ({
         )}
 
         {/* Quick Sale (sm+) */}
-        <button
-          type="button"
-          onClick={() => onSwitchTab('pos')}
-          className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-xs shadow-sm shadow-blue-600/25 transition cursor-pointer shrink-0 active:scale-95"
-        >
-          <ShoppingCart className="w-3.5 h-3.5" />
-          <span>New Sale</span>
-        </button>
+        {effectivePerms.canCreateSale && (
+          <button
+            type="button"
+            onClick={() => onSwitchTab('pos')}
+            className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-xs shadow-sm shadow-blue-600/25 transition cursor-pointer shrink-0 active:scale-95"
+          >
+            <ShoppingCart className="w-3.5 h-3.5" />
+            <span>New Sale</span>
+          </button>
+        )}
 
         {/* Desktop-only Quick Shortcuts */}
-        <button
-          type="button"
-          onClick={() => onSwitchTab('barcode')}
-          className="hidden xl:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl ios-liquid-chip text-slate-700 font-bold text-xs cursor-pointer shrink-0"
-        >
-          <Barcode className="w-3.5 h-3.5 text-blue-600" />
-          <span>Barcodes</span>
-        </button>
+        {effectivePerms.canViewInventory && (
+          <button
+            type="button"
+            onClick={() => onSwitchTab('barcode')}
+            className="hidden xl:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl ios-liquid-chip text-slate-700 font-bold text-xs cursor-pointer shrink-0"
+          >
+            <Barcode className="w-3.5 h-3.5 text-blue-600" />
+            <span>Barcodes</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onOpenModal('expense')}
-          className="hidden lg:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl ios-liquid-chip text-rose-700 font-bold text-xs cursor-pointer shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5 text-rose-600" />
-          <span>Add Expense</span>
-        </button>
+        {effectivePerms.canManageExpenses && (
+          <button
+            type="button"
+            onClick={() => onOpenModal('expense')}
+            className="hidden lg:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl ios-liquid-chip text-rose-700 font-bold text-xs cursor-pointer shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5 text-rose-600" />
+            <span>Add Expense</span>
+          </button>
+        )}
 
-        {/* Desktop Admin Icons */}
+        {/* Desktop Admin / Permitted Controls */}
         <div className="hidden md:flex items-center gap-1">
-          {onOpenTabSettings && currentRole === 'admin' && (
+          {onOpenTabSettings && (currentRole === 'admin' || effectivePerms.canChangeSettings) && (
             <button
               type="button"
               onClick={onOpenTabSettings}
@@ -237,7 +248,7 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           )}
 
-          {currentRole === 'admin' && (
+          {effectivePerms.canViewAuditLogs && (
             <button
               type="button"
               onClick={() => onSwitchTab('activity')}
@@ -267,11 +278,15 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           )}
 
-          {currentRole === 'admin' && (
+          {effectivePerms.canChangeSettings && (
             <button
               type="button"
               onClick={onOpenSettings}
-              className="w-9 h-9 flex items-center justify-center text-slate-500 hover:text-slate-800 rounded-xl hover:bg-slate-100 transition cursor-pointer"
+              className={`w-9 h-9 flex items-center justify-center rounded-xl transition cursor-pointer ${
+                activeTab === 'settings'
+                  ? 'bg-blue-50 text-blue-600'
+                  : 'text-slate-500 hover:text-slate-800 hover:bg-slate-100'
+              }`}
               title="Shop Profile & Settings"
             >
               <Settings className="w-4 h-4" />
@@ -355,32 +370,38 @@ export const Header: React.FC<HeaderProps> = ({
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => closeAndRun(() => onSwitchTab('pos'))}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-blue-700 bg-blue-50/70 hover:bg-blue-100 transition cursor-pointer"
-            >
-              <ShoppingCart className="w-4 h-4 text-blue-600" />
-              <span>New Sale (POS)</span>
-            </button>
+            {effectivePerms.canCreateSale && (
+              <button
+                type="button"
+                onClick={() => closeAndRun(() => onSwitchTab('pos'))}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-blue-700 bg-blue-50/70 hover:bg-blue-100 transition cursor-pointer"
+              >
+                <ShoppingCart className="w-4 h-4 text-blue-600" />
+                <span>New Sale (POS)</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={() => closeAndRun(() => onOpenModal('expense'))}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-rose-700 hover:bg-rose-50 transition cursor-pointer"
-            >
-              <Plus className="w-4 h-4 text-rose-600" />
-              <span>Add Expense</span>
-            </button>
+            {effectivePerms.canManageExpenses && (
+              <button
+                type="button"
+                onClick={() => closeAndRun(() => onOpenModal('expense'))}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-rose-700 hover:bg-rose-50 transition cursor-pointer"
+              >
+                <Plus className="w-4 h-4 text-rose-600" />
+                <span>Add Expense</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={() => closeAndRun(() => onSwitchTab('barcode'))}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
-            >
-              <Barcode className="w-4 h-4 text-blue-600" />
-              <span>Barcode Generator</span>
-            </button>
+            {effectivePerms.canViewInventory && (
+              <button
+                type="button"
+                onClick={() => closeAndRun(() => onSwitchTab('barcode'))}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+              >
+                <Barcode className="w-4 h-4 text-blue-600" />
+                <span>Barcode Generator</span>
+              </button>
+            )}
 
             {canInstall && !isInstalled && (
               <button
@@ -410,10 +431,10 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
 
-            {currentRole === 'admin' && (
+            {(currentRole === 'admin' || effectivePerms.canViewAuditLogs || effectivePerms.canChangeSettings) && (
               <>
                 <div className="border-t border-slate-100 my-1" />
-                {onOpenTabSettings && (
+                {onOpenTabSettings && (currentRole === 'admin' || effectivePerms.canChangeSettings) && (
                   <button
                     type="button"
                     onClick={() => closeAndRun(onOpenTabSettings)}
@@ -423,22 +444,26 @@ export const Header: React.FC<HeaderProps> = ({
                     <span>Tab Settings</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => closeAndRun(() => onSwitchTab('activity'))}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
-                >
-                  <Activity className="w-4 h-4 text-slate-500" />
-                  <span>Activity Center</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => closeAndRun(onOpenSettings)}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
-                >
-                  <Settings className="w-4 h-4 text-slate-500" />
-                  <span>Shop Profile &amp; Settings</span>
-                </button>
+                {effectivePerms.canViewAuditLogs && (
+                  <button
+                    type="button"
+                    onClick={() => closeAndRun(() => onSwitchTab('activity'))}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+                  >
+                    <Activity className="w-4 h-4 text-slate-500" />
+                    <span>Activity Center</span>
+                  </button>
+                )}
+                {effectivePerms.canChangeSettings && (
+                  <button
+                    type="button"
+                    onClick={() => closeAndRun(onOpenSettings)}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+                  >
+                    <Settings className="w-4 h-4 text-slate-500" />
+                    <span>Shop Profile &amp; Settings</span>
+                  </button>
+                )}
               </>
             )}
           </div>

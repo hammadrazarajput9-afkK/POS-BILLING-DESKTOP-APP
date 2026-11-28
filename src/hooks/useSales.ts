@@ -25,6 +25,7 @@ import {
   removeSaleFromJournal,
 } from '../utils/storage';
 import { generateEntityId } from '../utils/id';
+import { hasPermission } from '../utils/permissions';
 
 const formatSaleProductSummary = (items: SaleItem[]) => {
   if (!items || items.length === 0) return 'Sale Transaction';
@@ -59,6 +60,10 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
    * and Atomic Firestore Sub-collection sync.
    */
   const handleCompleteSale = async (sale: SaleRecord) => {
+    if (!hasPermission(data.currentRole || 'admin', 'canCreateSale', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: POS billing & sales are restricted by Admin', 'error');
+      return;
+    }
     const now = new Date().toISOString();
     const saleWithTs: SaleRecord = {
       ...sale,
@@ -317,6 +322,10 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
     permanent: boolean = false,
     reason: string = 'Customer request / voided'
   ) => {
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteSale', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Cancelling or deleting invoices is restricted by Admin', 'error');
+      return;
+    }
     const now = new Date().toISOString();
     const targetSale = data.sales.find(s => s.invNo === invNo);
     const restoredInventoryToSync: typeof data.inventory = [];
@@ -491,6 +500,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                     date: now,
                     type: 'debit' as const,
                     amount: sale.amountDue!,
+                    originalInvNo: sale.invNo,
+                    entrySource: 'cart' as const,
                     note: `Invoice #${sale.invNo} ${permanent ? 'Permanently Deleted' : 'Cancelled/Voided'}`,
                   },
                   ...c.history,
@@ -925,11 +936,19 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
   };
 
   const handleOpenSalesReturn = (sale?: SaleRecord | null) => {
+    if (!hasPermission(data.currentRole || 'admin', 'canProcessReturns', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Sales returns & refunds are restricted by Admin', 'error');
+      return;
+    }
     setSalesReturnInitialSale(sale || null);
     setSalesReturnModalOpen(true);
   };
 
   const handleSaveSalesReturn = (returnRecord: SalesReturnRecord) => {
+    if (!hasPermission(data.currentRole || 'admin', 'canProcessReturns', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Sales returns & refunds are restricted by Admin', 'error');
+      return;
+    }
     const now = new Date().toISOString();
     const origSale = data.sales.find(s => s.invNo === returnRecord.originalInvNo);
 
@@ -1126,6 +1145,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             paymentMethod: returnWithTs.refundPaymentMethod,
             returnNo: returnWithTs.returnNo,
             originalInvNo: returnWithTs.originalInvNo,
+            entrySource: 'return' as const,
             returnReason: combinedReturnReason,
             returnedItemsSummary,
             note: `Sales Return #${returnWithTs.returnNo} for Inv #${returnWithTs.originalInvNo} • ${productReasonSummary}`,
@@ -1175,6 +1195,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                     paymentMethod: returnWithTs.refundPaymentMethod,
                     returnNo: returnWithTs.returnNo,
                     originalInvNo: returnWithTs.originalInvNo,
+                    entrySource: 'return' as const,
                     returnReason: combinedReturnReason,
                     returnedItemsSummary,
                     note: `Sales Return #${returnWithTs.returnNo} for Inv #${returnWithTs.originalInvNo} • ${productReasonSummary}`,

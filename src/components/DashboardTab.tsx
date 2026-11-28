@@ -43,9 +43,11 @@ import {
 import { TotpSetupModal } from './TotpSetupModal';
 import { saveUserToFirestore } from '../utils/storage';
 import { useToast } from './Toast';
+import { RolePermissions } from '../types';
 
 interface DashboardTabProps {
   data: AppData;
+  permissions?: RolePermissions;
   onSwitchTab: (tab: string) => void;
   onOpenModal: (modal: 'stock' | 'khata' | 'expense') => void;
   onOpenSettings?: () => void;
@@ -53,10 +55,13 @@ interface DashboardTabProps {
 
 const DashboardTabComponent: React.FC<DashboardTabProps> = ({
   data,
+  permissions,
   onSwitchTab,
   onOpenModal,
   onOpenSettings,
 }) => {
+  const isAdminRole = (data.currentRole || 'admin') === 'admin';
+  const canViewFinancials = permissions?.canViewCostAndProfit ?? isAdminRole;
   const localTodayStr = useMemo(() => {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -256,8 +261,8 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
   };
 
   const openMetricDetail = (metric: 'profit' | 'expenses' | 'outflow' | 'stock' | 'credit') => {
-    if (metric !== 'credit' && data.currentRole === 'salesman') {
-      showToast('Permission Denied: Financial profit/expense/stock asset details are restricted to Administrators', 'warning');
+    if (metric !== 'credit' && !canViewFinancials) {
+      showToast('Restricted: Profit/expense/outflow/stock valuation details are currently restricted', 'warning');
       return;
     }
     setMetricDetailSearch('');
@@ -624,7 +629,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
               </div>
             </div>
             <div>
-              {data.currentRole === 'salesman' ? (
+              {!canViewFinancials ? (
                 <span className="text-xs font-bold text-slate-400 dark:text-neutral-500 flex items-center gap-1 py-0.5">
                   <Lock className="w-3.5 h-3.5 text-slate-400" /> Restricted
                 </span>
@@ -662,7 +667,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
               </div>
             </div>
             <div>
-              {data.currentRole === 'salesman' ? (
+              {!canViewFinancials ? (
                 <span className="text-xs font-bold text-slate-400 dark:text-neutral-500 flex items-center gap-1 py-0.5">
                   <Lock className="w-3.5 h-3.5 text-slate-400" /> Restricted
                 </span>
@@ -696,7 +701,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
               </div>
             </div>
             <div>
-              {data.currentRole === 'salesman' ? (
+              {!canViewFinancials ? (
                 <span className="text-xs font-bold text-slate-400 dark:text-neutral-500 flex items-center gap-1 py-0.5">
                   <Lock className="w-3.5 h-3.5 text-slate-400" /> Restricted
                 </span>
@@ -730,7 +735,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
               </div>
             </div>
             <div>
-              {data.currentRole === 'salesman' ? (
+              {!canViewFinancials ? (
                 <span className="text-xs font-bold text-slate-400 dark:text-neutral-500 flex items-center gap-1 py-0.5">
                   <Lock className="w-3.5 h-3.5 text-slate-400" /> Restricted
                 </span>
@@ -741,7 +746,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
               )}
               <p className="text-[10px] text-blue-600/80 dark:text-neutral-400 mt-0.5 font-bold flex items-center justify-between truncate group-hover:translate-x-0.5 transition-transform">
                 <span>{totalInStockUnits} units</span>
-                {data.currentRole !== 'salesman' && <ArrowRight className="w-3 h-3 shrink-0" />}
+                {canViewFinancials && <ArrowRight className="w-3 h-3 shrink-0" />}
               </p>
             </div>
           </div>

@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { InventoryItem, ItemCategory, StockAdjustment, SaleRecord, MobileVariant, SupplierPurchase, ImeiRecord, ActivityLog } from '../types';
+import { InventoryItem, ItemCategory, StockAdjustment, SaleRecord, MobileVariant, SupplierPurchase, ImeiRecord, ActivityLog, RolePermissions } from '../types';
 import {
   Search,
   Plus,
@@ -55,6 +55,7 @@ interface InventoryTabProps {
   supplierPurchases?: SupplierPurchase[];
   imeiRecords?: ImeiRecord[];
   isAdmin?: boolean;
+  permissions?: RolePermissions;
   onOpenAddModal: () => void;
   onOpenEditModal: (item: InventoryItem) => void;
   onDeleteItem: (id: string) => void;
@@ -79,6 +80,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
   supplierPurchases = [],
   imeiRecords = [],
   isAdmin = true,
+  permissions,
   onOpenAddModal,
   onOpenEditModal,
   onDeleteItem,
@@ -93,6 +95,10 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
   onBackToHome,
 }) => {
   const { showToast } = useToast();
+  const canViewCost = permissions?.canViewCostAndProfit ?? isAdmin;
+  const canEdit = permissions?.canEditInventory ?? true;
+  const canDelete = permissions?.canDeleteInventory ?? isAdmin;
+  const canViewSupplierMoney = permissions?.canViewSupplierFinancials ?? isAdmin;
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [inventoryTab, setInventoryTab] = useState<'all' | 'low' | 'archived'>('all');
@@ -655,11 +661,11 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
       return;
     }
 
-    const headers = isAdmin
+    const headers = canViewCost
       ? ['ID', 'Product Name', 'Category', 'Status', 'IMEI', 'Cost Price', 'Sale Price', 'Stock Qty']
       : ['ID', 'Product Name', 'Category', 'Status', 'IMEI', 'Sale Price', 'Stock Qty'];
     const rows = inventory.map(i =>
-      isAdmin
+      canViewCost
         ? [
             i.id,
             `"${i.name}"`,
@@ -718,15 +724,17 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsCategoryModalOpen(true)}
-                className="px-2.5 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold transition cursor-pointer inline-flex items-center gap-1"
-                title="Manage Categories"
-              >
-                <Tag className="w-3 h-3" />
-                <span className="hidden sm:inline">Categories</span>
-              </button>
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() => setIsCategoryModalOpen(true)}
+                  className="px-2.5 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold transition cursor-pointer inline-flex items-center gap-1"
+                  title="Manage Categories"
+                >
+                  <Tag className="w-3 h-3" />
+                  <span className="hidden sm:inline">Categories</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -778,7 +786,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         {/* Overlapping Frosted Valuation & Stock Card */}
         <div className="-mt-8 mx-2 sm:mx-4 ios-liquid-surface rounded-2xl px-3.5 py-3 relative z-10">
           <div className="flex items-center justify-between gap-2 mb-1.5">
-            {isAdmin ? (
+            {canViewCost ? (
               <button
                 type="button"
                 onClick={() => setHideValuation(prev => !prev)}
@@ -817,7 +825,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
             </div>
           </div>
 
-          {isAdmin ? (
+          {canViewCost ? (
             <>
               <div className="flex items-center justify-between gap-2">
                 <div className="flex-1 text-center py-0.5">
@@ -1014,7 +1022,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            {onOpenAddUsedStock && (
+            {canEdit && onOpenAddUsedStock && (
               <button
                 type="button"
                 onClick={onOpenAddUsedStock}
@@ -1154,7 +1162,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                       <th className="p-3">Category</th>
                       <th className="p-3">Status</th>
                       <th className="p-3">IMEI / Barcode</th>
-                      {isAdmin && <th className="p-3 text-right">Cost Price</th>}
+                      {canViewCost && <th className="p-3 text-right">Cost Price</th>}
                       <th className="p-3 text-right">Sale Price</th>
                       <th className="p-3 text-center">In Stock</th>
                       <th className="p-3 text-center">Actions</th>
@@ -1163,7 +1171,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {filtered.length === 0 ? (
                       <tr>
-                        <td colSpan={isAdmin ? 8 : 7} className="text-center py-12 text-slate-400">
+                        <td colSpan={canViewCost ? 8 : 7} className="text-center py-12 text-slate-400">
                           <Package className="w-8 h-8 mx-auto mb-2 text-slate-300" />
                           <p className="font-semibold text-slate-700">No matching products found</p>
                           <p className="text-[11px] text-slate-400">Try adjusting your search query or category filter</p>
@@ -1289,7 +1297,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                                 <span className="text-slate-400 text-[11px]">--</span>
                               )}
                             </td>
-                            {isAdmin && (
+                            {canViewCost && (
                               <td className="p-3 text-right tabular-nums text-slate-600 font-medium">
                                 {(() => {
                                   const costs = (item.variants || [])
@@ -1329,65 +1337,60 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                               </span>
                             </td>
                             <td className="p-3 text-center">
-                              {isAdmin ? (
+                              {isArchived ? (
+                                canDelete ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => onRestoreItem && onRestoreItem(item.id)}
+                                      className="px-2 py-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition flex items-center gap-1 cursor-pointer"
+                                      title="Restore / Unarchive Product"
+                                    >
+                                      <RotateCcw className="w-3 h-3" /> Restore
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setProductToPermanentDelete(item)}
+                                      className="px-2 py-1 text-[11px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition flex items-center gap-1 cursor-pointer"
+                                      title="Permanently delete from database"
+                                    >
+                                      <Trash2 className="w-3 h-3 text-rose-600" /> Permanent Delete
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-[10px] text-slate-400 font-semibold bg-slate-100 px-2 py-0.5 rounded-md cursor-not-allowed"
+                                    title="Archived items locked for your role"
+                                  >
+                                    <Lock className="w-3 h-3 text-slate-400" />
+                                    Locked
+                                  </span>
+                                )
+                              ) : canEdit || canDelete ? (
                                 <div className="inline-flex items-center gap-1">
-                                  {isArchived ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => onRestoreItem && onRestoreItem(item.id)}
-                                        className="px-2 py-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition flex items-center gap-1 cursor-pointer"
-                                        title="Restore / Unarchive Product"
-                                      >
-                                        <RotateCcw className="w-3 h-3" /> Restore
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setProductToPermanentDelete(item)}
-                                        className="px-2 py-1 text-[11px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition flex items-center gap-1 cursor-pointer"
-                                        title="Permanently delete from database"
-                                      >
-                                        <Trash2 className="w-3 h-3 text-rose-600" /> Permanent Delete
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => onOpenEditModal(item)}
-                                        className="p-1 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
-                                        title="Edit Product"
-                                      >
-                                        <Edit2 className="w-3.5 h-3.5" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setProductToDelete(item)}
-                                        className="p-1 text-slate-500 hover:text-rose-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
-                                        title="Delete / Archive Product"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    </>
+                                  {canEdit && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenEditModal(item)}
+                                      className="p-1 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                                      title="Edit Product"
+                                    >
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  {canDelete && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setProductToDelete(item)}
+                                      className="p-1 text-slate-500 hover:text-rose-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                                      title="Delete / Archive Product"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
                                   )}
                                 </div>
-                              ) : isArchived ? (
-                                <span
-                                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 font-semibold bg-slate-100 px-2 py-0.5 rounded-md cursor-not-allowed"
-                                  title="Archived items locked in Salesman mode"
-                                >
-                                  <Lock className="w-3 h-3 text-slate-400" />
-                                  Locked
-                                </span>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenEditModal(item)}
-                                  className="px-2 py-1 text-[11px] font-bold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition inline-flex items-center gap-1 cursor-pointer"
-                                  title="Edit Product"
-                                >
-                                  <Edit2 className="w-3 h-3" /> Edit
-                                </button>
+                                <span className="text-[10px] text-slate-400 font-semibold">View Only</span>
                               )}
                             </td>
                           </tr>
@@ -1622,10 +1625,10 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="tabular-nums font-black text-blue-600 text-xs">
                             {currency} {Number(v.salePrice || selectedProductPopup.salePrice).toLocaleString()}
-                            {isAdmin && v.wholesalePrice !== undefined && v.wholesalePrice !== ''
+                            {canViewCost && v.wholesalePrice !== undefined && v.wholesalePrice !== ''
                               ? ` • WS: ${currency} ${Number(v.wholesalePrice).toLocaleString()}`
                               : ''}
-                            {isAdmin && v.costPrice ? ` (Cost: ${currency} ${Number(v.costPrice).toLocaleString()})` : ''}
+                            {canViewCost && v.costPrice ? ` (Cost: ${currency} ${Number(v.costPrice).toLocaleString()})` : ''}
                           </span>
                           <span className="tabular-nums text-xs font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">
                             {v.qty || 1} units
@@ -1760,7 +1763,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                             <span className="truncate">{sup.partyName}</span>
                           </div>
                           <div className="text-[10px] text-slate-500 truncate">
-                            {sup.billCount} bill(s){isAdmin && sup.partyPhone ? ` · ${sup.partyPhone}` : ''}
+                            {sup.billCount} bill(s){(canViewCost || canViewSupplierMoney) && sup.partyPhone ? ` · ${sup.partyPhone}` : ''}
                           </div>
                         </div>
                         <span className="tabular-nums text-xs font-black text-emerald-700 shrink-0">
@@ -1786,7 +1789,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                           </div>
                           <div className="text-[11px] text-slate-500 tabular-nums truncate">
                             Bill #{ent.billNo} · {new Date(ent.date).toLocaleDateString()}
-                            {isAdmin && ent.costPrice > 0 ? ` · Cost: ${currency} ${ent.costPrice.toLocaleString()}` : ''}
+                            {canViewCost && ent.costPrice > 0 ? ` · Cost: ${currency} ${ent.costPrice.toLocaleString()}` : ''}
                           </div>
                         </div>
                         <span className="tabular-nums font-extrabold text-slate-800 shrink-0">
@@ -1805,7 +1808,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
           <div className="pointer-events-none fixed bottom-0 left-0 right-0 z-20 px-3 sm:px-6 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-2">
             <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 flex-wrap">
-                {(isAdmin || selectedProductPopup.status !== 'ARCHIVED') && (
+                {canEdit && (isAdmin || canDelete || selectedProductPopup.status !== 'ARCHIVED') && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1818,7 +1821,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                     <Edit2 className="w-3.5 h-3.5" /> Edit Product
                   </button>
                 )}
-                {isAdmin && (
+                {canDelete && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1862,14 +1865,16 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         document.body
       )}
       {/* Floating Bottom Blue Pill CTA */}
-      <button
-        type="button"
-        onClick={onOpenAddModal}
-        className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom,0px))] right-4 z-30 h-11 px-4 rounded-full bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-black text-xs tracking-wide uppercase shadow-lg shadow-blue-600/30 flex items-center gap-2 transition cursor-pointer"
-      >
-        <Plus className="w-4 h-4" />
-        <span>ADD PRODUCT</span>
-      </button>
+      {canEdit && (
+        <button
+          type="button"
+          onClick={onOpenAddModal}
+          className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom,0px))] right-4 z-30 h-11 px-4 rounded-full bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-black text-xs tracking-wide uppercase shadow-lg shadow-blue-600/30 flex items-center gap-2 transition cursor-pointer"
+        >
+          <Plus className="w-4 h-4" />
+          <span>ADD PRODUCT</span>
+        </button>
+      )}
 
       {/* Category Management Modal with Data Safety Lock */}
       <CategoryModal

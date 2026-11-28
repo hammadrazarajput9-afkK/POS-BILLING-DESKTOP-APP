@@ -80,8 +80,8 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
       notes?: string;
     }
   ) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canEditInventory')) {
-      showToast('Permission Denied: Inventory editing is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canEditInventory', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Inventory editing is restricted by Admin', 'error');
       return;
     }
 
@@ -422,8 +422,8 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
    * Delete / Archive an Inventory item
    */
   const handleDeleteInventory = (id: string) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canDeleteInventory')) {
-      showToast('Permission Denied: Deleting inventory items is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteInventory', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Archiving inventory items is restricted by Admin', 'error');
       return;
     }
 
@@ -478,8 +478,8 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
    * Permanent Delete an Inventory item completely from state and Firestore (with tombstones)
    */
   const handlePermanentDeleteInventory = (id: string) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canDeleteInventory')) {
-      showToast('Permission Denied: Permanent deletion of inventory items is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteInventory', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Permanent deletion of inventory items is restricted by Admin', 'error');
       return;
     }
 
@@ -572,8 +572,8 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
    * Restore an archived inventory item
    */
   const handleRestoreInventory = (id: string) => {
-    if (!hasPermission(data.currentRole || 'admin', 'canDeleteInventory')) {
-      showToast('Permission Denied: Restoring archived inventory is restricted to Administrators', 'error');
+    if (!hasPermission(data.currentRole || 'admin', 'canDeleteInventory', data.settings?.salesmanPermissions)) {
+      showToast('Permission Denied: Restoring archived inventory is restricted by Admin', 'error');
       return;
     }
 

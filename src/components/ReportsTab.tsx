@@ -27,9 +27,11 @@ import {
 } from 'lucide-react';
 import { useToast } from './Toast';
 import { getEffectiveSaleFigures } from '../utils/profitCalculator';
+import { RolePermissions } from '../types';
 
 interface ReportsTabProps {
   data: AppData;
+  permissions?: RolePermissions;
   onViewReceipt: (sale: SaleRecord) => void;
   onOpenSalesReturn?: (sale?: SaleRecord | null) => void;
   onEditSale?: (sale: SaleRecord) => void;
@@ -62,6 +64,7 @@ const DATE_FILTER_OPTIONS: { id: DateFilterMode; label: string }[] = [
 
 const ReportsTabComponent: React.FC<ReportsTabProps> = ({
   data,
+  permissions,
   onViewReceipt,
   onOpenSalesReturn,
   onEditSale,
@@ -70,7 +73,11 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
   const { showToast } = useToast();
   const currency = data.settings.currency;
   const shopName = data.settings.shopName;
-  const isSalesman = data.currentRole === 'salesman';
+  const isAdminRole = (data.currentRole || 'admin') === 'admin';
+  const canViewFinancials = permissions?.canViewCostAndProfit ?? isAdminRole;
+  const canEditSalePerm = permissions?.canCreateSale ?? true;
+  const canDeleteSalePerm = permissions?.canDeleteSale ?? isAdminRole;
+  const canReturnPerm = permissions?.canProcessReturns ?? true;
 
   const [activeReportModal, setActiveReportModal] = useState<ReportType | null>(null);
   const [reportSearch, setReportSearch] = useState('');
@@ -347,8 +354,8 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
   }, [wholesaleSales]);
 
   const openReport = (type: ReportType) => {
-    if (type === 'pnl' && isSalesman) {
-      showToast('Restricted: Net Profit P&L Statement is restricted to Administrators', 'warning');
+    if (type === 'pnl' && !canViewFinancials) {
+      showToast('Restricted: Net Profit P&L Statement is currently restricted', 'warning');
       return;
     }
     setReportSearch('');
@@ -492,7 +499,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
       id: 'pnl',
       title: 'Profit & Loss',
       subtitle: 'COGS, gross & net margin',
-      metric: isSalesman ? 'Admin Only' : `${netMarginPercent}% Margin`,
+      metric: !canViewFinancials ? 'Restricted' : `${netMarginPercent}% Margin`,
       icon: <TrendingUp className="w-4 h-4" />,
       iconBg: 'bg-emerald-50 text-emerald-600',
       accentText: 'text-emerald-600',
@@ -728,10 +735,10 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
             </span>
             <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-600 transition shrink-0" />
           </div>
-          {isSalesman ? (
+          {!canViewFinancials ? (
             <>
               <p className="text-sm font-bold text-slate-400 mt-1.5">Restricted</p>
-              <p className="text-[11px] text-slate-400 mt-0.5">Admin access only</p>
+              <p className="text-[11px] text-slate-400 mt-0.5">Cost &amp; profit hidden</p>
             </>
           ) : (
             <>
@@ -782,7 +789,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
             <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-indigo-600 transition shrink-0" />
           </div>
           <p className="text-base sm:text-xl font-extrabold text-slate-900 tabular-nums mt-1.5 truncate">
-            {currency} {stockValuationCost.toLocaleString()}
+            {canViewFinancials ? `${currency} ${stockValuationCost.toLocaleString()}` : `${currency} ••••`}
           </p>
           <p className="text-[11px] text-slate-400 mt-0.5 truncate tabular-nums">
             {totalStockUnits.toLocaleString()} units on hand
@@ -924,7 +931,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                             sale.returnStatus === 'FULL' ? 'text-slate-400' : 'text-emerald-600'
                           }`}
                         >
-                          {isSalesman
+                          {!canViewFinancials
                             ? '••••'
                             : sale.returnStatus === 'FULL'
                             ? `${currency} 0`
@@ -940,7 +947,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                             >
                               <Printer className="w-3.5 h-3.5" />
                             </button>
-                            {onEditSale && sale.status !== 'CANCELLED' && (
+                            {canEditSalePerm && onEditSale && sale.status !== 'CANCELLED' && (
                               <button
                                 type="button"
                                 onClick={() => onEditSale(sale)}
@@ -950,7 +957,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                 <Edit className="w-3.5 h-3.5" />
                               </button>
                             )}
-                            {onDeleteSale && (
+                            {canDeleteSalePerm && onDeleteSale && (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -964,7 +971,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             )}
-                            {onOpenSalesReturn && sale.returnStatus !== 'FULL' && sale.status !== 'CANCELLED' && (
+                            {canReturnPerm && onOpenSalesReturn && sale.returnStatus !== 'FULL' && sale.status !== 'CANCELLED' && (
                               <button
                                 type="button"
                                 onClick={() => onOpenSalesReturn(sale)}
@@ -1127,7 +1134,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                 {/* Report Switcher Strip */}
                 <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
                   {reportModules
-                    .filter(m => !(m.id === 'pnl' && isSalesman))
+                    .filter(m => !(m.id === 'pnl' && !canViewFinancials))
                     .map(mod => {
                       const isCurrent = activeReportModal === mod.id;
                       return (
@@ -1221,12 +1228,14 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                   </div>
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">Cost (COGS)</span>
-                    <span className="text-sm font-extrabold tabular-nums text-slate-800">{currency} {totalWholesaleCost.toLocaleString()}</span>
+                    <span className="text-sm font-extrabold tabular-nums text-slate-800">
+                      {canViewFinancials ? `${currency} ${totalWholesaleCost.toLocaleString()}` : `${currency} ••••`}
+                    </span>
                   </div>
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">Net Profit</span>
                     <span className={`text-sm font-extrabold tabular-nums ${totalWholesaleProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                      +{currency} {totalWholesaleProfit.toLocaleString()}
+                      {canViewFinancials ? `+${currency} ${totalWholesaleProfit.toLocaleString()}` : 'Restricted'}
                     </span>
                   </div>
                   <div className="px-3 py-2">
@@ -1244,12 +1253,14 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                   </div>
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">COGS</span>
-                    <span className="text-sm font-extrabold tabular-nums text-slate-800">{currency} {netCOGS.toLocaleString()}</span>
+                    <span className="text-sm font-extrabold tabular-nums text-slate-800">
+                      {canViewFinancials ? `${currency} ${netCOGS.toLocaleString()}` : `${currency} ••••`}
+                    </span>
                   </div>
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">Net Profit</span>
                     <span className="text-sm font-extrabold tabular-nums text-emerald-600">
-                      {isSalesman ? 'Restricted' : `${netProfit >= 0 ? '+' : ''}${currency} ${netProfit.toLocaleString()}`}
+                      {!canViewFinancials ? 'Restricted' : `${netProfit >= 0 ? '+' : ''}${currency} ${netProfit.toLocaleString()}`}
                     </span>
                   </div>
                   <div className="px-3 py-2">
@@ -1276,7 +1287,9 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                 <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-100">
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">Cost Value</span>
-                    <span className="text-sm font-extrabold tabular-nums text-indigo-700">{currency} {stockValuationCost.toLocaleString()}</span>
+                    <span className="text-sm font-extrabold tabular-nums text-indigo-700">
+                      {canViewFinancials ? `${currency} ${stockValuationCost.toLocaleString()}` : `${currency} ••••`}
+                    </span>
                   </div>
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">Retail Value</span>
@@ -1284,7 +1297,9 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                   </div>
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">Expected Profit</span>
-                    <span className="text-sm font-extrabold tabular-nums text-emerald-600">+{currency} {(stockValuationRetail - stockValuationCost).toLocaleString()}</span>
+                    <span className="text-sm font-extrabold tabular-nums text-emerald-600">
+                      {canViewFinancials ? `+${currency} ${(stockValuationRetail - stockValuationCost).toLocaleString()}` : 'Restricted'}
+                    </span>
                   </div>
                   <div className="px-3 py-2">
                     <span className="text-[10px] font-semibold text-slate-500 block">Total Units</span>
@@ -1385,7 +1400,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                     {currency} {r.totalPurchased.toLocaleString()}
                                   </td>
                                   <td className="py-2 px-3 text-right tabular-nums font-bold text-emerald-600">
-                                    +{currency} {r.totalProfit.toLocaleString()}
+                                    {canViewFinancials ? `+${currency} ${r.totalProfit.toLocaleString()}` : '••••'}
                                   </td>
                                   <td className="py-2 px-3 text-right tabular-nums font-bold text-amber-600">
                                     {currency} {r.totalDiscounts.toLocaleString()}
@@ -1457,7 +1472,9 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                       s.returnStatus === 'FULL' ? 'text-slate-400' : 'text-emerald-600'
                                     }`}
                                   >
-                                    {s.returnStatus === 'FULL'
+                                    {!canViewFinancials
+                                      ? '••••'
+                                      : s.returnStatus === 'FULL'
                                       ? `${currency} 0 (Ret)`
                                       : `+${currency} ${getEffectiveSaleFigures(s).profit.toLocaleString()}`}
                                   </td>
@@ -1532,7 +1549,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                     eff.isFullReturn ? 'text-slate-400' : 'text-emerald-600'
                                   }`}
                                 >
-                                  {isSalesman
+                                  {!canViewFinancials
                                     ? '••••'
                                     : eff.isFullReturn
                                     ? `${currency} 0`
@@ -1627,13 +1644,13 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                 <span className={item.qty <= 1 ? 'text-rose-600 font-bold' : ''}>{item.qty}</span>
                               </td>
                               <td className="py-2 px-3 text-right tabular-nums">
-                                {currency} {item.costPrice.toLocaleString()}
+                                {canViewFinancials ? `${currency} ${item.costPrice.toLocaleString()}` : '••••'}
                               </td>
                               <td className="py-2 px-3 text-right tabular-nums font-bold">
                                 {currency} {item.salePrice.toLocaleString()}
                               </td>
                               <td className="py-2 px-3 text-right tabular-nums font-extrabold text-indigo-700">
-                                {currency} {(item.costPrice * item.qty).toLocaleString()}
+                                {canViewFinancials ? `${currency} ${(item.costPrice * item.qty).toLocaleString()}` : '••••'}
                               </td>
                             </tr>
                           ))

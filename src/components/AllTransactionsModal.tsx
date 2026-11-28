@@ -16,6 +16,13 @@ import { KhataCustomer, SaleRecord, ShopSettings } from '../types';
 import { formatLedgerTimestamp } from '../utils/ledgerFormatters';
 import { smartMatch } from '../utils/smartSearch';
 import { useToast } from './Toast';
+import {
+  buildCustomerSalesPool,
+  classifyLedgerEntryOrigin,
+  findLinkedSaleForTx,
+  getDisplayLedgerNote,
+  isExplicitReturnTransaction,
+} from '../utils/ledgerSalesMatcher';
 
 interface AllTransactionsModalProps {
   isOpen: boolean;
@@ -38,6 +45,8 @@ interface FlattenedLedgerEntry {
   note?: string;
   runningBalance: number;
   paymentMethod?: string;
+  entryOrigin: 'cart' | 'return' | 'manual';
+  invNo?: string;
 }
 
 export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
@@ -67,56 +76,12 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
 
   const currency = settings.currency || 'Rs';
 
-  const findLinkedSaleForTx = (tx: KhataCustomer['history'][number], pool: SaleRecord[]) => {
-    if (tx.originalInvNo) {
-      const targetOrig = tx.originalInvNo.trim().toLowerCase();
-      const byOrig = pool.find(s => s.invNo.trim().toLowerCase() === targetOrig);
-      if (byOrig) return byOrig;
-    }
-    const noteStr = tx.note || '';
-    const invMatch =
-      noteStr.match(/(INV-[A-Z0-9-]+)/i) ||
-      noteStr.match(/Invoice\s*#?\s*([A-Z0-9-]+)/i) ||
-      noteStr.match(/#([A-Z0-9-]{4,})/i);
-    if (invMatch && invMatch[1]) {
-      const targetInv = invMatch[1].trim().toLowerCase();
-      const byInv = pool.find(s => s.invNo.trim().toLowerCase() === targetInv);
-      if (byInv) return byInv;
-    }
-    if (tx.type === 'credit') {
-      const txTime = new Date(tx.date).getTime();
-      const txDay = tx.date ? tx.date.substring(0, 10) : '';
-      const closeMatch = pool.find(s => {
-        if (s.status === 'CANCELLED') return false;
-        const diffMs = Math.abs(new Date(s.date).getTime() - txTime);
-        const sameDay = txDay && s.date && s.date.substring(0, 10) === txDay;
-        const dueMatches = Math.abs((s.amountDue || 0) - tx.amount) < 1;
-        return (diffMs <= 5 * 60 * 1000 || sameDay) && dueMatches;
-      });
-      if (closeMatch) return closeMatch;
-    }
-    return undefined;
-  };
-
-  const getDisplayTransactionNote = (tx: KhataCustomer['history'][number]): string => {
-    const note = tx.note || '';
-    const linkedSale = findLinkedSaleForTx(tx, sales);
-    if (linkedSale && linkedSale.items && linkedSale.items.length > 0) {
-      return linkedSale.items.map(it => `${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} x${it.qty}`).join(', ');
-    }
-    if (note.includes('Invoice #') || note.includes('INV-')) {
-      const cleaned = note.replace(/Invoice\s*#?[A-Z0-9-]+(\s*\(\d+\s*items\))?/gi, '').trim();
-      if (cleaned) return cleaned;
-      return tx.type === 'credit' ? 'Credit Transaction' : 'Payment Received';
-    }
-    return note;
-  };
-
   // Compute running balance per customer first, then flatten & sort newest first
   const allEntries = useMemo<FlattenedLedgerEntry[]>(() => {
     const flat: FlattenedLedgerEntry[] = [];
 
     for (const cust of khata) {
+      const custSalesPool = buildCustomerSalesPool(cust, sales);
       const sortedHist = [...(cust.history || [])].sort(
         (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
       );
@@ -127,6 +92,9 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
         } else {
           running -= tx.amount;
         }
+        const isReturn = isExplicitReturnTransaction(tx);
+        const linkedSale = isReturn ? undefined : findLinkedSaleForTx(tx, custSalesPool, sales);
+        const entryOrigin = classifyLedgerEntryOrigin(tx, linkedSale);
         flat.push({
           txId: tx.id,
           customerId: cust.id,
@@ -136,9 +104,11 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
           timestampMs: new Date(tx.date).getTime() || 0,
           type: tx.type,
           amount: tx.amount,
-          note: getDisplayTransactionNote(tx),
+          note: getDisplayLedgerNote(tx, linkedSale),
           runningBalance: running,
           paymentMethod: tx.paymentMethod,
+          entryOrigin,
+          invNo: linkedSale?.invNo || tx.originalInvNo,
         });
       }
     }
@@ -159,7 +129,7 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
       if (!q) return true;
       return smartMatch(
         q,
-        [entry.customerName, entry.customerPhone, entry.note, entry.amount],
+        [entry.customerName, entry.customerPhone, entry.note, entry.invNo, entry.amount],
         [entry.paymentMethod]
       );
     });
@@ -495,6 +465,22 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
                 <div className="col-span-6 min-w-0 space-y-0.5">
                   <span className="block text-[10px] text-slate-400 font-medium tabular-nums truncate">
                     {formatLedgerTimestamp(entry.date)}
+                    {' · '}
+                    <span
+                      className={
+                        entry.entryOrigin === 'cart'
+                          ? 'font-bold text-emerald-700'
+                          : entry.entryOrigin === 'return'
+                          ? 'font-bold text-amber-700'
+                          : 'text-slate-500'
+                      }
+                    >
+                      {entry.entryOrigin === 'cart'
+                        ? `POS Cart${entry.invNo ? ` · #${entry.invNo}` : ''}`
+                        : entry.entryOrigin === 'return'
+                        ? 'Sales Return'
+                        : 'Manual'}
+                    </span>
                   </span>
                   <span className="block text-xs sm:text-sm font-bold text-slate-900 truncate">
                     {entry.customerName}

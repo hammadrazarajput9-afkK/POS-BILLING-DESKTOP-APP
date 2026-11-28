@@ -15,7 +15,8 @@ import {
   Barcode,
   Home,
 } from 'lucide-react';
-import { ShopSettings, UserRole } from '../types';
+import { ShopSettings, UserRole, RolePermissions } from '../types';
+import { getEffectiveRolePermissions } from '../utils/permissions';
 
 interface SidebarProps {
   activeTab: string;
@@ -26,6 +27,7 @@ interface SidebarProps {
   settings: ShopSettings;
   activityCount?: number;
   currentRole?: UserRole;
+  permissions?: RolePermissions;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -37,34 +39,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
   settings,
   activityCount = 0,
   currentRole = 'admin',
+  permissions,
 }) => {
+  const effectivePerms = permissions || getEffectiveRolePermissions(currentRole, settings?.salesmanPermissions);
+
   const navItems: {
     id: string;
     label: string;
     icon: React.FC<{ className?: string }>;
-    adminOnly?: boolean;
+    visible: boolean;
     mobileOnly?: boolean;
     badge?: number;
   }[] = [
-    { id: 'home', label: 'Home Menu', icon: Home, mobileOnly: true },
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, adminOnly: true },
-    { id: 'pos', label: 'POS & Billing', icon: ShoppingCart },
-    { id: 'inventory', label: 'Inventory Master', icon: Boxes },
+    { id: 'home', label: 'Home Menu', icon: Home, visible: true, mobileOnly: true },
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, visible: effectivePerms.canViewDashboard },
+    { id: 'pos', label: 'POS & Billing', icon: ShoppingCart, visible: effectivePerms.canCreateSale },
+    { id: 'inventory', label: 'Inventory Master', icon: Boxes, visible: effectivePerms.canViewInventory },
     {
       id: 'purchases',
-      label: currentRole === 'salesman' ? 'Stock Inward' : 'Purchases (Stock Inward)',
+      label: effectivePerms.canViewSupplierFinancials ? 'Purchases (Stock Inward)' : 'Stock Inward',
       icon: Truck,
+      visible: effectivePerms.canManagePurchases,
     },
-    { id: 'barcode', label: 'Barcode Generator', icon: Barcode },
-    { id: 'khata', label: 'Customer Ledger (Credit)', icon: BookOpen },
-    { id: 'expenses', label: 'Daily Expense', icon: Receipt },
-    { id: 'dailyClosing', label: 'Daily Closing', icon: Calculator },
-    { id: 'reports', label: 'Reports', icon: BarChart3, adminOnly: true },
-    { id: 'activity', label: 'Activity Center', icon: Activity, badge: activityCount, adminOnly: true },
-    { id: 'settings', label: 'Shop Settings', icon: Settings, adminOnly: true },
+    { id: 'barcode', label: 'Barcode Generator', icon: Barcode, visible: effectivePerms.canViewInventory },
+    { id: 'khata', label: 'Customer Ledger (Credit)', icon: BookOpen, visible: effectivePerms.canManageKhata },
+    { id: 'expenses', label: 'Daily Expense', icon: Receipt, visible: effectivePerms.canManageExpenses },
+    { id: 'dailyClosing', label: 'Daily Closing', icon: Calculator, visible: effectivePerms.canManageDailyClosing },
+    { id: 'reports', label: 'Reports', icon: BarChart3, visible: effectivePerms.canViewReports },
+    { id: 'activity', label: 'Activity Center', icon: Activity, badge: activityCount, visible: effectivePerms.canViewAuditLogs },
+    { id: 'settings', label: 'Shop Settings', icon: Settings, visible: effectivePerms.canChangeSettings },
   ];
 
-  const visibleNavItems = navItems.filter(item => currentRole === 'admin' || !item.adminOnly);
+  const visibleNavItems = navItems.filter(item => item.visible);
 
   const handleNavClick = (id: string) => {
     if (id === 'settings') {

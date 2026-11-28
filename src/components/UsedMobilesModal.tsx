@@ -37,6 +37,7 @@ interface UsedMobilesModalProps {
   settings: ShopSettings;
   supplierPurchases?: SupplierPurchase[];
   isAdmin?: boolean;
+  permissions?: import('../types').RolePermissions;
   onOpenAddUsedStock: () => void;
   onEditStockItem: (item: InventoryItem) => void;
 }
@@ -160,9 +161,12 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
   settings,
   supplierPurchases = [],
   isAdmin = true,
+  permissions,
   onOpenAddUsedStock,
   onEditStockItem,
 }) => {
+  const canViewCost = permissions?.canViewCostAndProfit ?? isAdmin;
+  const canEdit = permissions?.canEditInventory ?? true;
   const [search, setSearch] = useState('');
   const [subTab, setSubTab] = useState<'all' | 'customers' | 'repairable' | 'low' | 'archived'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
@@ -466,14 +470,16 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={onOpenAddUsedStock}
-                  className="px-3 py-1.5 rounded-full bg-white text-blue-700 hover:bg-blue-50 text-[11px] font-black shadow-xs transition cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Used Mobile</span>
-                </button>
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={onOpenAddUsedStock}
+                    className="px-3 py-1.5 rounded-full bg-white text-blue-700 hover:bg-blue-50 text-[11px] font-black shadow-xs transition cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Used Mobile</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onClose}
@@ -517,7 +523,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
           {/* Overlapping Frosted Valuation Card (Total Cost, Total Sale, Margin, Total Pcs) */}
           <div className="-mt-8 mx-2 sm:mx-4 ios-liquid-surface rounded-2xl px-3.5 py-3 relative z-10">
             <div className="flex items-center justify-between gap-2 mb-1.5">
-              {isAdmin ? (
+              {canViewCost ? (
                 <button
                   type="button"
                   onClick={() => setHideValuation(prev => !prev)}
@@ -535,7 +541,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
               </span>
             </div>
 
-            {isAdmin ? (
+            {canViewCost ? (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1 text-center">
                 <div className="bg-slate-50/80 border border-slate-200/70 rounded-xl py-2 px-2">
                   <p className="text-sm sm:text-lg font-extrabold text-slate-900 tabular-nums leading-tight">
@@ -703,13 +709,15 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
               <p className="text-xs text-slate-500 max-w-sm mx-auto">
                 When you purchase a used mobile using "+ Add Used Mobile", the customer photo, phone number, CNIC, and receipt slip will appear here automatically.
               </p>
-              <button
-                type="button"
-                onClick={onOpenAddUsedStock}
-                className="mt-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" /> Add Used Mobile
-              </button>
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={onOpenAddUsedStock}
+                  className="mt-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" /> Add Used Mobile
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -782,7 +790,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
 
                           <div className="text-right shrink-0 tabular-nums">
                             <span className="block text-xs font-black text-slate-900">
-                              {hideValuation
+                              {!canViewCost || hideValuation
                                 ? `${currency} ••••`
                                 : `${currency} ${group.totalPaid.toLocaleString()}`}
                             </span>
@@ -870,7 +878,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
 
                             <div className="flex items-center gap-1.5 shrink-0">
                               <span className="text-xs font-black text-slate-800 tabular-nums mr-1">
-                                {hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
+                                {!canViewCost || hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
                               </span>
                               <button
                                 type="button"
@@ -883,17 +891,19 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                               >
                                 <FileText className="w-3 h-3" /> Receipt
                               </button>
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  onEditStockItem(item);
-                                }}
-                                className="p-1.5 rounded-lg bg-slate-100 hover:bg-amber-100 text-slate-600 hover:text-amber-800 cursor-pointer transition"
-                                title="Edit Details"
-                              >
-                                <Edit2 className="w-3 h-3" />
-                              </button>
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    onEditStockItem(item);
+                                  }}
+                                  className="p-1.5 rounded-lg bg-slate-100 hover:bg-amber-100 text-slate-600 hover:text-amber-800 cursor-pointer transition"
+                                  title="Edit Details"
+                                >
+                                  <Edit2 className="w-3 h-3" />
+                                </button>
+                              )}
                             </div>
                           </div>
                         );
@@ -913,13 +923,15 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
             <p className="text-xs text-slate-500 max-w-sm mx-auto">
               Add used mobile stock using "+ Add Used Mobile" — it will automatically select the Used Android category with Condition grades.
             </p>
-            <button
-              type="button"
-              onClick={onOpenAddUsedStock}
-              className="mt-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" /> Add Used Mobile
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={onOpenAddUsedStock}
+                className="mt-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" /> Add Used Mobile
+              </button>
+            )}
           </div>
         ) : viewMode === 'grid' ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -959,17 +971,19 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                             </span>
                           )}
                         </span>
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            onEditStockItem(item);
-                          }}
-                          className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-blue-50 text-slate-600 hover:text-blue-700 flex items-center justify-center shrink-0 cursor-pointer transition"
-                          title="Edit used mobile"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation();
+                              onEditStockItem(item);
+                            }}
+                            className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-blue-50 text-slate-600 hover:text-blue-700 flex items-center justify-center shrink-0 cursor-pointer transition"
+                            title="Edit used mobile"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1.5 mt-1 flex-wrap text-[10px] font-bold">
@@ -1046,7 +1060,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                     <div>
                       <span className="text-[10px] text-slate-400 block font-semibold">Cost Price</span>
                       <span className="text-xs font-extrabold text-slate-800">
-                        {hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
+                        {!canViewCost || hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
                       </span>
                     </div>
                     <div>
@@ -1157,7 +1171,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-right font-bold text-slate-700">
-                          {hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
+                          {!canViewCost || hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
                         </td>
                         <td className="py-2.5 px-3 text-right font-extrabold text-emerald-700">
                           {currency} {salePrice.toLocaleString()}
@@ -1166,17 +1180,19 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                           {qty}
                         </td>
                         <td className="py-2.5 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              onEditStockItem(item);
-                            }}
-                            className="p-1.5 rounded-lg bg-slate-100 hover:bg-blue-100 text-slate-600 hover:text-blue-700 cursor-pointer"
-                            title="Edit"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onEditStockItem(item);
+                              }}
+                              className="p-1.5 rounded-lg bg-slate-100 hover:bg-blue-100 text-slate-600 hover:text-blue-700 cursor-pointer"
+                              title="Edit"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1189,14 +1205,16 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
       </div>
 
       {/* Floating Bottom Blue Pill CTA */}
-      <button
-        type="button"
-        onClick={onOpenAddUsedStock}
-        className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom,0px))] right-4 z-30 h-11 px-4 rounded-full bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-black text-xs tracking-wide uppercase shadow-lg shadow-blue-600/30 flex items-center gap-2 transition cursor-pointer"
-      >
-        <Plus className="w-4 h-4" />
-        <span>ADD USED MOBILE</span>
-      </button>
+      {canEdit && (
+        <button
+          type="button"
+          onClick={onOpenAddUsedStock}
+          className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom,0px))] right-4 z-30 h-11 px-4 rounded-full bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-black text-xs tracking-wide uppercase shadow-lg shadow-blue-600/30 flex items-center gap-2 transition cursor-pointer"
+        >
+          <Plus className="w-4 h-4" />
+          <span>ADD USED MOBILE</span>
+        </button>
+      )}
 
       {/* Camera Scanner Modal */}
       <BarcodeScannerModal
@@ -1255,10 +1273,14 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
         variant={selectedReceipt?.variant || null}
         settings={settings}
         supplierPurchases={supplierPurchases}
-        onEditItem={it => {
-          setSelectedReceipt(null);
-          onEditStockItem(it);
-        }}
+        onEditItem={
+          canEdit
+            ? it => {
+                setSelectedReceipt(null);
+                onEditStockItem(it);
+              }
+            : undefined
+        }
       />
     </div>
   );
