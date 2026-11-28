@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { AppData } from '../types';
 import { FinancialChart } from './FinancialChart';
 import {
@@ -15,6 +16,7 @@ import {
   ShoppingBag,
   Layers,
   ArrowRight,
+  ArrowLeft,
   Plus,
   ShoppingCart,
   UserPlus,
@@ -845,81 +847,106 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
       </div>
 
       {/* ======================================================== */}
-      {/* INTERACTIVE CASH DRILL-DOWN LEDGER MODAL                  */}
+      {/* FULL-SCREEN CASH DRILL-DOWN LEDGER VIEW (Portaled)        */}
       {/* ======================================================== */}
-      {isDrilldownOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 glass-modal-backdrop">
-          <div className="glass-modal-panel animate-modal-pop rounded-2xl max-w-2xl lg:max-w-3xl w-full p-3.5 sm:p-5 space-y-3 my-auto max-h-[78dvh] sm:max-h-[82dvh] flex flex-col overflow-hidden">
-            {/* Header */}
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3 shrink-0">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-emerald-600 text-white rounded-xl shadow-md">
-                  <Wallet className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-black text-slate-900 text-base">
-                    Real-Time Cash Drawer Drill-Down Ledger
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Itemized chronological audit of cash sales, khata recoveries, expenses, and supplier payouts
+      {isDrilldownOpen && (() => {
+        const cashDrilldownContent = (
+          <div className="fixed inset-0 z-50 h-[100dvh] bg-slate-50 flex flex-col overflow-hidden animate-tab-enter">
+            {/* Pinned Top Header */}
+            <div className="app-fullscreen-modal-header shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 pt-[calc(env(safe-area-inset-top,0px)+0.65rem)] sm:pt-3 pb-2.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setIsDrilldownOpen(false)}
+                  className="w-9 h-9 rounded-full hover:bg-slate-100 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                  aria-label="Back to Dashboard"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-900 tracking-tight truncate">
+                    Cash Drawer Ledger
+                  </h2>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {periodLabel} · {filteredLedger.length} entries
                   </p>
                 </div>
               </div>
 
               <button
                 type="button"
-                onClick={() => setIsDrilldownOpen(false)}
-                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
+                onClick={() => {
+                  setIsDrilldownOpen(false);
+                  onSwitchTab('dailyClosing');
+                }}
+                className="h-8 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
               >
-                <X className="w-5 h-5" />
+                <Calculator className="w-3.5 h-3.5 text-emerald-700" />
+                <span className="hidden sm:inline">Daily Closing</span>
               </button>
             </div>
 
-            {/* Balances Summary Cards */}
-            <div className="grid grid-cols-2 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs shrink-0">
-              <div>
-                <span className="text-[10px] text-slate-400 block font-bold">Cash In Hand</span>
-                <span className="text-lg font-black tabular-nums text-emerald-700">
+            {/* Compact Single-Strip Balances Summary */}
+            <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-100">
+              <div className="px-3 py-2">
+                <span className="text-[10px] text-slate-500 block font-semibold">Cash In Hand</span>
+                <span className={`text-sm font-extrabold tabular-nums ${cashDrawer.cashInHand < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
                   {data.settings.currency} {cashDrawer.cashInHand.toLocaleString()}
                 </span>
               </div>
-              <div>
-                <span className="text-[10px] text-slate-400 block font-bold">Stock Cost Asset</span>
-                <span className="text-lg font-black tabular-nums text-blue-700">
-                  {data.settings.currency} {cashDrawer.totalStockCostValue.toLocaleString()}
+              <div className="px-3 py-2">
+                <span className="text-[10px] text-slate-500 block font-semibold">Cash Sales (+)</span>
+                <span className="text-sm font-extrabold tabular-nums text-emerald-600">
+                  +{data.settings.currency} {cashDrawer.cashSales.toLocaleString()}
+                </span>
+              </div>
+              <div className="px-3 py-2">
+                <span className="text-[10px] text-slate-500 block font-semibold">Recoveries (+)</span>
+                <span className="text-sm font-extrabold tabular-nums text-blue-600">
+                  +{data.settings.currency} {cashDrawer.khataRecoveriesCash.toLocaleString()}
+                </span>
+              </div>
+              <div className="px-3 py-2">
+                <span className="text-[10px] text-slate-500 block font-semibold">Outflow (Exp + Sup)</span>
+                <span className="text-sm font-extrabold tabular-nums text-rose-600">
+                  -{data.settings.currency} {(cashDrawer.cashExpenses + cashDrawer.supplierPaidCash).toLocaleString()}
                 </span>
               </div>
             </div>
 
-            {/* Filter toolbar */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
-              <div className="relative w-full sm:w-72">
-                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder="Filter transactions..."
-                  value={ledgerSearch}
-                  onChange={e => setLedgerSearch(e.target.value)}
-                  className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:border-blue-500"
-                />
+            {/* Compact Filter & Search Bar */}
+            <div className="shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 py-2 space-y-2">
+              <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
+                {(
+                  [
+                    { id: 'ALL', label: 'All Types' },
+                    { id: 'SALE', label: 'Cash Sales' },
+                    { id: 'KHATA_RECOVERY', label: 'Recoveries' },
+                    { id: 'EXPENSE', label: 'Expenses' },
+                    { id: 'SUPPLIER_PAYMENT', label: 'Supplier Paid' },
+                  ] as const
+                ).map(cat => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setLedgerTypeFilter(cat.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 transition cursor-pointer ${
+                      ledgerTypeFilter === cat.id
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
-                {ledgerTypeFilter !== 'ALL' && (
-                  <button
-                    type="button"
-                    onClick={() => setLedgerTypeFilter('ALL')}
-                    className="px-2.5 py-1 bg-indigo-100 text-indigo-800 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    <span>Filter: {ledgerTypeFilter.replace('_', ' ')}</span>
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-                <div className="flex bg-slate-100 p-1 rounded-xl text-xs font-bold flex-1 sm:flex-none">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
+                <div className="flex bg-slate-100 p-0.5 rounded-lg text-[11px] font-bold w-full sm:w-auto">
                   <button
                     type="button"
                     onClick={() => setLedgerFilter('ALL')}
-                    className={`flex-1 sm:flex-none px-3 py-1 rounded-lg transition cursor-pointer ${
+                    className={`flex-1 sm:flex-none px-3 py-1 rounded-md transition cursor-pointer ${
                       ledgerFilter === 'ALL' ? 'bg-white text-blue-600 shadow-2xs' : 'text-slate-600'
                     }`}
                   >
@@ -928,7 +955,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                   <button
                     type="button"
                     onClick={() => setLedgerFilter('IN')}
-                    className={`flex-1 sm:flex-none px-3 py-1 rounded-lg transition cursor-pointer ${
+                    className={`flex-1 sm:flex-none px-3 py-1 rounded-md transition cursor-pointer ${
                       ledgerFilter === 'IN' ? 'bg-white text-emerald-600 shadow-2xs' : 'text-slate-600'
                     }`}
                   >
@@ -937,102 +964,116 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                   <button
                     type="button"
                     onClick={() => setLedgerFilter('OUT')}
-                    className={`flex-1 sm:flex-none px-3 py-1 rounded-lg transition cursor-pointer ${
+                    className={`flex-1 sm:flex-none px-3 py-1 rounded-md transition cursor-pointer ${
                       ledgerFilter === 'OUT' ? 'bg-white text-rose-600 shadow-2xs' : 'text-slate-600'
                     }`}
                   >
                     Outflow (-)
                   </button>
                 </div>
+
+                <div className="relative w-full sm:w-64 shrink-0">
+                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    placeholder="Filter transactions..."
+                    value={ledgerSearch}
+                    onChange={e => setLedgerSearch(e.target.value)}
+                    className="compact-mobile-input w-full h-8 pl-8 pr-7 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium focus:outline-none focus:border-blue-500"
+                  />
+                  {ledgerSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setLedgerSearch('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
-            {/* Table */}
-            <div className="border border-slate-200 rounded-xl overflow-x-auto overflow-y-auto flex-1 text-xs">
-              <table className="w-full text-left min-w-[520px] lg:min-w-0">
-                <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
-                  <tr>
-                    <th className="py-2.5 px-3">Date</th>
-                    <th className="py-2.5 px-3">Description</th>
-                    <th className="py-2.5 px-3">Type</th>
-                    <th className="py-2.5 px-3 text-right">Inflow (+)</th>
-                    <th className="py-2.5 px-3 text-right">Outflow (-)</th>
-                    <th className="py-2.5 px-3 text-right">Running Cash</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredLedger.length === 0 ? (
+            {/* Full-Height Scrollable Table */}
+            <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))]">
+              <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto text-xs">
+                <table className="w-full text-left min-w-[540px] lg:min-w-0">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
                     <tr>
-                      <td colSpan={6} className="text-center py-8 text-slate-400">
-                        No transactions recorded in cash drawer yet
-                      </td>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Description</th>
+                      <th className="py-2 px-3">Category</th>
+                      <th className="py-2 px-3 text-right">Inflow (+)</th>
+                      <th className="py-2 px-3 text-right">Outflow (-)</th>
+                      <th className="py-2 px-3 text-right">Running Cash</th>
                     </tr>
-                  ) : (
-                    filteredLedger.map(item => {
-                      return (
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredLedger.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="text-center py-8 text-slate-400">
+                          No transactions recorded in this view
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredLedger.map(item => (
                         <tr key={item.id} className="hover:bg-slate-50/70">
-                          <td className="py-2 px-3 text-[11px] text-slate-500 whitespace-nowrap">
+                          <td className="py-2 px-3 text-[11px] text-slate-500 whitespace-nowrap tabular-nums">
                             {new Date(item.date).toLocaleDateString()}
                           </td>
                           <td className="py-2 px-3">
                             <div className="font-bold text-slate-900">{item.title}</div>
                             {item.details && (
-                              <div className="text-[10px] text-slate-400">{item.details}</div>
+                              <div className="text-[10.5px] text-slate-500">{item.details}</div>
                             )}
                           </td>
-                          <td className="py-2 px-3">
+                          <td className="py-2 px-3 whitespace-nowrap">
                             <span
-                              className={`text-[9px] font-extrabold px-2 py-0.5 rounded-full ${
+                              className={`text-[11px] font-bold ${
                                 item.type === 'SALE'
-                                  ? 'bg-emerald-100 text-emerald-800'
+                                  ? 'text-emerald-700'
                                   : item.type === 'KHATA_RECOVERY'
-                                  ? 'bg-sky-100 text-sky-800'
+                                  ? 'text-blue-700'
                                   : item.type === 'EXPENSE'
-                                  ? 'bg-rose-100 text-rose-800'
+                                  ? 'text-rose-700'
                                   : item.type === 'SUPPLIER_PAYMENT'
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-slate-100 text-slate-800'
+                                  ? 'text-amber-700'
+                                  : 'text-slate-600'
                               }`}
                             >
                               {item.type.replace('_', ' ')}
                             </span>
                           </td>
-                          <td className="py-2 px-3 text-right font-bold text-emerald-600">
+                          <td className="py-2 px-3 text-right font-bold tabular-nums text-emerald-600">
                             {item.cashIn > 0
                               ? `+${data.settings.currency} ${item.cashIn.toLocaleString()}`
                               : '-'}
                           </td>
-                          <td className="py-2 px-3 text-right font-bold text-rose-600">
+                          <td className="py-2 px-3 text-right font-bold tabular-nums text-rose-600">
                             {item.cashOut > 0
                               ? `-${data.settings.currency} ${item.cashOut.toLocaleString()}`
                               : '-'}
                           </td>
-                          <td className="py-2 px-3 text-right font-black tabular-nums text-slate-900">
+                          <td className="py-2 px-3 text-right font-extrabold tabular-nums text-slate-900">
                             {data.settings.currency} {item.runningCashBalance.toLocaleString()}
                           </td>
                         </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="flex justify-end pt-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsDrilldownOpen(false)}
-                className="px-5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl transition cursor-pointer"
-              >
-                Close Drawer View
-              </button>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+
+        return typeof document !== 'undefined'
+          ? createPortal(cashDrilldownContent, document.body)
+          : cashDrilldownContent;
+      })()}
 
       {/* ======================================================== */}
-      {/* CLICKABLE METRIC "ALL DETAILS" MODAL                     */}
+      {/* FULL-SCREEN CLICKABLE METRIC DETAIL VIEW (Portaled)      */}
       {/* ======================================================== */}
       {activeMetricDetail && (() => {
         const cur = data.settings.currency;
@@ -1080,180 +1121,283 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
         periodCreditEntries.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
         const totalAllKhataBalance = (data.khata || []).reduce((sum, k) => sum + Math.max(0, k.balance || 0), 0);
 
-        const titleMap: Record<'profit' | 'expenses' | 'outflow' | 'stock' | 'credit', { title: string; subtitle: string; tab: string; tabLabel: string }> = {
+        const titleMap: Record<'profit' | 'expenses' | 'outflow' | 'stock' | 'credit', { title: string; tab: string; tabLabel: string }> = {
           profit: {
-            title: `Net Profit (${periodLabel}) — Complete Breakdown`,
-            subtitle: `Sales Revenue (${cur} ${totalSalesRev.toLocaleString()}) - COGS (${cur} ${totalSalesCogs.toLocaleString()}) - Expenses (${cur} ${expensesVal.toLocaleString()})`,
+            title: `Net Profit (${periodLabel})`,
             tab: 'reports',
-            tabLabel: 'Open Full P&L Reports',
+            tabLabel: 'Full Reports',
           },
           expenses: {
-            title: `Shop Expenses (${periodLabel}) — Itemized Details`,
-            subtitle: `${periodExpensesList.length} expense entries totaling ${cur} ${expensesVal.toLocaleString()}`,
+            title: `Shop Expenses (${periodLabel})`,
             tab: 'expenses',
-            tabLabel: 'Open Expenses Tab',
+            tabLabel: 'Expenses Tab',
           },
           outflow: {
-            title: `Supplier Outflow & Purchases (${periodLabel}) — All Details`,
-            subtitle: `${activePurchases.length} supplier bills | Total Paid: ${cur} ${purchasesVal.toLocaleString()} | Payable: ${cur} ${totalPurchaseDue.toLocaleString()}`,
+            title: `Supplier Outflow (${periodLabel})`,
             tab: 'purchases',
-            tabLabel: 'Open Purchases Tab',
+            tabLabel: 'Purchases Tab',
           },
           stock: {
-            title: 'Stock Asset Valuation — Complete Inventory',
-            subtitle: `${(data.inventory || []).length} products (${totalInStockUnits} units) | Cost Asset: ${cur} ${stockCostVal.toLocaleString()} | Retail Value: ${cur} ${totalStockSaleValue.toLocaleString()}`,
+            title: 'Stock Asset Valuation',
             tab: 'inventory',
-            tabLabel: 'Open Inventory Tab',
+            tabLabel: 'Inventory Tab',
           },
           credit: {
-            title: `Credit Issued (${periodLabel}) & Active Khata — All Details`,
-            subtitle: `Issued (${periodLabel}): ${cur} ${periodCreditIssued.toLocaleString()} | Total Receivable Khata: ${cur} ${totalAllKhataBalance.toLocaleString()}`,
+            title: `Credit Issued (${periodLabel})`,
             tab: 'khata',
-            tabLabel: 'Open Khata / Credit Tab',
+            tabLabel: 'Khata Tab',
           },
         };
         const meta = titleMap[activeMetricDetail];
+        const metricTabs: Array<{ id: 'profit' | 'expenses' | 'outflow' | 'stock' | 'credit'; label: string }> =
+          data.currentRole === 'salesman'
+            ? [{ id: 'credit', label: 'Credit Issued' }]
+            : [
+                { id: 'profit', label: 'Net Profit' },
+                { id: 'expenses', label: 'Expenses' },
+                { id: 'outflow', label: 'Outflow' },
+                { id: 'stock', label: 'Stock Asset' },
+                { id: 'credit', label: 'Credit Issued' },
+              ];
 
-        return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 glass-modal-backdrop">
-            <div className="glass-modal-panel animate-modal-pop rounded-2xl max-w-2xl lg:max-w-3xl w-full p-3.5 sm:p-5 space-y-3 my-auto max-h-[78dvh] sm:max-h-[82dvh] flex flex-col overflow-hidden">
-              {/* Header */}
-              <div className="flex items-start justify-between border-b border-slate-100 pb-3 shrink-0 gap-3">
-                <div>
-                  <h3 className="font-black text-slate-900 text-sm sm:text-base">{meta.title}</h3>
-                  <p className="text-[11px] text-slate-500 font-medium mt-0.5">{meta.subtitle}</p>
-                </div>
+        const metricDetailContent = (
+          <div className="fixed inset-0 z-50 h-[100dvh] bg-slate-50 flex flex-col overflow-hidden animate-tab-enter">
+            {/* Pinned Top Header */}
+            <div className="app-fullscreen-modal-header shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 pt-[calc(env(safe-area-inset-top,0px)+0.65rem)] sm:pt-3 pb-2.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={() => setActiveMetricDetail(null)}
-                  className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                  className="w-9 h-9 rounded-full hover:bg-slate-100 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
+                  aria-label="Back to Dashboard"
                 >
-                  <X className="w-5 h-5" />
+                  <ArrowLeft className="w-5 h-5" />
                 </button>
-              </div>
-
-              {/* Search inside details */}
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 shrink-0">
-                <div className="relative flex-1 sm:max-w-xs">
-                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="text"
-                    value={metricDetailSearch}
-                    onChange={e => setMetricDetailSearch(e.target.value)}
-                    placeholder="Search records in this view..."
-                    className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:border-blue-500"
-                  />
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-900 tracking-tight truncate">
+                    {meta.title}
+                  </h2>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {data.settings.shopName} · {periodLabel}
+                  </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const targetTab = meta.tab;
-                    setActiveMetricDetail(null);
-                    onSwitchTab(targetTab);
-                  }}
-                  className="px-3.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <span>{meta.tabLabel}</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
               </div>
 
-              {/* Body */}
-              <div className="flex-1 min-h-0 overflow-y-auto border border-slate-200 rounded-xl text-xs">
-                {activeMetricDetail === 'profit' && (
-                  <div className="space-y-3 p-3">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
-                        <span className="text-[10px] text-slate-500 block font-bold">Total Sales Revenue</span>
-                        <span className="font-black text-slate-900 tabular-nums text-sm">{cur} {totalSalesRev.toLocaleString()}</span>
-                      </div>
-                      <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
-                        <span className="text-[10px] text-slate-500 block font-bold">Cost of Goods (COGS)</span>
-                        <span className="font-black text-amber-700 tabular-nums text-sm">-{cur} {totalSalesCogs.toLocaleString()}</span>
-                      </div>
-                      <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
-                        <span className="text-[10px] text-slate-500 block font-bold">Gross Profit - Expenses</span>
-                        <span className="font-black text-rose-700 tabular-nums text-sm">
-                          {cur} {grossProfitSum.toLocaleString()} - {cur} {expensesVal.toLocaleString()}
-                        </span>
-                      </div>
-                      <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-200">
-                        <span className="text-[10px] text-emerald-700 block font-bold">Net Profit</span>
-                        <span className={`font-black tabular-nums text-sm ${profitVal >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                          {cur} {profitVal.toLocaleString()}
-                        </span>
-                      </div>
-                    </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetTab = meta.tab;
+                  setActiveMetricDetail(null);
+                  onSwitchTab(targetTab);
+                }}
+                className="h-8 px-3 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <span>{meta.tabLabel}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
-                    <table className="w-full text-left border-collapse">
-                      <thead className="bg-slate-50 border-y border-slate-200 text-[10px] font-bold text-slate-500 uppercase">
-                        <tr>
-                          <th className="py-2 px-3">Date / Inv #</th>
-                          <th className="py-2 px-3">Customer</th>
-                          <th className="py-2 px-3 text-right">Sale</th>
-                          <th className="py-2 px-3 text-right">Cost</th>
-                          <th className="py-2 px-3 text-right">Profit</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {completedSales
-                          .filter(s =>
-                            !q ||
-                            s.invNo.toLowerCase().includes(q) ||
-                            s.custName.toLowerCase().includes(q) ||
-                            s.items.some(it => it.name.toLowerCase().includes(q))
-                          )
-                          .map(s => {
-                            const eff = getEffectiveSaleFigures(s);
-                            return (
-                              <tr key={s.invNo} className={`hover:bg-slate-50 ${eff.isFullReturn ? 'bg-rose-50/40 opacity-80' : ''}`}>
-                                <td className="py-2 px-3">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="font-bold text-slate-900">{s.invNo}</span>
-                                    {eff.isFullReturn && (
-                                      <span className="text-[9px] font-bold px-1.5 py-0.2 bg-rose-100 text-rose-700 rounded">
-                                        RETURNED
-                                      </span>
-                                    )}
-                                    {eff.isPartialReturn && (
-                                      <span className="text-[9px] font-bold px-1.5 py-0.2 bg-amber-100 text-amber-800 rounded">
-                                        PARTIAL RET
-                                      </span>
-                                    )}
-                                  </div>
-                                  <span className="text-[10px] text-slate-400">{new Date(s.date).toLocaleDateString()}</span>
-                                </td>
-                                <td className="py-2 px-3">
-                                  <span className="font-semibold text-slate-800">{s.custName}</span>
-                                  <span className="block text-[10px] text-slate-400">
-                                    {s.items.map(it => `${it.name} x${it.qty}${it.returnedQty ? ` (Ret:${it.returnedQty})` : ''}`).join(', ')}
-                                  </span>
-                                </td>
-                                <td className="py-2 px-3 text-right tabular-nums font-bold">
-                                  {cur} {eff.revenue.toLocaleString()}
-                                </td>
-                                <td className="py-2 px-3 text-right tabular-nums text-slate-500">
-                                  {cur} {eff.cost.toLocaleString()}
-                                </td>
-                                <td className={`py-2 px-3 text-right tabular-nums font-black ${eff.isFullReturn ? 'text-slate-400' : eff.profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                                  {cur} {eff.profit.toLocaleString()}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                      </tbody>
-                    </table>
-                  </div>
+            {/* Switcher & Compact Search Bar */}
+            <div className="shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
+                {metricTabs.map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setMetricDetailSearch('');
+                      setActiveMetricDetail(tab.id);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 transition cursor-pointer ${
+                      activeMetricDetail === tab.id
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative w-full sm:w-64 shrink-0">
+                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={metricDetailSearch}
+                  onChange={e => setMetricDetailSearch(e.target.value)}
+                  placeholder="Search records..."
+                  className="compact-mobile-input w-full h-8 pl-8 pr-7 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium focus:outline-none focus:border-blue-500"
+                />
+                {metricDetailSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setMetricDetailSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 )}
+              </div>
+            </div>
 
-                {activeMetricDetail === 'expenses' && (
-                  <table className="w-full text-left border-collapse">
+            {/* Compact Summary Strip per Metric */}
+            {activeMetricDetail === 'profit' && (
+              <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-100">
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Sales Revenue</span>
+                  <span className="font-extrabold text-slate-900 tabular-nums text-sm">{cur} {totalSalesRev.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">COGS</span>
+                  <span className="font-extrabold text-amber-700 tabular-nums text-sm">-{cur} {totalSalesCogs.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Gross − Expenses</span>
+                  <span className="font-extrabold text-rose-700 tabular-nums text-sm">
+                    {cur} {grossProfitSum.toLocaleString()} − {cur} {expensesVal.toLocaleString()}
+                  </span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Net Profit</span>
+                  <span className={`font-extrabold tabular-nums text-sm ${profitVal >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                    {cur} {profitVal.toLocaleString()}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {activeMetricDetail === 'expenses' && (
+              <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-2 divide-x divide-slate-100">
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Total Expenses ({periodLabel})</span>
+                  <span className="font-extrabold text-rose-600 tabular-nums text-sm">{cur} {expensesVal.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Entries</span>
+                  <span className="font-extrabold text-slate-900 tabular-nums text-sm">{periodExpensesList.length}</span>
+                </div>
+              </div>
+            )}
+
+            {activeMetricDetail === 'outflow' && (
+              <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-3 divide-x divide-slate-100">
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Billed Purchases</span>
+                  <span className="font-extrabold text-slate-900 tabular-nums text-sm">{cur} {totalBilledPurchases.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Paid Outflow</span>
+                  <span className="font-extrabold text-amber-700 tabular-nums text-sm">{cur} {purchasesVal.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Payable Due</span>
+                  <span className="font-extrabold text-rose-600 tabular-nums text-sm">{cur} {totalPurchaseDue.toLocaleString()}</span>
+                </div>
+              </div>
+            )}
+
+            {activeMetricDetail === 'stock' && (
+              <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-3 divide-x divide-slate-100">
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Cost Asset ({totalInStockUnits} pcs)</span>
+                  <span className="font-extrabold text-blue-700 tabular-nums text-sm">{cur} {stockCostVal.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Retail Value</span>
+                  <span className="font-extrabold text-emerald-700 tabular-nums text-sm">{cur} {totalStockSaleValue.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Active Products</span>
+                  <span className="font-extrabold text-slate-900 tabular-nums text-sm">{(data.inventory || []).filter(i => i.status !== 'ARCHIVED').length}</span>
+                </div>
+              </div>
+            )}
+
+            {activeMetricDetail === 'credit' && (
+              <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-3 divide-x divide-slate-100">
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Issued ({periodLabel})</span>
+                  <span className="font-extrabold text-orange-700 tabular-nums text-sm">{cur} {periodCreditIssued.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Total Receivable</span>
+                  <span className="font-extrabold text-rose-600 tabular-nums text-sm">{cur} {totalAllKhataBalance.toLocaleString()}</span>
+                </div>
+                <div className="px-3 py-2">
+                  <span className="text-[10px] text-slate-500 block font-semibold">Credit Entries</span>
+                  <span className="font-extrabold text-slate-900 tabular-nums text-sm">{periodCreditEntries.length}</span>
+                </div>
+              </div>
+            )}
+
+            {/* Main Scrollable Table Area */}
+            <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-5 py-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] text-xs">
+              {activeMetricDetail === 'profit' && (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                  <table className="w-full min-w-[540px] text-left border-collapse">
                     <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
                       <tr>
-                        <th className="py-2.5 px-3">Date</th>
-                        <th className="py-2.5 px-3">Description</th>
-                        <th className="py-2.5 px-3">Category</th>
-                        <th className="py-2.5 px-3 text-right">Amount</th>
+                        <th className="py-2 px-3">Date / Inv #</th>
+                        <th className="py-2 px-3">Customer &amp; Items</th>
+                        <th className="py-2 px-3 text-right">Sale</th>
+                        <th className="py-2 px-3 text-right">Cost</th>
+                        <th className="py-2 px-3 text-right">Profit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {completedSales
+                        .filter(s =>
+                          !q ||
+                          s.invNo.toLowerCase().includes(q) ||
+                          s.custName.toLowerCase().includes(q) ||
+                          s.items.some(it => it.name.toLowerCase().includes(q))
+                        )
+                        .map(s => {
+                          const eff = getEffectiveSaleFigures(s);
+                          return (
+                            <tr key={s.invNo} className={`hover:bg-slate-50 ${eff.isFullReturn ? 'bg-rose-50/40 opacity-80' : ''}`}>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <span className="font-bold text-slate-900">#{s.invNo}</span>
+                                {eff.isFullReturn && (
+                                  <span className="ml-1.5 text-[10px] font-bold text-rose-700">· Returned</span>
+                                )}
+                                {eff.isPartialReturn && (
+                                  <span className="ml-1.5 text-[10px] font-bold text-amber-700">· Part Ret</span>
+                                )}
+                                <span className="block text-[10px] text-slate-400 tabular-nums">{new Date(s.date).toLocaleDateString()}</span>
+                              </td>
+                              <td className="py-2 px-3">
+                                <span className="font-semibold text-slate-800">{s.custName}</span>
+                                <span className="block text-[10.5px] text-slate-400">
+                                  {s.items.map(it => `${it.name} x${it.qty}${it.returnedQty ? ` (Ret:${it.returnedQty})` : ''}`).join(', ')}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums font-bold">
+                                {cur} {eff.revenue.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums text-slate-500">
+                                {cur} {eff.cost.toLocaleString()}
+                              </td>
+                              <td className={`py-2 px-3 text-right tabular-nums font-extrabold ${eff.isFullReturn ? 'text-slate-400' : eff.profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                {cur} {eff.profit.toLocaleString()}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {activeMetricDetail === 'expenses' && (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                  <table className="w-full min-w-[480px] text-left border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
+                      <tr>
+                        <th className="py-2 px-3">Date</th>
+                        <th className="py-2 px-3">Description</th>
+                        <th className="py-2 px-3">Category</th>
+                        <th className="py-2 px-3 text-right">Amount</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1265,12 +1409,10 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                         )
                         .map(exp => (
                           <tr key={exp.id} className="hover:bg-slate-50">
-                            <td className="py-2 px-3 whitespace-nowrap text-slate-500">{new Date(exp.date).toLocaleDateString()}</td>
+                            <td className="py-2 px-3 whitespace-nowrap text-slate-500 tabular-nums">{new Date(exp.date).toLocaleDateString()}</td>
                             <td className="py-2 px-3 font-bold text-slate-900">{exp.description}</td>
-                            <td className="py-2 px-3">
-                              <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 font-bold text-[10px]">{exp.category}</span>
-                            </td>
-                            <td className="py-2 px-3 text-right tabular-nums font-black text-rose-600">
+                            <td className="py-2 px-3 text-rose-700 font-semibold">{exp.category}</td>
+                            <td className="py-2 px-3 text-right tabular-nums font-extrabold text-rose-600">
                               {cur} {exp.amount.toLocaleString()}
                             </td>
                           </tr>
@@ -1280,74 +1422,62 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                       )}
                     </tbody>
                   </table>
-                )}
+                </div>
+              )}
 
-                {activeMetricDetail === 'outflow' && (
-                  <div className="space-y-3 p-3">
-                    <div className="grid grid-cols-3 gap-2">
-                      <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
-                        <span className="text-[10px] text-slate-500 block font-bold">Total Billed Purchases</span>
-                        <span className="font-black text-slate-900 tabular-nums text-sm">{cur} {totalBilledPurchases.toLocaleString()}</span>
-                      </div>
-                      <div className="p-2.5 bg-amber-50 rounded-xl border border-amber-200">
-                        <span className="text-[10px] text-amber-800 block font-bold">Total Outflow Paid</span>
-                        <span className="font-black text-amber-800 tabular-nums text-sm">{cur} {purchasesVal.toLocaleString()}</span>
-                      </div>
-                      <div className="p-2.5 bg-rose-50 rounded-xl border border-rose-200">
-                        <span className="text-[10px] text-rose-700 block font-bold">Remaining Payable</span>
-                        <span className="font-black text-rose-700 tabular-nums text-sm">{cur} {totalPurchaseDue.toLocaleString()}</span>
-                      </div>
-                    </div>
-                    <table className="w-full text-left border-collapse">
-                      <thead className="bg-slate-50 border-y border-slate-200 text-[10px] font-bold text-slate-500 uppercase">
-                        <tr>
-                          <th className="py-2 px-3">Date / Bill #</th>
-                          <th className="py-2 px-3">Supplier / Party</th>
-                          <th className="py-2 px-3 text-right">Bill Total</th>
-                          <th className="py-2 px-3 text-right">Paid</th>
-                          <th className="py-2 px-3 text-right">Due</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {activePurchases
-                          .filter(p =>
-                            !q ||
-                            p.partyName.toLowerCase().includes(q) ||
-                            p.billNo.toLowerCase().includes(q) ||
-                            p.items.some(it => it.name.toLowerCase().includes(q))
-                          )
-                          .map(p => (
-                            <tr key={p.id} className="hover:bg-slate-50">
-                              <td className="py-2 px-3">
-                                <span className="font-bold text-slate-900 block">#{p.billNo}</span>
-                                <span className="text-[10px] text-slate-400">{new Date(p.date).toLocaleDateString()}</span>
-                              </td>
-                              <td className="py-2 px-3">
-                                <span className="font-semibold text-slate-800">{p.partyName}</span>
-                                <span className="block text-[10px] text-slate-400">{p.items.length} item(s)</span>
-                              </td>
-                              <td className="py-2 px-3 text-right tabular-nums font-bold">{cur} {p.totalAmount.toLocaleString()}</td>
-                              <td className="py-2 px-3 text-right tabular-nums font-bold text-amber-700">{cur} {p.paidAmount.toLocaleString()}</td>
-                              <td className="py-2 px-3 text-right tabular-nums font-bold text-rose-600">
-                                {cur} {Math.max(0, p.totalAmount - p.paidAmount).toLocaleString()}
-                              </td>
-                            </tr>
-                          ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {activeMetricDetail === 'stock' && (
-                  <table className="w-full text-left border-collapse">
+              {activeMetricDetail === 'outflow' && (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                  <table className="w-full min-w-[520px] text-left border-collapse">
                     <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
                       <tr>
-                        <th className="py-2.5 px-3">Product</th>
-                        <th className="py-2.5 px-3">Category</th>
-                        <th className="py-2.5 px-3 text-right">Qty</th>
-                        <th className="py-2.5 px-3 text-right">Unit Cost</th>
-                        <th className="py-2.5 px-3 text-right">Stock Cost Asset</th>
-                        <th className="py-2.5 px-3 text-right">Retail Value</th>
+                        <th className="py-2 px-3">Date / Bill #</th>
+                        <th className="py-2 px-3">Supplier / Party</th>
+                        <th className="py-2 px-3 text-right">Bill Total</th>
+                        <th className="py-2 px-3 text-right">Paid</th>
+                        <th className="py-2 px-3 text-right">Due</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {activePurchases
+                        .filter(p =>
+                          !q ||
+                          p.partyName.toLowerCase().includes(q) ||
+                          p.billNo.toLowerCase().includes(q) ||
+                          p.items.some(it => it.name.toLowerCase().includes(q))
+                        )
+                        .map(p => (
+                          <tr key={p.id} className="hover:bg-slate-50">
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span className="font-bold text-slate-900 block">#{p.billNo}</span>
+                              <span className="text-[10px] text-slate-400 tabular-nums">{new Date(p.date).toLocaleDateString()}</span>
+                            </td>
+                            <td className="py-2 px-3">
+                              <span className="font-semibold text-slate-800">{p.partyName}</span>
+                              <span className="block text-[10px] text-slate-400">{p.items.length} item(s)</span>
+                            </td>
+                            <td className="py-2 px-3 text-right tabular-nums font-bold">{cur} {p.totalAmount.toLocaleString()}</td>
+                            <td className="py-2 px-3 text-right tabular-nums font-bold text-amber-700">{cur} {p.paidAmount.toLocaleString()}</td>
+                            <td className="py-2 px-3 text-right tabular-nums font-bold text-rose-600">
+                              {cur} {Math.max(0, p.totalAmount - p.paidAmount).toLocaleString()}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {activeMetricDetail === 'stock' && (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                  <table className="w-full min-w-[540px] text-left border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase sticky top-0">
+                      <tr>
+                        <th className="py-2 px-3">Product</th>
+                        <th className="py-2 px-3">Category</th>
+                        <th className="py-2 px-3 text-right">Qty</th>
+                        <th className="py-2 px-3 text-right">Unit Cost</th>
+                        <th className="py-2 px-3 text-right">Stock Cost Asset</th>
+                        <th className="py-2 px-3 text-right">Retail Value</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1363,7 +1493,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                             <td className="py-2 px-3 text-slate-600">{item.category}</td>
                             <td className="py-2 px-3 text-right tabular-nums font-bold">{item.qty}</td>
                             <td className="py-2 px-3 text-right tabular-nums text-slate-500">{cur} {item.costPrice.toLocaleString()}</td>
-                            <td className="py-2 px-3 text-right tabular-nums font-black text-blue-700">
+                            <td className="py-2 px-3 text-right tabular-nums font-extrabold text-blue-700">
                               {cur} {(item.costPrice * item.qty).toLocaleString()}
                             </td>
                             <td className="py-2 px-3 text-right tabular-nums font-bold text-emerald-700">
@@ -1373,16 +1503,18 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                         ))}
                     </tbody>
                   </table>
-                )}
+                </div>
+              )}
 
-                {activeMetricDetail === 'credit' && (
-                  <div className="space-y-3 p-3">
-                    <div>
-                      <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider mb-1.5">
-                        Credit Entries — {periodLabel} ({periodCreditEntries.length})
-                      </h4>
-                      <table className="w-full text-left border-collapse border border-slate-200 rounded-lg overflow-hidden">
-                        <thead className="bg-orange-50 text-[10px] font-bold text-orange-900 uppercase">
+              {activeMetricDetail === 'credit' && (
+                <div className="space-y-3">
+                  <div>
+                    <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider mb-1.5">
+                      Credit Entries · {periodLabel} ({periodCreditEntries.length})
+                    </h4>
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                      <table className="w-full min-w-[480px] text-left border-collapse">
+                        <thead className="bg-orange-50/70 border-b border-slate-200 text-[10px] font-bold text-orange-900 uppercase">
                           <tr>
                             <th className="py-2 px-3">Date</th>
                             <th className="py-2 px-3">Customer</th>
@@ -1400,7 +1532,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                                   {entry.customerName} {entry.phone ? `(${entry.phone})` : ''}
                                 </td>
                                 <td className="py-2 px-3 text-slate-600">{entry.note || 'Credit Purchase'}</td>
-                                <td className="py-2 px-3 text-right tabular-nums font-black text-orange-700">
+                                <td className="py-2 px-3 text-right tabular-nums font-extrabold text-orange-700">
                                   {cur} {entry.amount.toLocaleString()}
                                 </td>
                               </tr>
@@ -1411,13 +1543,15 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                         </tbody>
                       </table>
                     </div>
+                  </div>
 
-                    <div>
-                      <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider mb-1.5">
-                        All Outstanding Customer Khata Balances
-                      </h4>
-                      <table className="w-full text-left border-collapse border border-slate-200 rounded-lg overflow-hidden">
-                        <thead className="bg-slate-50 text-[10px] font-bold text-slate-500 uppercase">
+                  <div>
+                    <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider mb-1.5">
+                      All Outstanding Customer Khata Balances
+                    </h4>
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                      <table className="w-full min-w-[400px] text-left border-collapse">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold text-slate-500 uppercase">
                           <tr>
                             <th className="py-2 px-3">Customer</th>
                             <th className="py-2 px-3">Phone</th>
@@ -1432,7 +1566,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                               <tr key={k.id}>
                                 <td className="py-2 px-3 font-bold text-slate-900">{k.name}</td>
                                 <td className="py-2 px-3 text-slate-600 tabular-nums">{k.phone || '-'}</td>
-                                <td className="py-2 px-3 text-right tabular-nums font-black text-rose-600">
+                                <td className="py-2 px-3 text-right tabular-nums font-extrabold text-rose-600">
                                   {cur} {k.balance.toLocaleString()}
                                 </td>
                               </tr>
@@ -1441,21 +1575,15 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                       </table>
                     </div>
                   </div>
-                )}
-              </div>
-
-              <div className="flex justify-end pt-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setActiveMetricDetail(null)}
-                  className="px-5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl transition cursor-pointer"
-                >
-                  Close Details
-                </button>
-              </div>
+                </div>
+              )}
             </div>
           </div>
         );
+
+        return typeof document !== 'undefined'
+          ? createPortal(metricDetailContent, document.body)
+          : metricDetailContent;
       })()}
 
       {/* TOTP 2FA Setup Modal from Dashboard Banner */}
