@@ -23,6 +23,8 @@ export interface InventoryItem {
   condition?: string;
   purchasedFrom?: string;
   purchasedPhone?: string;
+  purchasedCustomerImage?: string;
+  purchasedCnic?: string;
   variants?: MobileVariant[];
   updatedAt?: string;
 }

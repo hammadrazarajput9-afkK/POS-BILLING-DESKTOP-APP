@@ -34,7 +34,9 @@ import {
   HardDrive,
   ArrowLeft,
   Eye,
-  EyeOff
+  EyeOff,
+  Phone,
+  Users,
 } from 'lucide-react';
 import { useToast } from './Toast';
 import { ConfirmModal } from './ConfirmModal';
@@ -62,6 +64,8 @@ interface InventoryTabProps {
   onDeleteCategory: (category: string) => boolean;
   onRenameCategory?: (oldName: string, newName: string) => boolean;
   onOpenPdfReport?: (category?: string) => void;
+  onOpenUsedMobiles?: () => void;
+  onOpenAddUsedStock?: () => void;
   onBackToHome?: () => void;
 }
 
@@ -84,6 +88,8 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
   onDeleteCategory,
   onRenameCategory,
   onOpenPdfReport,
+  onOpenUsedMobiles,
+  onOpenAddUsedStock,
   onBackToHome,
 }) => {
   const { showToast } = useToast();
@@ -996,6 +1002,38 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         </span>
       </div>
 
+      {/* Used Android Customer & Receipts Strip when filtering Used category */}
+      {categoryFilter !== 'ALL' && isUsedCategory(categoryFilter) && onOpenUsedMobiles && (
+        <div className="ios-liquid-surface rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border border-purple-200/80">
+          <div className="min-w-0">
+            <span className="text-xs font-extrabold text-slate-900 block">
+              Used Android Customers &amp; Purchase Receipts
+            </span>
+            <span className="text-[11px] text-slate-500 font-medium">
+              View all seller photos, phone numbers, and purchase receipts in one place
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenAddUsedStock && (
+              <button
+                type="button"
+                onClick={onOpenAddUsedStock}
+                className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Used Mobile
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenUsedMobiles}
+              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+            >
+              <Users className="w-3.5 h-3.5" /> Customers &amp; Receipts
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Product Grid / Table */}
       <div className="space-y-3">
         {viewMode === 'grid' ? (
@@ -1498,6 +1536,62 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Used Mobile Seller Customer Info (Photo, Name, Phone, CNIC) */}
+            {(isUsedCategory(selectedProductPopup.category) ||
+              selectedProductPopup.purchasedFrom ||
+              selectedProductPopup.purchasedPhone ||
+              selectedProductPopup.purchasedCustomerImage) && (
+              <div className="p-3 bg-purple-50/70 border border-purple-200/80 rounded-2xl flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  {selectedProductPopup.purchasedCustomerImage ? (
+                    <img
+                      src={selectedProductPopup.purchasedCustomerImage}
+                      alt={selectedProductPopup.purchasedFrom || 'Seller Customer'}
+                      className="w-12 h-12 rounded-xl object-cover border border-purple-200 shrink-0"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <div className="w-11 h-11 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
+                      <UserCheck className="w-5 h-5" />
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-purple-700 block">
+                      Purchased From (Customer)
+                    </span>
+                    <span className="text-xs font-black text-slate-900 block truncate">
+                      {selectedProductPopup.purchasedFrom || 'Walk-in Seller'}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 mt-0.5 tabular-nums">
+                      {selectedProductPopup.purchasedPhone && (
+                        <a
+                          href={`tel:${selectedProductPopup.purchasedPhone.replace(/\s+/g, '')}`}
+                          className="inline-flex items-center gap-1 font-bold text-blue-700 hover:underline"
+                        >
+                          <Phone className="w-3 h-3" /> {selectedProductPopup.purchasedPhone}
+                        </a>
+                      )}
+                      {selectedProductPopup.purchasedCnic && (
+                        <span className="text-slate-500">CNIC: {selectedProductPopup.purchasedCnic}</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                {onOpenUsedMobiles && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedProductPopup(null);
+                      onOpenUsedMobiles();
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shrink-0 cursor-pointer transition whitespace-nowrap"
+                  >
+                    Used Hub
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Colors, RAM/Storage & IMEIs Breakdown */}
             <div className="space-y-3">

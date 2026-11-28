@@ -2755,6 +2755,12 @@ function AppContent() {
                 onDeleteCategory={handleDeleteCategory}
                 onRenameCategory={handleRenameCategory}
                 onOpenPdfReport={(cat?: string) => handleOpenPdfReport('inventory', cat)}
+                onOpenUsedMobiles={() => setUsedMobilesModalOpen(true)}
+                onOpenAddUsedStock={() => {
+                  setEditStockItem(null);
+                  setStockInitialCategory('Used Android');
+                  setStockModalOpen(true);
+                }}
                 onBackToHome={() => handleSelectTab(getRootTab())}
               />
             )}

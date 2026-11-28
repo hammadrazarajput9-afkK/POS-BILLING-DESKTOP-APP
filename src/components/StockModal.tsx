@@ -25,12 +25,16 @@ import {
   ChevronDown,
   ShieldCheck,
   User,
-  Wrench
+  Wrench,
+  Phone,
+  CreditCard,
+  ZoomIn,
 } from 'lucide-react';
 import { useToast } from './Toast';
 import { useFormDraft } from '../hooks/useFormDraft';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
+import { compressImage } from '../utils/imageCompressor';
 import {
   validateImeis,
   extractItemImeis,
@@ -83,6 +87,10 @@ interface StockDraftState {
   qty: number | '';
   imeis: string[];
   note?: string;
+  purchasedFrom?: string;
+  purchasedPhone?: string;
+  purchasedCustomerImage?: string;
+  purchasedCnic?: string;
   variants: MobileVariant[];
 }
 
@@ -143,6 +151,10 @@ const initialStockDraft: StockDraftState = {
   qty: '',
   imeis: [''],
   note: '',
+  purchasedFrom: '',
+  purchasedPhone: '',
+  purchasedCustomerImage: '',
+  purchasedCnic: '',
   variants: [createDefaultVariant('var-1', '4GB', '64GB')],
 };
 
@@ -311,6 +323,7 @@ export const StockModal: React.FC<StockModalProps> = ({
   const canSeeProfitSummary = isAdmin;
   const { showToast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const customerFileInputRef = useRef<HTMLInputElement>(null);
   const savedPhoneContacts = useSavedPhoneContacts();
   const mergedSellerContacts = useMemo(
     () =>
@@ -332,7 +345,8 @@ export const StockModal: React.FC<StockModalProps> = ({
   const [name, setName] = useState('');
   const [category, setCategory] = useState<string>('Android Mobile');
   const [image, setImage] = useState<string>('');
-  const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [cameraTarget, setCameraTarget] = useState<'product' | 'customer' | null>(null);
+  const [zoomCustomerPreview, setZoomCustomerPreview] = useState(false);
   const [barcodeScannerOpen, setBarcodeScannerOpen] = useState(false);
   const [barcodeScanCallback, setBarcodeScanCallback] = useState<((code: string) => void) | null>(null);
   const [barcodeScanTitle, setBarcodeScanTitle] = useState('Scan Barcode / IMEI');
@@ -355,6 +369,8 @@ export const StockModal: React.FC<StockModalProps> = ({
   const [itemCondition, setItemCondition] = useState('');
   const [purchasedFrom, setPurchasedFrom] = useState('');
   const [purchasedPhone, setPurchasedPhone] = useState('');
+  const [purchasedCustomerImage, setPurchasedCustomerImage] = useState('');
+  const [purchasedCnic, setPurchasedCnic] = useState('');
   const [openConditionDropdown, setOpenConditionDropdown] = useState<string | null>(null);
   const [imeis, setImeis] = useState<string[]>(['']);
 
@@ -412,7 +428,11 @@ export const StockModal: React.FC<StockModalProps> = ({
         setItemCondition(editItem.condition || '');
         setPurchasedFrom(editItem.purchasedFrom || '');
         setPurchasedPhone(editItem.purchasedPhone || '');
+        setPurchasedCustomerImage(editItem.purchasedCustomerImage || '');
+        setPurchasedCnic(editItem.purchasedCnic || '');
         setOpenConditionDropdown(null);
+        setZoomCustomerPreview(false);
+        setCameraTarget(null);
 
         const activeSoldOnOpen = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
         const rawExistingImeis = editItem.imeis && editItem.imeis.length > 0
@@ -503,7 +523,10 @@ export const StockModal: React.FC<StockModalProps> = ({
         const hasMeaningfulDraft = Boolean(
           (draftData.name && draftData.name.trim()) ||
           draftData.costPrice !== '' ||
-          draftData.salePrice !== ''
+          draftData.salePrice !== '' ||
+          (draftData.purchasedFrom && draftData.purchasedFrom.trim()) ||
+          (draftData.purchasedPhone && draftData.purchasedPhone.trim()) ||
+          draftData.purchasedCustomerImage
         );
         setName(draftData.name || '');
         setCategory(resolvedInitialCat);
@@ -517,9 +540,13 @@ export const StockModal: React.FC<StockModalProps> = ({
         setColor('');
         setItemNote(draftData.note || '');
         setItemCondition('');
-        setPurchasedFrom('');
-        setPurchasedPhone('');
+        setPurchasedFrom(hasMeaningfulDraft ? draftData.purchasedFrom || '' : '');
+        setPurchasedPhone(hasMeaningfulDraft ? draftData.purchasedPhone || '' : '');
+        setPurchasedCustomerImage(hasMeaningfulDraft ? draftData.purchasedCustomerImage || '' : '');
+        setPurchasedCnic(hasMeaningfulDraft ? draftData.purchasedCnic || '' : '');
         setOpenConditionDropdown(null);
+        setZoomCustomerPreview(false);
+        setCameraTarget(null);
         setImeis(draftData.imeis && draftData.imeis.length > 0 ? [...draftData.imeis] : ['']);
 
         if (hasMeaningfulDraft && draftData.variants && draftData.variants.length > 0 && isAndroidCategory(resolvedInitialCat)) {
@@ -550,13 +577,18 @@ export const StockModal: React.FC<StockModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleHardwareBack = (e: Event) => {
-      if (isCameraOpen || barcodeScannerOpen) return;
+      if (cameraTarget !== null || barcodeScannerOpen) return;
+      if (zoomCustomerPreview) {
+        e.preventDefault();
+        setZoomCustomerPreview(false);
+        return;
+      }
       e.preventDefault();
       onClose();
     };
     window.addEventListener('pos-hardware-back', handleHardwareBack);
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
-  }, [isOpen, isCameraOpen, barcodeScannerOpen, onClose]);
+  }, [isOpen, cameraTarget, barcodeScannerOpen, zoomCustomerPreview, onClose]);
 
   // Debounced draft save to avoid freezing during high-speed barcode scanning
   const draftTimerRef = useRef<any>(null);
@@ -578,6 +610,10 @@ export const StockModal: React.FC<StockModalProps> = ({
         qty,
         imeis,
         note: itemNote,
+        purchasedFrom,
+        purchasedPhone,
+        purchasedCustomerImage,
+        purchasedCnic,
         variants,
       });
     }, 400);
@@ -587,7 +623,25 @@ export const StockModal: React.FC<StockModalProps> = ({
         clearTimeout(draftTimerRef.current);
       }
     };
-  }, [name, category, image, barcode, costPrice, salePrice, qty, imeis, itemNote, variants, editItem, isOpen, setDraftData]);
+  }, [
+    name,
+    category,
+    image,
+    barcode,
+    costPrice,
+    salePrice,
+    qty,
+    imeis,
+    itemNote,
+    purchasedFrom,
+    purchasedPhone,
+    purchasedCustomerImage,
+    purchasedCnic,
+    variants,
+    editItem,
+    isOpen,
+    setDraftData,
+  ]);
 
   const isAndroid = isAndroidCategory(category);
   const isKeypad = isKeypadCategory(category);
@@ -1131,29 +1185,66 @@ export const StockModal: React.FC<StockModalProps> = ({
     }
   };
 
-  // Image Upload handler
-  const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Image Upload handler (compressed for fast Firestore & IndexedDB sync)
+  const handleImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 3 * 1024 * 1024) {
-      showToast('Image size exceeds 3MB limit', 'warning');
+    if (file.size > 8 * 1024 * 1024) {
+      showToast('Image size exceeds 8MB limit', 'warning');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImage(reader.result);
-        showToast('Product photo uploaded', 'info');
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressImage(file, 720, 0.72);
+      setImage(compressed);
+      showToast('Product photo uploaded', 'info');
+    } catch {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setImage(reader.result);
+          showToast('Product photo uploaded', 'info');
+        }
+      };
+      reader.readAsDataURL(file);
+    }
   };
 
   const handleRemoveImage = () => {
     setImage('');
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // Customer Photo Upload handler for Used Mobiles (compressed to keep Firestore doc small)
+  const handleCustomerImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > 8 * 1024 * 1024) {
+      showToast('Customer photo exceeds 8MB limit', 'warning');
+      return;
+    }
+
+    try {
+      const compressed = await compressImage(file, 480, 0.65);
+      setPurchasedCustomerImage(compressed);
+      showToast('Customer photo saved!', 'success');
+    } catch {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          setPurchasedCustomerImage(reader.result);
+          showToast('Customer photo saved!', 'success');
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const handleRemoveCustomerImage = () => {
+    setPurchasedCustomerImage('');
+    if (customerFileInputRef.current) customerFileInputRef.current.value = '';
   };
 
   // Category inline save handler
@@ -1230,6 +1321,22 @@ export const StockModal: React.FC<StockModalProps> = ({
     if (!name.trim()) {
       showToast('Product Title / Model Name is required (e.g. Samsung Galaxy A15)', 'warning');
       return;
+    }
+
+    // Enforce Seller Customer Photo, Name & Phone when adding a new Used Mobile purchase
+    if (!editItem && isUsedCategoryName(category)) {
+      if (!purchasedCustomerImage) {
+        showToast('Customer Picture is required for Used Mobile purchase!', 'warning');
+        return;
+      }
+      if (!purchasedFrom.trim()) {
+        showToast('Customer Name is required for Used Mobile purchase!', 'warning');
+        return;
+      }
+      if (!purchasedPhone.trim()) {
+        showToast('Customer Phone Number is required for Used Mobile purchase!', 'warning');
+        return;
+      }
     }
 
     // UNIFIED MULTI-VARIANT FLOW FOR ANDROID, USED & KEYPAD (Single unified product with variants array)
@@ -1432,6 +1539,8 @@ export const StockModal: React.FC<StockModalProps> = ({
             condition: vCond,
             purchasedFrom: purchasedFrom.trim() || undefined,
             purchasedPhone: purchasedPhone.trim() || undefined,
+            purchasedCustomerImage: purchasedCustomerImage || undefined,
+            purchasedCnic: purchasedCnic.trim() || undefined,
             variants: [{ ...v, condition: vCond }],
           };
         });
@@ -1463,6 +1572,8 @@ export const StockModal: React.FC<StockModalProps> = ({
           condition: primaryCondition,
           purchasedFrom: purchasedFrom.trim() || undefined,
           purchasedPhone: purchasedPhone.trim() || undefined,
+          purchasedCustomerImage: purchasedCustomerImage || undefined,
+          purchasedCnic: purchasedCnic.trim() || undefined,
           variants: synchronizedVariants,
         };
 
@@ -1603,6 +1714,8 @@ export const StockModal: React.FC<StockModalProps> = ({
           condition: itemCondition.trim() || undefined,
           purchasedFrom: purchasedFrom.trim() || undefined,
           purchasedPhone: purchasedPhone.trim() || undefined,
+          purchasedCustomerImage: purchasedCustomerImage || undefined,
+          purchasedCnic: purchasedCnic.trim() || undefined,
           status: editItem?.status || 'ACTIVE',
         },
         editItem ? editItem.id : undefined,
@@ -1748,7 +1861,7 @@ export const StockModal: React.FC<StockModalProps> = ({
                     </label>
                     <button
                       type="button"
-                      onClick={() => setIsCameraOpen(true)}
+                      onClick={() => setCameraTarget('product')}
                       className="inline-flex items-center gap-1 h-8 px-2.5 bg-emerald-50/90 hover:bg-emerald-100 text-emerald-700 font-bold rounded-xl text-[11px] cursor-pointer transition border border-emerald-200/80 whitespace-nowrap"
                     >
                       <Camera className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -1891,47 +2004,145 @@ export const StockModal: React.FC<StockModalProps> = ({
               </div>
             </div>
 
-            {/* Purchased From / Seller Info (shown for Used Categories) */}
+            {/* Seller / Customer Info & Photo (Required for Used Mobile Purchases) */}
             {isUsedCategoryName(category) && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2.5 border-t border-slate-200/70">
-                <div>
-                  <label className="flex items-center gap-1 font-bold text-slate-700 mb-1 text-[10px]">
-                    <User className="w-3 h-3 text-purple-600" /> Purchased From (Seller / Party Name)
-                  </label>
-                  <PhoneContactInput
-                    type="text"
-                    value={purchasedFrom}
-                    onChange={setPurchasedFrom}
-                    onSelectContact={c => {
-                      if (c.name) setPurchasedFrom(c.name);
-                      if (c.phone) setPurchasedPhone(c.phone);
-                    }}
-                    contacts={mergedSellerContacts}
-                    placeholder="e.g. Ali Raza / Walk-in Seller"
-                    accent="purple"
-                    showContactPickerButton={false}
-                    openOnFocus={false}
-                    minCharsToOpen={1}
-                    inputClassName="compact-mobile-input w-full bg-white/95 border border-purple-200 rounded-xl px-2.5 h-8.5 text-xs font-semibold focus:outline-none focus:border-purple-600"
-                  />
+              <div className="pt-2.5 border-t border-slate-200/80 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold text-purple-900">
+                    <User className="w-3.5 h-3.5 text-purple-600" />
+                    Seller Customer Details &amp; Photo
+                  </span>
+                  <span className="text-[10px] font-semibold text-slate-500">
+                    {editItem ? 'Update seller info & purchase slip record' : 'Required: Picture, Name & Phone for Used Receipt'}
+                  </span>
                 </div>
-                <div>
-                  <label className="flex items-center gap-1 font-bold text-slate-700 mb-1 text-[10px]">
-                    <Smartphone className="w-3 h-3 text-purple-600" /> Seller Phone / CNIC Note
-                  </label>
-                  <PhoneContactInput
-                    type="tel"
-                    value={purchasedPhone}
-                    onChange={setPurchasedPhone}
-                    onSelectContact={c => {
-                      if (c.phone) setPurchasedPhone(c.phone);
-                      if (c.name) setPurchasedFrom(c.name);
-                    }}
-                    contacts={mergedSellerContacts}
-                    placeholder="e.g. 0300-1234567"
-                    accent="purple"
-                    inputClassName="compact-mobile-input w-full bg-white/95 border border-purple-200 rounded-xl px-2.5 h-8.5 text-xs font-semibold tabular-nums focus:outline-none focus:border-purple-600"
-                  />
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3 bg-purple-50/55 border border-purple-200/80 rounded-2xl p-2.5">
+                  {/* Customer Picture Uploader + Live Camera */}
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {purchasedCustomerImage ? (
+                      <div className="relative w-14 h-14 rounded-xl border border-purple-200 overflow-hidden bg-white shrink-0 shadow-xs group">
+                        <button
+                          type="button"
+                          onClick={() => setZoomCustomerPreview(true)}
+                          className="w-full h-full block cursor-pointer"
+                          title="Tap to preview customer photo"
+                        >
+                          <img
+                            src={purchasedCustomerImage}
+                            alt="Customer preview"
+                            className="w-full h-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                          <span className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition">
+                            <ZoomIn className="w-4 h-4" />
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRemoveCustomerImage}
+                          className="absolute top-0 right-0 bg-rose-600 text-white rounded-bl-lg p-0.5 hover:bg-rose-700 cursor-pointer"
+                          title="Remove Customer Photo"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="w-14 h-14 rounded-xl border border-dashed border-purple-300 bg-white/90 flex flex-col items-center justify-center text-purple-400 shrink-0">
+                        <User className="w-5 h-5" />
+                        <span className="text-[8.5px] font-bold uppercase mt-0.5">Pic {!editItem ? '*' : ''}</span>
+                      </div>
+                    )}
+
+                    <div className="shrink-0 space-y-1">
+                      <span className="block font-bold text-slate-700 text-[10px]">
+                        Customer Pic {!editItem && <span className="text-rose-600">*</span>}
+                      </span>
+                      <input
+                        type="file"
+                        ref={customerFileInputRef}
+                        onChange={handleCustomerImageFileChange}
+                        accept="image/png, image/jpeg, image/jpg, image/webp"
+                        className="hidden"
+                        id="used-customer-image-file"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <label
+                          htmlFor="used-customer-image-file"
+                          className="inline-flex items-center gap-1 h-8 px-2.5 bg-white hover:bg-purple-50 text-slate-700 border border-purple-200 font-bold rounded-xl text-[11px] cursor-pointer transition whitespace-nowrap"
+                        >
+                          <Upload className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                          <span>{purchasedCustomerImage ? 'Change' : 'Gallery'}</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setCameraTarget('customer')}
+                          className="inline-flex items-center gap-1 h-8 px-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl text-[11px] cursor-pointer transition whitespace-nowrap shadow-2xs"
+                        >
+                          <Camera className="w-3.5 h-3.5 shrink-0" />
+                          <span>Camera</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Customer Name, Phone & Optional CNIC */}
+                  <div className="flex-1 min-w-0 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="flex items-center gap-1 font-bold text-slate-700 mb-1 text-[10px]">
+                        <User className="w-3 h-3 text-purple-600" />
+                        Customer Name {!editItem && <span className="text-rose-600">*</span>}
+                      </label>
+                      <PhoneContactInput
+                        type="text"
+                        value={purchasedFrom}
+                        onChange={setPurchasedFrom}
+                        onSelectContact={c => {
+                          if (c.name) setPurchasedFrom(c.name);
+                          if (c.phone) setPurchasedPhone(c.phone);
+                        }}
+                        contacts={mergedSellerContacts}
+                        placeholder="e.g. Ali Raza"
+                        accent="purple"
+                        showContactPickerButton={false}
+                        openOnFocus={false}
+                        minCharsToOpen={1}
+                        inputClassName="compact-mobile-input w-full bg-white border border-purple-200 rounded-xl px-2.5 h-8.5 text-xs font-semibold focus:outline-none focus:border-purple-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="flex items-center gap-1 font-bold text-slate-700 mb-1 text-[10px]">
+                        <Phone className="w-3 h-3 text-purple-600" />
+                        Phone Number {!editItem && <span className="text-rose-600">*</span>}
+                      </label>
+                      <PhoneContactInput
+                        type="tel"
+                        value={purchasedPhone}
+                        onChange={setPurchasedPhone}
+                        onSelectContact={c => {
+                          if (c.phone) setPurchasedPhone(c.phone);
+                          if (c.name) setPurchasedFrom(c.name);
+                        }}
+                        contacts={mergedSellerContacts}
+                        placeholder="0300-1234567"
+                        accent="purple"
+                        inputClassName="compact-mobile-input w-full bg-white border border-purple-200 rounded-xl px-2.5 h-8.5 text-xs font-semibold tabular-nums focus:outline-none focus:border-purple-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="flex items-center gap-1 font-bold text-slate-700 mb-1 text-[10px]">
+                        <CreditCard className="w-3 h-3 text-slate-400" />
+                        CNIC / ID (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={purchasedCnic}
+                        onChange={e => setPurchasedCnic(e.target.value)}
+                        placeholder="35202-xxxxxxx-x"
+                        className="compact-mobile-input w-full bg-white border border-slate-200 rounded-xl px-2.5 h-8.5 text-xs font-semibold tabular-nums focus:outline-none focus:border-purple-600"
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -2815,16 +3026,74 @@ export const StockModal: React.FC<StockModalProps> = ({
       </div>
     </div>
 
-      {/* Live Camera Snapshot Modal */}
+      {/* Live Camera Snapshot Modal (Product Photo or Customer Photo) */}
       <CameraCaptureModal
-        isOpen={isCameraOpen}
-        onClose={() => setIsCameraOpen(false)}
-        title="Capture Product Photo"
-        onCapture={dataUrl => {
-          setImage(dataUrl);
-          showToast('Product photo captured with camera!', 'success');
+        isOpen={cameraTarget !== null}
+        onClose={() => setCameraTarget(null)}
+        title={cameraTarget === 'customer' ? 'Capture Customer Picture' : 'Capture Product Photo'}
+        onCapture={async dataUrl => {
+          const target = cameraTarget;
+          if (target === 'customer') {
+            try {
+              const compressed = await compressImage(dataUrl, 480, 0.65);
+              setPurchasedCustomerImage(compressed);
+            } catch {
+              setPurchasedCustomerImage(dataUrl);
+            }
+            showToast('Customer picture captured!', 'success');
+          } else {
+            try {
+              const compressed = await compressImage(dataUrl, 720, 0.72);
+              setImage(compressed);
+            } catch {
+              setImage(dataUrl);
+            }
+            showToast('Product photo captured with camera!', 'success');
+          }
         }}
       />
+
+      {/* Customer Photo Zoom Lightbox */}
+      {zoomCustomerPreview && purchasedCustomerImage && (
+        <div
+          onClick={() => setZoomCustomerPreview(false)}
+          className="fixed inset-0 z-[75] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="relative max-w-md w-full bg-white rounded-3xl overflow-hidden shadow-2xl border border-white/20"
+          >
+            <div className="px-4 py-3 flex items-center justify-between border-b border-slate-100">
+              <div className="min-w-0">
+                <p className="text-xs font-black text-slate-900 truncate">
+                  {purchasedFrom.trim() || 'Seller Customer Photo'}
+                </p>
+                {purchasedPhone.trim() && (
+                  <p className="text-[11px] font-semibold text-slate-500 tabular-nums">
+                    {purchasedPhone.trim()}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomCustomerPreview(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+                aria-label="Close preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-slate-900 flex items-center justify-center max-h-[70dvh]">
+              <img
+                src={purchasedCustomerImage}
+                alt="Customer Preview"
+                className="max-w-full max-h-[70dvh] object-contain"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Live Camera Barcode & IMEI Scanner Modal */}
       <BarcodeScannerModal

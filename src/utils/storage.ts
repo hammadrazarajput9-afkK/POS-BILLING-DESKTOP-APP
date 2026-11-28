@@ -625,6 +625,12 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
       ram: typeof item.ram === 'string' ? item.ram : undefined,
       storage: typeof item.storage === 'string' ? item.storage : undefined,
       color: typeof item.color === 'string' ? item.color : undefined,
+      note: typeof item.note === 'string' ? item.note : undefined,
+      condition: typeof item.condition === 'string' ? item.condition : undefined,
+      purchasedFrom: typeof item.purchasedFrom === 'string' ? item.purchasedFrom : undefined,
+      purchasedPhone: typeof item.purchasedPhone === 'string' ? item.purchasedPhone : undefined,
+      purchasedCustomerImage: typeof item.purchasedCustomerImage === 'string' ? item.purchasedCustomerImage : undefined,
+      purchasedCnic: typeof item.purchasedCnic === 'string' ? item.purchasedCnic : undefined,
       variants: Array.isArray(item.variants) ? (item.variants as any) : undefined,
     })),
     khata: rawKhata.map((cust) => ({
@@ -3618,6 +3624,7 @@ function stripLargePayloadForLocalStorage(data: AppData): AppData {
     inventory: (data.inventory || []).map(item => ({
       ...item,
       image: sanitizeImg(item.image),
+      purchasedCustomerImage: sanitizeImg(item.purchasedCustomerImage),
     })),
     khata: (data.khata || []).map(c => ({
       ...c,
@@ -3941,6 +3948,7 @@ export function mergeAppData(local: AppData, remote: Partial<AppData>): AppData 
           ...loser,
           ...winner,
           image: winner.image || loser.image,
+          purchasedCustomerImage: winner.purchasedCustomerImage || loser.purchasedCustomerImage,
         };
       }
     ),
@@ -4219,6 +4227,7 @@ export function reconcileWithAuthoritativeCloud(localFallback: AppData, cloudDat
   const journalSaleInvSet = new Set(journal.sales.map(s => s.invNo).filter(Boolean));
 
   const localInvImgById = new Map((withJournalLocal.inventory || []).map(i => [i.id, i.image]));
+  const localInvCustImgById = new Map((withJournalLocal.inventory || []).map(i => [i.id, i.purchasedCustomerImage]));
   const localExpImgById = new Map((withJournalLocal.expenses || []).map(e => [e.id, e.image]));
   const localKhataImgById = new Map((withJournalLocal.khata || []).map(k => [k.id, k.image]));
   const localPurImgById = new Map(
@@ -4291,11 +4300,13 @@ export function reconcileWithAuthoritativeCloud(localFallback: AppData, cloudDat
           ...item,
           ...localItem,
           image: item.image || localInvImgById.get(item.id),
+          purchasedCustomerImage: item.purchasedCustomerImage || localInvCustImgById.get(item.id),
         };
       }
       return {
         ...item,
         image: item.image || localInvImgById.get(item.id),
+        purchasedCustomerImage: item.purchasedCustomerImage || localInvCustImgById.get(item.id),
       };
     }),
     expenses: (cloudData.expenses || []).map(exp => ({
@@ -4612,6 +4623,10 @@ export function calculateStorageUsageStats(appData?: AppData | null): StorageUsa
     if (item.image) {
       inventoryPhotos++;
       photoBytes += utf8ByteLength(item.image);
+    }
+    if (item.purchasedCustomerImage) {
+      inventoryPhotos++;
+      photoBytes += utf8ByteLength(item.purchasedCustomerImage);
     }
   });
   (data.khata || []).forEach(k => {

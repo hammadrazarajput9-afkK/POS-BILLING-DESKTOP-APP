@@ -16,6 +16,12 @@ import {
   Wrench,
   ShieldCheck,
   User,
+  Phone,
+  FileText,
+  ZoomIn,
+  MessageCircle,
+  CreditCard,
+  Users,
 } from 'lucide-react';
 import { InventoryItem, MobileVariant, ShopSettings, SupplierPurchase } from '../types';
 import { smartFilterAndSort } from '../utils/smartSearch';
@@ -158,7 +164,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
   onEditStockItem,
 }) => {
   const [search, setSearch] = useState('');
-  const [subTab, setSubTab] = useState<'all' | 'repairable' | 'low' | 'archived'>('all');
+  const [subTab, setSubTab] = useState<'all' | 'customers' | 'repairable' | 'low' | 'archived'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
   const [hideValuation, setHideValuation] = useState(false);
@@ -167,17 +173,31 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
     item: InventoryItem;
     variant?: MobileVariant;
   } | null>(null);
+  const [zoomCustomer, setZoomCustomer] = useState<{
+    image: string;
+    name: string;
+    phone?: string;
+    cnic?: string;
+  } | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setZoomCustomer(null);
+      return;
+    }
     const handleHardwareBack = (e: Event) => {
       if (isCameraScannerOpen || selectedReceipt) return;
+      if (zoomCustomer) {
+        e.preventDefault();
+        setZoomCustomer(null);
+        return;
+      }
       e.preventDefault();
       onClose();
     };
     window.addEventListener('pos-hardware-back', handleHardwareBack);
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
-  }, [isOpen, isCameraScannerOpen, selectedReceipt, onClose]);
+  }, [isOpen, isCameraScannerOpen, selectedReceipt, zoomCustomer, onClose]);
 
   const allUsedItems = useMemo(() => {
     return (inventory || []).filter(isUsedMobileItem);
@@ -256,6 +276,118 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
     return { totalCost, totalSale, margin, totalPcs };
   }, [activeUsedItems]);
 
+  const allUsedEntries = useMemo(() => {
+    return buildUsedDisplayEntries(allUsedItems);
+  }, [allUsedItems]);
+
+  interface UsedCustomerGroup {
+    key: string;
+    name: string;
+    phone: string;
+    cnic: string;
+    photo: string;
+    latestDate: string;
+    totalPaid: number;
+    totalPcs: number;
+    entries: UsedDisplayEntry[];
+  }
+
+  const customerDirectory = useMemo<UsedCustomerGroup[]>(() => {
+    const groups = new Map<string, UsedCustomerGroup>();
+
+    for (const entry of allUsedEntries) {
+      const { item, costPrice, qty } = entry;
+      const rawName = (item.purchasedFrom || '').trim();
+      const rawPhone = (item.purchasedPhone || '').trim();
+      const rawCnic = (item.purchasedCnic || '').trim();
+      const rawPhoto = item.purchasedCustomerImage || '';
+      const phoneDigits = rawPhone.replace(/\D/g, '');
+      const normalizedPhoneKey = phoneDigits.length >= 7 ? phoneDigits.slice(-10) : phoneDigits;
+
+      const groupKey = normalizedPhoneKey
+        ? `phone:${normalizedPhoneKey}`
+        : rawName
+        ? `name:${rawName.toLowerCase()}`
+        : `walkin:${item.id}`;
+
+      const itemDate = item.createdAt || new Date().toISOString();
+      const unitQty = Math.max(1, qty || 1);
+      const entryPaid = (Number(costPrice) || 0) * unitQty;
+
+      const existing = groups.get(groupKey);
+      if (!existing) {
+        groups.set(groupKey, {
+          key: groupKey,
+          name: rawName || 'Walk-in Customer',
+          phone: rawPhone,
+          cnic: rawCnic,
+          photo: rawPhoto,
+          latestDate: itemDate,
+          totalPaid: entryPaid,
+          totalPcs: unitQty,
+          entries: [entry],
+        });
+      } else {
+        if (!existing.name || existing.name === 'Walk-in Customer') {
+          if (rawName) existing.name = rawName;
+        }
+        if (!existing.phone && rawPhone) existing.phone = rawPhone;
+        if (!existing.cnic && rawCnic) existing.cnic = rawCnic;
+        if (!existing.photo && rawPhoto) existing.photo = rawPhoto;
+        if (new Date(itemDate).getTime() > new Date(existing.latestDate).getTime()) {
+          existing.latestDate = itemDate;
+          if (rawPhoto) existing.photo = rawPhoto;
+        }
+        existing.totalPaid += entryPaid;
+        existing.totalPcs += unitQty;
+        existing.entries.push(entry);
+      }
+    }
+
+    return Array.from(groups.values()).sort(
+      (a, b) => new Date(b.latestDate).getTime() - new Date(a.latestDate).getTime()
+    );
+  }, [allUsedEntries]);
+
+  const filteredCustomerGroups = useMemo(() => {
+    const base =
+      categoryFilter === 'ALL'
+        ? customerDirectory
+        : customerDirectory
+            .map(group => {
+              const matchingEntries = group.entries.filter(
+                e => (e.item.category || '').toLowerCase() === categoryFilter.toLowerCase()
+              );
+              if (matchingEntries.length === 0) return null;
+              return {
+                ...group,
+                entries: matchingEntries,
+                totalPcs: matchingEntries.reduce((s, e) => s + Math.max(1, e.qty || 1), 0),
+                totalPaid: matchingEntries.reduce(
+                  (s, e) => s + (Number(e.costPrice) || 0) * Math.max(1, e.qty || 1),
+                  0
+                ),
+              };
+            })
+            .filter((g): g is UsedCustomerGroup => g !== null);
+
+    if (!search.trim()) return base;
+
+    return smartFilterAndSort(base, search, group => ({
+      primary: [
+        group.name,
+        group.phone,
+        group.cnic,
+        ...group.entries.map(e => e.item.name),
+      ],
+      secondary: [
+        ...group.entries.map(e => e.specs),
+        ...group.entries.map(e => e.condition),
+        ...group.entries.flatMap(e => e.imeis),
+      ],
+    }));
+  }, [customerDirectory, categoryFilter, search]);
+
   const filteredEntries = useMemo(() => {
     const source = subTab === 'archived' ? archivedUsedEntries : activeUsedEntries;
     const base = source.filter(entry => {
@@ -274,7 +406,15 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
     if (!search.trim()) return base;
 
     return smartFilterAndSort(base, search, entry => ({
-      primary: [entry.item.name, entry.item.category, entry.condition, entry.specs, entry.item.purchasedFrom],
+      primary: [
+        entry.item.name,
+        entry.item.category,
+        entry.condition,
+        entry.specs,
+        entry.item.purchasedFrom,
+        entry.item.purchasedPhone,
+        entry.item.purchasedCnic,
+      ],
       secondary: [entry.item.barcode, entry.variant?.note, entry.item.note, ...entry.imeis],
     }));
   }, [subTab, archivedUsedEntries, activeUsedEntries, categoryFilter, search]);
@@ -346,9 +486,10 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
             </div>
 
             {/* Row 2: Clean Underline Sub-Tabs */}
-            <div className="mt-3.5 flex items-center gap-6 border-b border-white/15 overflow-x-auto no-scrollbar">
+            <div className="mt-3.5 flex items-center gap-5 sm:gap-6 border-b border-white/15 overflow-x-auto no-scrollbar">
               {([
                 { id: 'all', label: `All Used (${activeUsedEntries.length})` },
+                { id: 'customers', label: `Customers & Receipts (${customerDirectory.length})` },
                 { id: 'repairable', label: `Repairable (${repairableCount})` },
                 { id: 'low', label: `Low Stock (${lowStockCount})` },
                 { id: 'archived', label: `Archived (${archivedCount})` },
@@ -458,7 +599,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
               type="text"
               value={search}
               onChange={e => setSearch(e.target.value)}
-              placeholder="Search Used Model, IMEI, Condition, Seller..."
+              placeholder="Search Customer Name, Phone, Model, IMEI, Condition..."
               className="w-full pl-9 pr-20 h-10 ios-liquid-chip rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 transition"
             />
             <div className="absolute right-1.5 flex items-center gap-1">
@@ -484,29 +625,30 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
             </div>
           </div>
 
-          {/* View Switcher */}
-          <div className="h-10 ios-liquid-chip p-1 rounded-xl inline-flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setViewMode('grid')}
-              className={`h-8 px-2.5 rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                viewMode === 'grid' ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Cards</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('table')}
-              className={`h-8 px-2.5 rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                viewMode === 'table' ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <List className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Table</span>
-            </button>
-          </div>
+          {subTab !== 'customers' && (
+            <div className="h-10 ios-liquid-chip p-1 rounded-xl inline-flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                className={`h-8 px-2.5 rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                  viewMode === 'grid' ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Cards</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('table')}
+                className={`h-8 px-2.5 rounded-lg text-[11px] font-bold transition flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                  viewMode === 'table' ? 'bg-blue-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Table</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Used Category Filter Strip */}
@@ -550,8 +692,219 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
           </div>
         )}
 
-        {/* Inventory Content (Grid Cards or Table) */}
-        {filteredEntries.length === 0 ? (
+        {/* Customers & Receipts Directory Tab OR Inventory Content (Grid Cards / Table) */}
+        {subTab === 'customers' ? (
+          filteredCustomerGroups.length === 0 ? (
+            <div className="ios-liquid-surface rounded-2xl text-center py-14 px-4 space-y-3">
+              <div className="w-14 h-14 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center mx-auto">
+                <Users className="w-7 h-7" />
+              </div>
+              <h3 className="text-base font-extrabold text-slate-900">No Used Purchase Customers Yet</h3>
+              <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                When you purchase a used mobile using "+ Add Used Mobile", the customer photo, phone number, CNIC, and receipt slip will appear here automatically.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenAddUsedStock}
+                className="mt-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" /> Add Used Mobile
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {filteredCustomerGroups.map(group => {
+                const cleanWaDigits = group.phone.replace(/[^\d]/g, '');
+                const waNumber = cleanWaDigits.startsWith('0') && cleanWaDigits.length === 11
+                  ? `92${cleanWaDigits.slice(1)}`
+                  : cleanWaDigits;
+
+                return (
+                  <div
+                    key={group.key}
+                    className="ios-liquid-surface rounded-2xl p-3.5 space-y-3 border border-slate-200/80"
+                  >
+                    {/* Customer Header Row */}
+                    <div className="flex items-start gap-3">
+                      {group.photo ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomCustomer({
+                              image: group.photo,
+                              name: group.name,
+                              phone: group.phone,
+                              cnic: group.cnic,
+                            })
+                          }
+                          className="relative w-14 h-14 rounded-2xl overflow-hidden border border-purple-200 bg-slate-100 shrink-0 group cursor-pointer shadow-xs"
+                          title="Tap to view Customer Picture"
+                        >
+                          <img
+                            src={group.photo}
+                            alt={group.name}
+                            className="w-full h-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                          <span className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition">
+                            <ZoomIn className="w-4 h-4" />
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-purple-100 to-indigo-100 border border-purple-200 text-purple-700 flex items-center justify-center font-black text-lg shrink-0">
+                          {group.name.charAt(0).toUpperCase()}
+                        </div>
+                      )}
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-black text-slate-900 truncate">
+                              {group.name}
+                            </h3>
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-600 mt-0.5">
+                              {group.phone ? (
+                                <span className="inline-flex items-center gap-1 font-bold text-slate-700 tabular-nums">
+                                  <Phone className="w-3 h-3 text-blue-600 shrink-0" />
+                                  {group.phone}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">No phone saved</span>
+                              )}
+                              {group.cnic && (
+                                <span className="inline-flex items-center gap-1 text-slate-500 tabular-nums">
+                                  <CreditCard className="w-3 h-3 text-slate-400 shrink-0" />
+                                  {group.cnic}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0 tabular-nums">
+                            <span className="block text-xs font-black text-slate-900">
+                              {hideValuation
+                                ? `${currency} ••••`
+                                : `${currency} ${group.totalPaid.toLocaleString()}`}
+                            </span>
+                            <span className="text-[10px] font-semibold text-slate-500">
+                              {group.entries.length} {group.entries.length === 1 ? 'Receipt' : 'Receipts'} · {group.totalPcs} Pcs
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Quick Call & WhatsApp Buttons */}
+                        {group.phone && (
+                          <div className="flex items-center gap-1.5 mt-2">
+                            <a
+                              href={`tel:${group.phone.replace(/\s+/g, '')}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[11px] font-bold transition"
+                            >
+                              <Phone className="w-3 h-3" /> Call
+                            </a>
+                            {waNumber && (
+                              <a
+                                href={`https://wa.me/${waNumber}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-bold transition"
+                              >
+                                <MessageCircle className="w-3 h-3" /> WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Purchased Devices & Purchase Slips List */}
+                    <div className="space-y-1.5 pt-2 border-t border-slate-200/70">
+                      {group.entries.map(entry => {
+                        const { item, variant, costPrice, qty, condition, specs, imeis } = entry;
+                        const purchaseDateStr = new Date(item.createdAt || Date.now()).toLocaleDateString('en-PK', {
+                          day: '2-digit',
+                          month: 'short',
+                          year: 'numeric',
+                        });
+                        const isSoldOrArchived = item.status === 'ARCHIVED' || qty <= 0;
+
+                        return (
+                          <div
+                            key={entry.entryKey}
+                            onClick={() => setSelectedReceipt({ item, variant })}
+                            className="flex items-center justify-between gap-2.5 p-2 rounded-xl bg-white/85 hover:bg-blue-50/70 border border-slate-200/70 cursor-pointer transition"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              {item.image ? (
+                                <img
+                                  src={item.image}
+                                  alt={item.name}
+                                  className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : (
+                                <div className="w-9 h-9 rounded-lg bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
+                                  <Smartphone className="w-4 h-4" />
+                                </div>
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="text-xs font-extrabold text-slate-900 truncate">
+                                    {item.name}
+                                  </span>
+                                  <span className="text-[10px] font-bold text-slate-500 shrink-0">
+                                    · {isSoldOrArchived ? 'Sold/Arch' : `${qty} in stock`}
+                                  </span>
+                                </div>
+                                <div className="text-[10.5px] text-slate-500 truncate tabular-nums">
+                                  {[
+                                    specs,
+                                    condition,
+                                    imeis[0] ? `IMEI ${imeis[0].slice(-6)}` : '',
+                                    purchaseDateStr,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="text-xs font-black text-slate-800 tabular-nums mr-1">
+                                {hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setSelectedReceipt({ item, variant });
+                                }}
+                                className="px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+                                title="View Purchase Receipt"
+                              >
+                                <FileText className="w-3 h-3" /> Receipt
+                              </button>
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  onEditStockItem(item);
+                                }}
+                                className="p-1.5 rounded-lg bg-slate-100 hover:bg-amber-100 text-slate-600 hover:text-amber-800 cursor-pointer transition"
+                                title="Edit Details"
+                              >
+                                <Edit2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : filteredEntries.length === 0 ? (
           <div className="ios-liquid-surface rounded-2xl text-center py-14 px-4 space-y-3">
             <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
               <Smartphone className="w-7 h-7" />
@@ -589,6 +942,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                         src={item.image}
                         alt={item.name}
                         className="w-13 h-13 rounded-xl object-cover shrink-0 border border-slate-200"
+                        referrerPolicy="no-referrer"
                       />
                     ) : (
                       <div className="w-13 h-13 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
@@ -618,33 +972,71 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                         </button>
                       </div>
 
-                      <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                        <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200/70 px-1.5 py-0.5 rounded">
+                      <div className="flex items-center gap-1.5 mt-1 flex-wrap text-[10px] font-bold">
+                        <span className="text-blue-700">
                           {item.category}
                         </span>
                         {condition && (
-                          <span
-                            className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border inline-flex items-center gap-1 ${
-                              repairable
-                                ? 'bg-rose-50 text-rose-700 border-rose-300'
-                                : 'bg-amber-50 text-amber-800 border-amber-200'
-                            }`}
-                          >
-                            {repairable ? <Wrench className="w-2.5 h-2.5" /> : <ShieldCheck className="w-2.5 h-2.5" />}
-                            {condition}
-                          </span>
+                          <>
+                            <span className="text-slate-300">·</span>
+                            <span
+                              className={`inline-flex items-center gap-1 ${
+                                repairable ? 'text-rose-700' : 'text-amber-700'
+                              }`}
+                            >
+                              {repairable ? <Wrench className="w-2.5 h-2.5" /> : <ShieldCheck className="w-2.5 h-2.5" />}
+                              {condition}
+                            </span>
+                          </>
+                        )}
+                        {specs && (
+                          <>
+                            <span className="text-slate-300">·</span>
+                            <span className="text-slate-500 font-semibold truncate">{specs}</span>
+                          </>
                         )}
                       </div>
 
-                      {(specs || item.purchasedFrom) && (
-                        <div className="text-[11px] text-slate-500 mt-1 truncate flex items-center gap-2">
-                          {specs && <span className="font-semibold">{specs}</span>}
-                          {item.purchasedFrom && (
-                            <span className="inline-flex items-center gap-1 text-slate-600 font-medium truncate">
-                              <User className="w-3 h-3 text-slate-400 shrink-0" />
-                              {item.purchasedFrom}
-                            </span>
+                      {/* Seller Customer Photo + Name + Phone strip */}
+                      {(item.purchasedFrom || item.purchasedPhone || item.purchasedCustomerImage) && (
+                        <div className="mt-2 flex items-center gap-2 bg-purple-50/70 border border-purple-200/70 rounded-xl px-2 py-1.5">
+                          {item.purchasedCustomerImage ? (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                setZoomCustomer({
+                                  image: item.purchasedCustomerImage!,
+                                  name: item.purchasedFrom || 'Seller Customer',
+                                  phone: item.purchasedPhone,
+                                  cnic: item.purchasedCnic,
+                                });
+                              }}
+                              className="w-7 h-7 rounded-lg overflow-hidden border border-purple-200 shrink-0 cursor-pointer"
+                              title="Tap to view Customer Picture"
+                            >
+                              <img
+                                src={item.purchasedCustomerImage}
+                                alt={item.purchasedFrom || 'Customer'}
+                                className="w-full h-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
+                            </button>
+                          ) : (
+                            <div className="w-6 h-6 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
+                              <User className="w-3.5 h-3.5" />
+                            </div>
                           )}
+                          <div className="min-w-0 flex-1 text-[10.5px]">
+                            <span className="font-bold text-slate-800 block truncate">
+                              {item.purchasedFrom || 'Seller Customer'}
+                            </span>
+                            {item.purchasedPhone && (
+                              <span className="text-slate-500 font-semibold tabular-nums block truncate">
+                                {item.purchasedPhone}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -672,11 +1064,11 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] font-bold text-blue-600 pt-0.5">
-                    <span className="truncate text-slate-500 font-medium">
-                      {imeis.length > 0 ? `IMEI: ${imeis[0]}${imeis.length > 1 ? ` +${imeis.length - 1}` : ''}` : 'Tap to open Purchase Slip'}
+                    <span className="truncate text-slate-500 font-medium tabular-nums">
+                      {imeis.length > 0 ? `IMEI: ${imeis[0]}${imeis.length > 1 ? ` +${imeis.length - 1}` : ''}` : 'Tap to open Receipt Slip'}
                     </span>
                     <span className="inline-flex items-center gap-0.5 shrink-0">
-                      Slip <ChevronRight className="w-3.5 h-3.5" />
+                      Receipt <ChevronRight className="w-3.5 h-3.5" />
                     </span>
                   </div>
                 </div>
@@ -690,6 +1082,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                 <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase text-slate-500">
                   <tr>
                     <th className="py-2.5 px-3">Mobile</th>
+                    <th className="py-2.5 px-3">Customer</th>
                     <th className="py-2.5 px-3">Condition</th>
                     <th className="py-2.5 px-3 text-right">Cost</th>
                     <th className="py-2.5 px-3 text-right">Sale</th>
@@ -716,12 +1109,45 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                           </div>
                         </td>
                         <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-2">
+                            {item.purchasedCustomerImage ? (
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setZoomCustomer({
+                                    image: item.purchasedCustomerImage!,
+                                    name: item.purchasedFrom || 'Customer',
+                                    phone: item.purchasedPhone,
+                                    cnic: item.purchasedCnic,
+                                  });
+                                }}
+                                className="w-7 h-7 rounded-lg overflow-hidden border border-purple-200 shrink-0 cursor-pointer"
+                                title="View Customer Photo"
+                              >
+                                <img
+                                  src={item.purchasedCustomerImage}
+                                  alt={item.purchasedFrom || 'Customer'}
+                                  className="w-full h-full object-cover"
+                                  referrerPolicy="no-referrer"
+                                />
+                              </button>
+                            ) : null}
+                            <div className="min-w-0">
+                              <span className="font-bold text-slate-800 block truncate max-w-[140px]">
+                                {item.purchasedFrom || '—'}
+                              </span>
+                              {item.purchasedPhone && (
+                                <span className="text-[10px] text-slate-500 block">{item.purchasedPhone}</span>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3">
                           {condition ? (
                             <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
-                                repairable
-                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                              className={`text-[10px] font-bold ${
+                                repairable ? 'text-rose-700' : 'text-amber-700'
                               }`}
                             >
                               {condition}
@@ -782,6 +1208,44 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
         }}
         title="Scan Used Mobile IMEI / Barcode"
       />
+
+      {/* Customer Photo Zoom Lightbox */}
+      {zoomCustomer && zoomCustomer.image && (
+        <div
+          onClick={() => setZoomCustomer(null)}
+          className="fixed inset-0 z-[70] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="relative max-w-md w-full bg-white rounded-3xl overflow-hidden shadow-2xl border border-white/20"
+          >
+            <div className="px-4 py-3 flex items-center justify-between border-b border-slate-100">
+              <div className="min-w-0">
+                <p className="text-xs font-black text-slate-900 truncate">{zoomCustomer.name}</p>
+                <p className="text-[11px] font-semibold text-slate-500 tabular-nums truncate">
+                  {[zoomCustomer.phone, zoomCustomer.cnic].filter(Boolean).join(' · ')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomCustomer(null)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+                aria-label="Close preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-slate-900 flex items-center justify-center max-h-[70dvh]">
+              <img
+                src={zoomCustomer.image}
+                alt={zoomCustomer.name}
+                className="max-w-full max-h-[70dvh] object-contain"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Used Receipt Modal (Invoice style without sale price, with Share, Print, Edit) */}
       <UsedReceiptModal

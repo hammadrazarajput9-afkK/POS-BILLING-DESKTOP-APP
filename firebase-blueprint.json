@@ -98,6 +98,22 @@
         "salePrice": {
           "type": "number",
           "description": "Retail selling price"
+        },
+        "purchasedFrom": {
+          "type": "string",
+          "description": "Seller / customer name for used mobile purchases"
+        },
+        "purchasedPhone": {
+          "type": "string",
+          "description": "Seller / customer phone number for used mobile purchases"
+        },
+        "purchasedCustomerImage": {
+          "type": "string",
+          "description": "Compressed customer photo data URL for used mobile purchases"
+        },
+        "purchasedCnic": {
+          "type": "string",
+          "description": "Optional seller CNIC / ID number for used mobile purchases"
         }
       }
     },

@@ -13,6 +13,9 @@ import {
   Calendar,
   User,
   Wrench,
+  Phone,
+  ZoomIn,
+  CreditCard,
 } from 'lucide-react';
 import { InventoryItem, MobileVariant, ShopSettings, SupplierPurchase } from '../types';
 import { useToast } from './Toast';
@@ -39,16 +42,24 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
 }) => {
   const { showToast } = useToast();
   const [copied, setCopied] = useState(false);
+  const [zoomCustomerPhoto, setZoomCustomerPhoto] = useState(false);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setZoomCustomerPhoto(false);
+      return;
+    }
     const handleHardwareBack = (e: Event) => {
       e.preventDefault();
+      if (zoomCustomerPhoto) {
+        setZoomCustomerPhoto(false);
+        return;
+      }
       onClose();
     };
     window.addEventListener('pos-hardware-back', handleHardwareBack);
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
-  }, [isOpen, onClose]);
+  }, [isOpen, zoomCustomerPhoto, onClose]);
 
   if (!isOpen || !item) return null;
 
@@ -97,6 +108,8 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
     item.purchasedPhone?.trim() ||
     matchedPurchase?.partyPhone ||
     '';
+  const partyCnic = item.purchasedCnic?.trim() || '';
+  const partyPhoto = item.purchasedCustomerImage || '';
   const purchaseDate = matchedPurchase?.date || item.createdAt || new Date().toISOString();
   const slipNo =
     matchedPurchase?.billNo ||
@@ -139,6 +152,7 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
       `Slip #: ${slipNo}`,
       `Date: ${formattedDate} ${formattedTime}`,
       `Purchased From: ${partyName}${partyPhone ? ` (${partyPhone})` : ''}`,
+      ...(partyCnic ? [`CNIC / ID: ${partyCnic}`] : []),
       `--------------------------------`,
       `*Device:* ${item.name}`,
       ...(specsLabel ? [`*Specs:* ${specsLabel}`] : []),
@@ -280,20 +294,61 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
             </div>
           </div>
 
-          {/* Purchase Party & Date Meta Box */}
-          <div className="ios-liquid-surface rounded-2xl p-3 space-y-2 text-xs">
-            <div className="flex items-start justify-between gap-2">
-              <span className="text-slate-500 font-medium inline-flex items-center gap-1.5 shrink-0">
-                <User className="w-3.5 h-3.5 text-blue-600" /> Purchased From:
-              </span>
-              <div className="text-right">
-                <span className="font-extrabold text-slate-900 block">{partyName}</span>
-                {partyPhone && (
-                  <span className="text-[11px] font-semibold text-slate-500">{partyPhone}</span>
-                )}
+          {/* Purchase Party, Customer Photo & Date Meta Box */}
+          <div className="ios-liquid-surface rounded-2xl p-3 space-y-2.5 text-xs">
+            <div className="flex items-center gap-3">
+              {partyPhoto ? (
+                <button
+                  type="button"
+                  onClick={() => setZoomCustomerPhoto(true)}
+                  className="relative w-14 h-14 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 shrink-0 group cursor-pointer shadow-xs"
+                  title="Tap to view Customer Photo"
+                >
+                  <img
+                    src={partyPhoto}
+                    alt={partyName}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                  <span className="no-print absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition">
+                    <ZoomIn className="w-4 h-4" />
+                  </span>
+                </button>
+              ) : (
+                <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
+                  <User className="w-5 h-5" />
+                </div>
+              )}
+
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                  Seller / Customer Details
+                </span>
+                <span className="font-black text-slate-900 text-sm block truncate">
+                  {partyName}
+                </span>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
+                  {partyPhone && (
+                    <a
+                      href={`tel:${partyPhone.replace(/\s+/g, '')}`}
+                      onClick={e => e.stopPropagation()}
+                      className="inline-flex items-center gap-1 font-bold text-blue-700 hover:underline"
+                    >
+                      <Phone className="w-3 h-3 shrink-0" />
+                      <span>{partyPhone}</span>
+                    </a>
+                  )}
+                  {partyCnic && (
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-600">
+                      <CreditCard className="w-3 h-3 shrink-0 text-slate-400" />
+                      <span>{partyCnic}</span>
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
-            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70">
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
               <span className="text-slate-500 font-medium inline-flex items-center gap-1.5 shrink-0">
                 <Calendar className="w-3.5 h-3.5 text-blue-600" /> Purchase Date:
               </span>
@@ -436,6 +491,44 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Customer Photo Zoom Lightbox */}
+      {zoomCustomerPhoto && partyPhoto && (
+        <div
+          onClick={() => setZoomCustomerPhoto(false)}
+          className="no-print fixed inset-0 z-[70] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="relative max-w-md w-full bg-white rounded-3xl overflow-hidden shadow-2xl border border-white/20"
+          >
+            <div className="px-4 py-3 flex items-center justify-between border-b border-slate-100">
+              <div className="min-w-0">
+                <p className="text-xs font-black text-slate-900 truncate">{partyName}</p>
+                {partyPhone && (
+                  <p className="text-[11px] font-semibold text-slate-500 tabular-nums">{partyPhone}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomCustomerPhoto(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+                aria-label="Close preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-slate-900 flex items-center justify-center max-h-[70dvh]">
+              <img
+                src={partyPhoto}
+                alt={partyName}
+                className="max-w-full max-h-[70dvh] object-contain"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
