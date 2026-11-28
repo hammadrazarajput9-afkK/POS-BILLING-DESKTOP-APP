@@ -1,5 +1,5 @@
 import { useState, Dispatch, SetStateAction } from 'react';
-import { AppData, KhataCustomer, ActivityLog } from '../types';
+import { AppData, KhataCustomer, KhataTransactionAdjustment, ActivityLog } from '../types';
 import {
   saveKhataCustomerToFirestore,
   deleteKhataCustomerFromFirestore,
@@ -335,7 +335,7 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
   };
 
   /**
-   * Edit an existing ledger transaction and recalculate customer balance
+   * Edit an existing ledger transaction in place, record adjustment history inside the same entry, and recalculate customer balance
    */
   const handleEditKhataTransaction = (
     customerId: string,
@@ -355,20 +355,86 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
 
     const existingCust = data.khata.find(c => c.id === customerId);
     if (!existingCust) return;
-    const target = existingCust.history.find(t => t.id === txId);
-    if (!target) return;
 
+    let targetIndex = existingCust.history.findIndex(t => t.id === txId);
+    if (targetIndex === -1 && txId.startsWith('legacy-')) {
+      const sortedWithIdx = existingCust.history
+        .map((t, origIdx) => ({ t, origIdx }))
+        .sort((a, b) => new Date(a.t.date).getTime() - new Date(b.t.date).getTime());
+      const legacyMatch = sortedWithIdx.find(
+        (entry, sortedIdx) => `legacy-${entry.t.date}-${entry.t.amount}-${sortedIdx}` === txId
+      );
+      if (legacyMatch) {
+        targetIndex = legacyMatch.origIdx;
+      }
+    }
+    if (targetIndex === -1) return;
+
+    const target = existingCust.history[targetIndex];
     const now = new Date().toISOString();
-    const nextHistory = existingCust.history.map(t =>
-      t.id === txId
+    const prevSigned = target.type === 'credit' ? target.amount : -target.amount;
+    const nextSigned = updates.type === 'credit' ? updates.amount : -updates.amount;
+    const delta = nextSigned - prevSigned;
+    const amountChanged = target.amount !== updates.amount;
+    const typeChanged = target.type !== updates.type;
+    const nextNote = updates.note !== undefined ? updates.note : target.note;
+    const noteChanged = (nextNote || '') !== (target.note || '');
+    const nextDate = updates.date || target.date;
+    const dateChanged = nextDate !== target.date;
+    const currency = data.settings.currency || 'Rs';
+
+    const reasonParts: string[] = [];
+    if (typeChanged) {
+      reasonParts.push(
+        `Switched ${target.type === 'credit' ? 'You Gave' : 'You Got'} → ${updates.type === 'credit' ? 'You Gave' : 'You Got'}`
+      );
+    }
+    if (amountChanged) {
+      const diff = updates.amount - target.amount;
+      reasonParts.push(
+        diff > 0
+          ? `Amount increased (+${currency} ${diff.toLocaleString()})`
+          : `Amount decreased (-${currency} ${Math.abs(diff).toLocaleString()})`
+      );
+    }
+    if (reasonParts.length === 0 && noteChanged) {
+      reasonParts.push('Details updated');
+    }
+    if (reasonParts.length === 0 && dateChanged) {
+      reasonParts.push('Date/time updated');
+    }
+
+    const shouldRecordAdjustment = amountChanged || typeChanged || noteChanged || dateChanged;
+    const newAdjustment: KhataTransactionAdjustment | null = shouldRecordAdjustment
+      ? {
+          id: generateEntityId('ADJ'),
+          adjustedAt: now,
+          previousAmount: target.amount,
+          newAmount: updates.amount,
+          previousType: target.type,
+          newType: updates.type,
+          delta,
+          source: target.entrySource === 'cart' ? 'cart' : target.entrySource === 'return' ? 'return' : 'manual',
+          note: noteChanged ? nextNote : undefined,
+          reason: reasonParts.join(' • ') || 'Entry adjusted',
+        }
+      : null;
+
+    const nextHistory = existingCust.history.map((t, idx) =>
+      idx === targetIndex
         ? {
             ...t,
+            id: t.id || generateEntityId('TX'),
             type: updates.type,
             amount: updates.amount,
             paymentMethod: updates.type === 'payment' ? t.paymentMethod || 'Cash' : undefined,
-            note: updates.note !== undefined ? updates.note : t.note,
-            date: updates.date || t.date,
+            note: nextNote,
+            date: nextDate,
+            updatedAt: now,
             receiptImage: updates.receiptImage !== undefined ? updates.receiptImage : t.receiptImage,
+            adjustmentHistory: newAdjustment
+              ? [newAdjustment, ...(t.adjustmentHistory || [])]
+              : t.adjustmentHistory,
           }
         : t
     );
@@ -397,12 +463,14 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
 
     logActivity(
       'Khata',
-      `Edited Ledger Entry: ${updatedCustomer.name}`,
-      `${updates.type === 'credit' ? 'You Gave' : 'You Got'}: ${data.settings.currency} ${updates.amount.toLocaleString()}${updates.note ? ` | Note: ${updates.note}` : ''}`,
+      `Adjusted Ledger Entry: ${updatedCustomer.name}`,
+      `${updates.type === 'credit' ? 'You Gave' : 'You Got'}: ${currency} ${updates.amount.toLocaleString()}${newAdjustment ? ` (${newAdjustment.reason})` : ''}${nextNote ? ` | Note: ${nextNote}` : ''}`,
       'update',
-      customerId
+      customerId,
+      `${currency} ${target.amount.toLocaleString()}`,
+      `${currency} ${updates.amount.toLocaleString()}`
     );
-    showToast('Ledger entry updated successfully', 'success');
+    showToast('Ledger entry adjusted & saved in entry history', 'success');
   };
 
   /**

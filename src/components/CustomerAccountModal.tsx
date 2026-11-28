@@ -31,6 +31,7 @@ import {
   Pencil,
   ChevronRight,
   Receipt,
+  History,
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -790,7 +791,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   const handleFlipEntryDirection = () => {
     if (!selectedEntry || !onEditTransaction) return;
     const nextType: 'credit' | 'payment' = selectedEntry.type === 'credit' ? 'payment' : 'credit';
-    onEditTransaction(customer.id, selectedEntry.id, {
+    onEditTransaction(customer.id, selectedEntry.id || selectedEntry.rowKey, {
       type: nextType,
       amount: selectedEntry.amount,
       note: selectedEntry.note,
@@ -965,7 +966,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                         type="button"
                         onClick={() =>
                           setCalculatorConfig({
-                            txId: selectedEntry.id,
+                            txId: selectedEntry.id || selectedEntry.rowKey,
                             type: selectedEntry.type === 'credit' ? 'credit' : 'payment',
                             amount: selectedEntry.amount,
                             note: selectedEntry.note,
@@ -1180,7 +1181,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                       type="button"
                       onClick={() =>
                         setCalculatorConfig({
-                          txId: selectedEntry.id,
+                          txId: selectedEntry.id || selectedEntry.rowKey,
                           type: selectedEntry.type === 'credit' ? 'credit' : 'payment',
                           amount: selectedEntry.amount,
                           note: selectedEntry.note,
@@ -1211,6 +1212,69 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                 </div>
               )}
             </div>
+
+            {/* In-Entry Adjustment History Card */}
+            {selectedEntry.adjustmentHistory && selectedEntry.adjustmentHistory.length > 0 && (
+              <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <History className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span className="text-xs font-extrabold text-slate-800">
+                      Adjustment History ({selectedEntry.adjustmentHistory.length})
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-semibold text-slate-500">
+                    Updated inside this entry
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {selectedEntry.adjustmentHistory.map((adj, aIdx) => {
+                    const amtDiff = adj.newAmount - adj.previousAmount;
+                    const isIncrease = adj.delta > 0;
+                    const isDecrease = adj.delta < 0;
+                    return (
+                      <div key={adj.id || aIdx} className="px-4 py-2.5 flex items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-xs font-bold text-slate-800 break-words">
+                            {adj.reason || 'Amount adjusted'}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums">
+                            {currency} {adj.previousAmount.toLocaleString()} → {currency}{' '}
+                            {adj.newAmount.toLocaleString()}
+                            {' · '}
+                            {adj.source === 'cart' ? 'POS Cart' : 'Manual'}
+                          </p>
+                          {adj.note && (
+                            <p className="text-[11px] text-slate-600 truncate">Note: {adj.note}</p>
+                          )}
+                          <p className="text-[10px] text-slate-400 tabular-nums">
+                            {formatLedgerTimestamp(adj.adjustedAt)}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums">
+                          {amtDiff !== 0 || adj.delta !== 0 ? (
+                            <span
+                              className={`text-xs font-extrabold ${
+                                isIncrease
+                                  ? 'text-rose-600'
+                                  : isDecrease
+                                  ? 'text-emerald-600'
+                                  : 'text-slate-600'
+                              }`}
+                            >
+                              {adj.delta > 0 ? '+' : adj.delta < 0 ? '-' : ''}
+                              {currency} {Math.abs(adj.delta).toLocaleString()}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-semibold text-slate-500">Updated</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Backup Status Card */}
             <div className="bg-white rounded-2xl border border-slate-200/90 px-4 py-3.5 flex items-center gap-3 text-slate-600 shadow-2xs">
@@ -2037,6 +2101,11 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                           : tx.entryOrigin === 'return'
                           ? 'Sales Return'
                           : 'Manual'}
+                        {tx.adjustmentHistory && tx.adjustmentHistory.length > 0 && (
+                          <span className="text-blue-600 font-semibold">
+                            {` · Adjusted (${tx.adjustmentHistory.length})`}
+                          </span>
+                        )}
                       </span>
                     </span>
                     <div className="flex items-center gap-1 min-w-0">

@@ -5,10 +5,12 @@ import {
   SalesReturnRecord,
   KhataCustomer,
   KhataTransaction,
+  KhataTransactionAdjustment,
   ActivityLog,
   SaleItem,
 } from '../types';
 import { recordImeisSold, extractItemImeis, recordImeisReturned, diffChangedImeiRecords } from '../utils/imeiManager';
+import { findLinkedSaleForTx } from '../utils/ledgerSalesMatcher';
 import {
   saveSaleAtomic,
   deleteSaleFromFirestore,
@@ -755,11 +757,13 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
       inventory: data.inventory,
     });
 
-    // 3. Reconcile Khata ledger delta cleanly
+    // 3. Reconcile Khata ledger delta cleanly IN PLACE inside the original entry (with adjustmentHistory)
     let updatedKhata = [...data.khata];
     const modifiedKhataIds = new Set<string>();
     const origDue = origSale.invoiceType === 'credit' ? Math.max(0, origSale.amountDue || 0) : 0;
     const newDue = saleWithTs.invoiceType === 'credit' ? Math.max(0, saleWithTs.amountDue || 0) : 0;
+    const currency = data.settings.currency || 'Rs';
+    const nextSummaryNote = formatSaleProductSummary(saleWithTs.items);
 
     const findKhataCustomerIndex = (
       list: KhataCustomer[],
@@ -782,19 +786,111 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
       });
     };
 
-    const origCustIdx = origDue > 0
-      ? findKhataCustomerIndex(updatedKhata, origSale.khataCustomerId, origSale.custName, origSale.custPhone)
-      : -1;
-    const newCustIdx = newDue > 0
-      ? findKhataCustomerIndex(updatedKhata, saleWithTs.khataCustomerId, saleWithTs.custName, saleWithTs.custPhone)
-      : -1;
+    const findExistingTxIndexForInvoice = (history: KhataTransaction[]): number => {
+      const targetInv = originalInvNo.trim().toLowerCase();
+      const byOrigInv = history.findIndex(
+        t =>
+          t.entrySource !== 'return' &&
+          t.type === 'credit' &&
+          (t.originalInvNo || '').trim().toLowerCase() === targetInv
+      );
+      if (byOrigInv !== -1) return byOrigInv;
+
+      return history.findIndex(t => {
+        if (t.entrySource === 'return' || t.entrySource === 'manual' || t.type !== 'credit') return false;
+        const matched = findLinkedSaleForTx(t, [origSale], [origSale]);
+        return matched?.invNo.trim().toLowerCase() === targetInv;
+      });
+    };
+
+    const origCustIdx =
+      origDue > 0
+        ? findKhataCustomerIndex(updatedKhata, origSale.khataCustomerId, origSale.custName, origSale.custPhone)
+        : -1;
+    const newCustIdx =
+      newDue > 0
+        ? findKhataCustomerIndex(updatedKhata, saleWithTs.khataCustomerId, saleWithTs.custName, saleWithTs.custPhone)
+        : -1;
+    const editedCustAnyIdx = findKhataCustomerIndex(
+      updatedKhata,
+      saleWithTs.khataCustomerId,
+      saleWithTs.custName,
+      saleWithTs.custPhone
+    );
 
     let resolvedKhataCustomerId = saleWithTs.khataCustomerId;
-    if (origCustIdx !== -1 && origCustIdx === newCustIdx) {
+    const isSameCustomerZeroDue =
+      origCustIdx !== -1 &&
+      newDue === 0 &&
+      (editedCustAnyIdx === origCustIdx || editedCustAnyIdx === -1);
+
+    if ((origCustIdx !== -1 && origCustIdx === newCustIdx) || isSameCustomerZeroDue) {
       const targetCust = updatedKhata[origCustIdx];
       resolvedKhataCustomerId = targetCust.id;
       const netDelta = newDue - origDue;
-      if (netDelta !== 0) {
+      const existingTxIdx = findExistingTxIndexForInvoice(targetCust.history);
+
+      if (existingTxIdx !== -1) {
+        const existingTx = targetCust.history[existingTxIdx];
+        const prevAmount = Number(existingTx.amount) || 0;
+        const prevSigned = existingTx.type === 'credit' ? prevAmount : -prevAmount;
+        const nextSigned = newDue;
+        const adjDelta = nextSigned - prevSigned;
+        const amountChanged = prevAmount !== newDue || existingTx.type !== 'credit';
+        const noteChanged = (existingTx.note || '') !== nextSummaryNote;
+
+        if (amountChanged || noteChanged) {
+          const reason =
+            newDue === 0 && prevAmount > 0
+              ? saleWithTs.invoiceType === 'cash'
+                ? `Invoice #${saleWithTs.invNo} converted to Cash / Paid in full`
+                : `Invoice #${saleWithTs.invNo} due reduced to 0`
+              : newDue > prevAmount
+              ? `Invoice #${saleWithTs.invNo} edited (+${currency} ${(newDue - prevAmount).toLocaleString()})`
+              : newDue < prevAmount
+              ? `Invoice #${saleWithTs.invNo} edited (-${currency} ${(prevAmount - newDue).toLocaleString()})`
+              : `Invoice #${saleWithTs.invNo} items updated`;
+
+          const adjRecord: KhataTransactionAdjustment = {
+            id: generateEntityId('ADJ'),
+            adjustedAt: now,
+            previousAmount: prevAmount,
+            newAmount: newDue,
+            previousType: existingTx.type,
+            newType: 'credit',
+            delta: adjDelta,
+            source: 'cart',
+            note: noteChanged ? nextSummaryNote : undefined,
+            reason,
+          };
+
+          const updatedHistory = targetCust.history.map((t, idx) =>
+            idx === existingTxIdx
+              ? {
+                  ...t,
+                  id: t.id || generateEntityId('TX'),
+                  type: 'credit' as const,
+                  amount: newDue,
+                  originalInvNo: saleWithTs.invNo,
+                  entrySource: 'cart' as const,
+                  note: nextSummaryNote,
+                  updatedAt: now,
+                  adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
+                }
+              : t
+          );
+
+          const nextBal = Math.max(0, targetCust.balance + netDelta);
+          updatedKhata[origCustIdx] = {
+            ...targetCust,
+            balance: nextBal,
+            lastUpdated: now,
+            updatedAt: now,
+            history: updatedHistory,
+          };
+          modifiedKhataIds.add(targetCust.id);
+        }
+      } else if (netDelta !== 0) {
         const nextBal = Math.max(0, targetCust.balance + netDelta);
         updatedKhata[origCustIdx] = {
           ...targetCust,
@@ -804,12 +900,13 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
           history: [
             {
               id: generateEntityId('TX'),
-              date: now,
+              date: saleWithTs.date || now,
+              updatedAt: now,
               type: netDelta > 0 ? ('credit' as const) : ('debit' as const),
               amount: Math.abs(netDelta),
               originalInvNo: saleWithTs.invNo,
               entrySource: 'cart' as const,
-              note: formatSaleProductSummary(saleWithTs.items),
+              note: nextSummaryNote,
             },
             ...targetCust.history,
           ],
@@ -819,23 +916,53 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
     } else {
       if (origCustIdx !== -1 && origDue > 0) {
         const prevCust = updatedKhata[origCustIdx];
+        const prevTxIdx = findExistingTxIndexForInvoice(prevCust.history);
+        let nextPrevHistory = prevCust.history;
+        if (prevTxIdx !== -1) {
+          const prevTx = prevCust.history[prevTxIdx];
+          const adjRecord: KhataTransactionAdjustment = {
+            id: generateEntityId('ADJ'),
+            adjustedAt: now,
+            previousAmount: prevTx.amount,
+            newAmount: 0,
+            previousType: prevTx.type,
+            newType: 'credit',
+            delta: -(prevTx.type === 'credit' ? prevTx.amount : -prevTx.amount),
+            source: 'cart',
+            reason: `Invoice #${origSale.invNo} reassigned / cleared`,
+          };
+          nextPrevHistory = prevCust.history.map((t, idx) =>
+            idx === prevTxIdx
+              ? {
+                  ...t,
+                  id: t.id || generateEntityId('TX'),
+                  amount: 0,
+                  updatedAt: now,
+                  adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
+                }
+              : t
+          );
+        } else {
+          nextPrevHistory = [
+            {
+              id: generateEntityId('TX'),
+              date: now,
+              updatedAt: now,
+              type: 'debit' as const,
+              amount: origDue,
+              originalInvNo: origSale.invNo,
+              entrySource: 'cart' as const,
+              note: `Reversed: ${nextSummaryNote}`,
+            },
+            ...prevCust.history,
+          ];
+        }
         updatedKhata[origCustIdx] = {
           ...prevCust,
           balance: Math.max(0, prevCust.balance - origDue),
           lastUpdated: now,
           updatedAt: now,
-          history: [
-            {
-              id: generateEntityId('TX'),
-              date: now,
-              type: 'debit' as const,
-              amount: origDue,
-              originalInvNo: origSale.invNo,
-              entrySource: 'cart' as const,
-              note: `Reversed: ${formatSaleProductSummary(saleWithTs.items)}`,
-            },
-            ...prevCust.history,
-          ],
+          history: nextPrevHistory,
         };
         modifiedKhataIds.add(prevCust.id);
       }
@@ -844,23 +971,58 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
         if (newCustIdx !== -1) {
           const nextCust = updatedKhata[newCustIdx];
           resolvedKhataCustomerId = nextCust.id;
+          const existingNewTxIdx = findExistingTxIndexForInvoice(nextCust.history);
+          let nextNewHistory = nextCust.history;
+          if (existingNewTxIdx !== -1) {
+            const existingTx = nextCust.history[existingNewTxIdx];
+            const adjRecord: KhataTransactionAdjustment = {
+              id: generateEntityId('ADJ'),
+              adjustedAt: now,
+              previousAmount: existingTx.amount,
+              newAmount: newDue,
+              previousType: existingTx.type,
+              newType: 'credit',
+              delta: newDue - (existingTx.type === 'credit' ? existingTx.amount : -existingTx.amount),
+              source: 'cart',
+              note: nextSummaryNote,
+              reason: `Invoice #${saleWithTs.invNo} updated (${currency} ${newDue.toLocaleString()})`,
+            };
+            nextNewHistory = nextCust.history.map((t, idx) =>
+              idx === existingNewTxIdx
+                ? {
+                    ...t,
+                    id: t.id || generateEntityId('TX'),
+                    type: 'credit' as const,
+                    amount: newDue,
+                    originalInvNo: saleWithTs.invNo,
+                    entrySource: 'cart' as const,
+                    note: nextSummaryNote,
+                    updatedAt: now,
+                    adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
+                  }
+                : t
+            );
+          } else {
+            nextNewHistory = [
+              {
+                id: generateEntityId('TX'),
+                date: saleWithTs.date || now,
+                updatedAt: now,
+                type: 'credit' as const,
+                amount: newDue,
+                originalInvNo: saleWithTs.invNo,
+                entrySource: 'cart' as const,
+                note: nextSummaryNote,
+              },
+              ...nextCust.history,
+            ];
+          }
           updatedKhata[newCustIdx] = {
             ...nextCust,
             balance: nextCust.balance + newDue,
             lastUpdated: now,
             updatedAt: now,
-            history: [
-              {
-                id: generateEntityId('TX'),
-                date: now,
-                type: 'credit' as const,
-                amount: newDue,
-                originalInvNo: saleWithTs.invNo,
-                entrySource: 'cart' as const,
-                note: formatSaleProductSummary(saleWithTs.items),
-              },
-              ...nextCust.history,
-            ],
+            history: nextNewHistory,
           };
           modifiedKhataIds.add(nextCust.id);
         } else if (saleWithTs.custName && saleWithTs.custName !== 'Walk-in Customer') {
@@ -876,12 +1038,13 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             history: [
               {
                 id: generateEntityId('TX'),
-                date: now,
+                date: saleWithTs.date || now,
+                updatedAt: now,
                 type: 'credit',
                 amount: newDue,
                 originalInvNo: saleWithTs.invNo,
                 entrySource: 'cart',
-                note: formatSaleProductSummary(saleWithTs.items),
+                note: nextSummaryNote,
               },
             ],
           };

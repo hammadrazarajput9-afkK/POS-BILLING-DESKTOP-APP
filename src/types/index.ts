@@ -87,9 +87,23 @@ export interface MobileVariant {
   condition?: string;
 }
 
+export interface KhataTransactionAdjustment {
+  id: string;
+  adjustedAt: string;
+  previousAmount: number;
+  newAmount: number;
+  previousType: 'credit' | 'payment' | 'debit';
+  newType: 'credit' | 'payment' | 'debit';
+  delta: number;
+  source: 'manual' | 'cart' | 'return';
+  note?: string;
+  reason?: string;
+}
+
 export interface KhataTransaction {
   id: string;
   date: string;
+  updatedAt?: string;
   type: 'credit' | 'payment' | 'debit';
   amount: number;
   paymentMethod?: string; // 'Cash' | 'Bank' | 'JazzCash' | 'Easypaisa' | 'Card' | 'Other'
@@ -108,6 +122,7 @@ export interface KhataTransaction {
     reason: string;
     refundAmount: number;
   }>;
+  adjustmentHistory?: KhataTransactionAdjustment[];
 }
 
 export interface KhataCustomer {

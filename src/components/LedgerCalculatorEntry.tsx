@@ -97,7 +97,7 @@ export const LedgerCalculatorEntry: React.FC<LedgerCalculatorEntryProps> = ({
   }, [isOpen, initial]);
 
   const computedAmount = useMemo(() => evaluateCalculatorExpression(expression), [expression]);
-  const hasOperators = /[+\-×÷*/%]/.test(expression.replace(/^-/, ''));
+  const hasOperators = /[+\-−×÷*/%]/.test(expression.replace(/^[-−]/, ''));
 
   useEffect(() => {
     if (!isOpen) return;
@@ -116,7 +116,7 @@ export const LedgerCalculatorEntry: React.FC<LedgerCalculatorEntryProps> = ({
 
   const appendChar = (ch: string) => {
     setExpression(prev => {
-      const operators = ['+', '-', '×', '÷', '*', '/'];
+      const operators = ['+', '-', '−', '×', '÷', '*', '/'];
       if (operators.includes(ch)) {
         if (!prev) return '';
         const last = prev[prev.length - 1];
@@ -126,7 +126,7 @@ export const LedgerCalculatorEntry: React.FC<LedgerCalculatorEntryProps> = ({
         return prev + ch;
       }
       if (ch === '.') {
-        const parts = prev.split(/[+\-×÷*/%]/);
+        const parts = prev.split(/[+\-−×÷*/%]/);
         const currentSeg = parts[parts.length - 1] || '';
         if (currentSeg.includes('.')) return prev;
         return prev === '' ? '0.' : prev + '.';

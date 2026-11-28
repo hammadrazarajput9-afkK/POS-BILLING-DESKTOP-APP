@@ -3711,6 +3711,12 @@ export function mergeKhataCustomerRecords(
   const loserRawHist = Array.isArray(loser.history) ? loser.history : [];
 
   const winnerFilteredHist = winnerRawHist.filter(tx => tx && tx.id && !deletedTxSet.has(tx.id));
+  const loserById = new Map<string, KhataCustomer['history'][number]>();
+  for (const tx of loserRawHist) {
+    if (tx && tx.id && !deletedTxSet.has(tx.id)) {
+      loserById.set(tx.id, tx);
+    }
+  }
   const winnerIds = new Set(winnerFilteredHist.map(tx => tx.id));
 
   const extraLoserTxs = loserRawHist.filter(
@@ -3728,6 +3734,38 @@ export function mergeKhataCustomerRecords(
   };
 
   let adjustedBalance = Number(winner.balance) || 0;
+
+  const mergedWinnerHist = winnerFilteredHist.map(wTx => {
+    const lTx = loserById.get(wTx.id);
+    if (!lTx) return wTx;
+
+    const wUpd = parseTimeMs(wTx.updatedAt);
+    const lUpd = parseTimeMs(lTx.updatedAt);
+    const useLoserFields =
+      lUpd > wUpd ||
+      (lUpd === wUpd && lUpd > 0 && !preferExOnTie && parseTimeMs(lTx.date) > parseTimeMs(wTx.date));
+
+    const chosenTx = useLoserFields ? lTx : wTx;
+    if (useLoserFields) {
+      adjustedBalance += txSignedAmount(lTx) - txSignedAmount(wTx);
+    }
+
+    const combinedAdjMap = new Map<string, NonNullable<typeof wTx.adjustmentHistory>[number]>();
+    for (const adj of [...(wTx.adjustmentHistory || []), ...(lTx.adjustmentHistory || [])]) {
+      if (adj && adj.id && !combinedAdjMap.has(adj.id)) {
+        combinedAdjMap.set(adj.id, adj);
+      }
+    }
+    const mergedAdjustments = Array.from(combinedAdjMap.values()).sort(
+      (a, b) => parseTimeMs(b.adjustedAt) - parseTimeMs(a.adjustedAt)
+    );
+
+    return {
+      ...chosenTx,
+      ...(mergedAdjustments.length > 0 ? { adjustmentHistory: mergedAdjustments } : {}),
+    };
+  });
+
   for (const tx of extraLoserTxs) {
     adjustedBalance += txSignedAmount(tx);
   }
@@ -3735,7 +3773,7 @@ export function mergeKhataCustomerRecords(
     adjustedBalance -= txSignedAmount(tx);
   }
 
-  const mergedHistory = [...winnerFilteredHist, ...extraLoserTxs].sort(
+  const mergedHistory = [...mergedWinnerHist, ...extraLoserTxs].sort(
     (a, b) => parseTimeMs(b.date) - parseTimeMs(a.date)
   );
 
