@@ -2815,6 +2815,14 @@ function AppContent() {
                 onEditTransaction={handleEditKhataTransaction}
                 onUpdateCustomer={handleSaveKhataCustomer}
                 onDeleteTransaction={handleDeleteKhataTransaction}
+                onViewReceipt={sale => {
+                  setActiveReceiptSale(sale);
+                  setReceiptModalOpen(true);
+                }}
+                onEditSale={sale => {
+                  setSaleToEdit(sale);
+                  handleSelectTab('pos');
+                }}
                 selectedCustomerId={selectedKhataCustomerId}
                 onClearSelectedCustomer={() => setSelectedKhataCustomerId(null)}
                 onOpenPdfReport={() => handleOpenPdfReport('khata')}

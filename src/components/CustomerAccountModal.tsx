@@ -30,6 +30,7 @@ import {
   CloudCheck,
   Pencil,
   ChevronRight,
+  Receipt,
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -98,6 +99,8 @@ interface CustomerAccountModalProps {
   ) => void;
   onUpdateCustomer?: (updated: CustomerAccountUpdatePayload) => void;
   onDeleteTransaction?: (customerId: string, txId: string) => void;
+  onViewReceipt?: (sale: SaleRecord) => void;
+  onEditSale?: (sale: SaleRecord) => void;
   initialTxId?: string | null;
   onClearInitialTxId?: () => void;
 }
@@ -116,6 +119,8 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   onEditTransaction,
   onUpdateCustomer,
   onDeleteTransaction,
+  onViewReceipt,
+  onEditSale,
   initialTxId,
   onClearInitialTxId,
 }) => {
@@ -271,11 +276,14 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
   const findLinkedSaleForTx = (
     tx: KhataCustomer['history'][number],
-    pool: SaleRecord[]
+    customerPool: SaleRecord[],
+    allSalesPool: SaleRecord[]
   ): SaleRecord | undefined => {
     if (tx.originalInvNo) {
       const targetOrig = tx.originalInvNo.trim().toLowerCase();
-      const byOrig = pool.find(s => s.invNo.trim().toLowerCase() === targetOrig);
+      const byOrig =
+        customerPool.find(s => s.invNo.trim().toLowerCase() === targetOrig) ||
+        allSalesPool.find(s => s.invNo.trim().toLowerCase() === targetOrig);
       if (byOrig) return byOrig;
     }
     const noteStr = tx.note || '';
@@ -285,29 +293,43 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
       noteStr.match(/#([A-Z0-9-]{4,})/i);
     if (invMatch && invMatch[1]) {
       const targetInv = invMatch[1].trim().toLowerCase();
-      const byInv = pool.find(s => s.invNo.trim().toLowerCase() === targetInv);
+      const byInv =
+        customerPool.find(s => s.invNo.trim().toLowerCase() === targetInv) ||
+        allSalesPool.find(s => s.invNo.trim().toLowerCase() === targetInv);
       if (byInv) return byInv;
     }
-    if (tx.type === 'credit') {
+    if (tx.type === 'credit' && tx.entrySource !== 'manual') {
       const txTime = new Date(tx.date).getTime();
       const txDay = tx.date ? tx.date.substring(0, 10) : '';
-      const closeMatch = pool.find(s => {
+      const candidates = customerPool.filter(s => {
         if (s.status === 'CANCELLED') return false;
+        if (s.invoiceType !== 'credit' || (s.amountDue || 0) <= 0) return false;
         const diffMs = Math.abs(new Date(s.date).getTime() - txTime);
         const sameDay = txDay && s.date && s.date.substring(0, 10) === txDay;
         const dueMatches = Math.abs((s.amountDue || 0) - tx.amount) < 1;
         return (diffMs <= 5 * 60 * 1000 || sameDay) && dueMatches;
       });
-      if (closeMatch) return closeMatch;
+      if (candidates.length > 0) {
+        candidates.sort(
+          (a, b) =>
+            Math.abs(new Date(a.date).getTime() - txTime) -
+            Math.abs(new Date(b.date).getTime() - txTime)
+        );
+        return candidates[0];
+      }
     }
     return undefined;
   };
 
-  const getDisplayTransactionNote = (tx: KhataCustomer['history'][number]): string => {
+  const getDisplayTransactionNote = (
+    tx: KhataCustomer['history'][number],
+    linkedSale?: SaleRecord
+  ): string => {
     const note = tx.note || '';
-    const linkedSale = findLinkedSaleForTx(tx, sales);
     if (linkedSale && linkedSale.items && linkedSale.items.length > 0) {
-      return linkedSale.items.map(it => `${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} x${it.qty}`).join(', ');
+      return linkedSale.items
+        .map(it => `${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} x${it.qty}`)
+        .join(', ');
     }
     if (note.includes('Invoice #') || note.includes('INV-')) {
       const cleaned = note.replace(/Invoice\s*#?[A-Z0-9-]+(\s*\(\d+\s*items\))?/gi, '').trim();
@@ -338,18 +360,16 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   };
 
   const customerSalesPool = useMemo(() => {
-    if (!customer) return sales;
+    if (!customer) return [];
     const normPhone = customer.phone.replace(/[^0-9]/g, '');
     const normName = customer.name.trim().toLowerCase();
-    const matched = sales.filter(s => {
-      if (s.status === 'CANCELLED') return false;
+    return sales.filter(s => {
       if (s.khataCustomerId && s.khataCustomerId === customer.id) return true;
       const sPhone = (s.custPhone || '').replace(/[^0-9]/g, '');
       if (normPhone.length >= 7 && sPhone && sPhone === normPhone) return true;
       if (normName && s.custName.trim().toLowerCase() === normName) return true;
       return false;
     });
-    return matched.length > 0 ? matched : sales.filter(s => s.status !== 'CANCELLED');
   }, [customer, sales]);
 
   const customerSalesReturns = useMemo(() => {
@@ -425,13 +445,24 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
       } else {
         running -= tx.amount;
       }
-      const linkedSale = findLinkedSaleForTx(tx, customerSalesPool);
       const linkedReturn = findLinkedReturnForTx(tx, customerSalesReturns);
       const isSalesReturn =
+        tx.entrySource === 'return' ||
         tx.type === 'debit' ||
         Boolean(tx.returnNo) ||
         Boolean(linkedReturn) ||
         (tx.note || '').toLowerCase().includes('sales return');
+      const linkedSale = isSalesReturn
+        ? undefined
+        : findLinkedSaleForTx(tx, customerSalesPool, sales);
+      const entryOrigin: 'cart' | 'return' | 'manual' = isSalesReturn
+        ? 'return'
+        : tx.entrySource === 'cart' ||
+          Boolean(linkedSale) ||
+          Boolean(tx.originalInvNo) ||
+          /(INV-[A-Z0-9-]+|Invoice\s*#)/i.test(tx.note || '')
+        ? 'cart'
+        : 'manual';
       const rowKey = tx.id || `legacy-${tx.date}-${tx.amount}-${idx}`;
       return {
         ...tx,
@@ -441,11 +472,12 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         linkedSale,
         linkedReturn,
         isSalesReturn,
+        entryOrigin,
       };
     });
 
     return calculated.reverse();
-  }, [history, customerSalesPool, customerSalesReturns]);
+  }, [history, customerSalesPool, sales, customerSalesReturns]);
 
   const filteredLedger = useMemo(() => {
     const q = ledgerSearch.trim();
@@ -859,8 +891,13 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   if (selectedEntry) {
     const isGave = selectedEntry.type === 'credit';
     const isReturn = selectedEntry.isSalesReturn;
+    const entryOrigin = selectedEntry.entryOrigin;
     const sale = selectedEntry.linkedSale;
     const retRecord = selectedEntry.linkedReturn;
+    const canEditInCart = Boolean(
+      entryOrigin === 'cart' && sale && sale.status !== 'CANCELLED' && onEditSale
+    );
+    const canEditManually = Boolean(isAdmin && onEditTransaction);
     const returnedSummaryItems =
       selectedEntry.returnedItemsSummary && selectedEntry.returnedItemsSummary.length > 0
         ? selectedEntry.returnedItemsSummary
@@ -878,6 +915,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
       `Party: ${customer.name}\n` +
       `Entry: ${isGave ? 'You Gave' : isReturn ? 'Returned' : 'You Got'} ${currency} ${selectedEntry.amount.toLocaleString()}\n` +
       `Date: ${formatLedgerTimestamp(selectedEntry.date)}\n` +
+      `${sale?.invNo ? `Invoice: #${sale.invNo}\n` : ''}` +
       `${selectedEntry.note ? `Details: ${selectedEntry.note}\n` : ''}` +
       `Running Balance: ${currency} ${Math.abs(selectedEntry.runningBalance).toLocaleString()}`;
 
@@ -898,9 +936,18 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
               >
                 <ArrowLeft className="w-5 h-5" />
               </button>
-              <h2 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
-                Entry Detail
-              </h2>
+              <div className="min-w-0">
+                <h2 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
+                  Entry Detail
+                </h2>
+                <p className="text-[11px] text-emerald-50/90 truncate">
+                  {entryOrigin === 'cart'
+                    ? `POS Cart Entry${sale?.invNo || selectedEntry.originalInvNo ? ` · #${sale?.invNo || selectedEntry.originalInvNo}` : ''}`
+                    : entryOrigin === 'return'
+                    ? `Sales Return${selectedEntry.returnNo || retRecord?.returnNo ? ` · #${selectedEntry.returnNo || retRecord?.returnNo}` : ''}`
+                    : 'Manual Khata Entry'}
+                </p>
+              </div>
             </div>
 
             {isAdmin && onEditTransaction && !isReturn && (
@@ -920,6 +967,65 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
           <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 pb-24 space-y-3 max-w-2xl w-full mx-auto">
             {/* Primary Card */}
             <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden divide-y divide-slate-100">
+              {/* Entry Origin Banner Row */}
+              <div
+                className={`px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2 ${
+                  entryOrigin === 'cart'
+                    ? 'bg-emerald-50/60'
+                    : entryOrigin === 'return'
+                    ? 'bg-amber-50/60'
+                    : 'bg-slate-50/70'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {entryOrigin === 'cart' ? (
+                    <ShoppingBag className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : entryOrigin === 'return' ? (
+                    <RotateCcw className="w-4 h-4 text-amber-700 shrink-0" />
+                  ) : (
+                    <FileText className="w-4 h-4 text-slate-600 shrink-0" />
+                  )}
+                  <div className="min-w-0 flex items-center gap-1.5 flex-wrap text-xs">
+                    <span
+                      className={`font-extrabold ${
+                        entryOrigin === 'cart'
+                          ? 'text-emerald-800'
+                          : entryOrigin === 'return'
+                          ? 'text-amber-800'
+                          : 'text-slate-700'
+                      }`}
+                    >
+                      {entryOrigin === 'cart'
+                        ? 'POS Cart Invoice'
+                        : entryOrigin === 'return'
+                        ? 'Sales Return Entry'
+                        : 'Manual Khata Entry'}
+                    </span>
+                    {(sale?.invNo || selectedEntry.originalInvNo) && entryOrigin === 'cart' && (
+                      <span className="text-[11px] font-bold text-slate-600 tabular-nums">
+                        · #{sale?.invNo || selectedEntry.originalInvNo}
+                      </span>
+                    )}
+                    {sale?.status === 'CANCELLED' && (
+                      <span className="text-[11px] font-bold text-rose-600">
+                        · Voided / Cancelled
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {entryOrigin === 'cart' && sale && onViewReceipt && (
+                  <button
+                    type="button"
+                    onClick={() => onViewReceipt(sale)}
+                    className="shrink-0 inline-flex items-center gap-1 text-xs font-extrabold text-emerald-700 hover:text-emerald-800 cursor-pointer"
+                  >
+                    <Receipt className="w-3.5 h-3.5" />
+                    <span>View Invoice</span>
+                  </button>
+                )}
+              </div>
+
               {/* Top Customer & Amount Row */}
               <div className="p-3.5 sm:p-4 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
@@ -937,7 +1043,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                     <p className="text-[11px] text-slate-500 tabular-nums truncate">
                       {formatLedgerTimestamp(selectedEntry.date)}
                     </p>
-                    {isAdmin && onEditTransaction && (
+                    {canEditManually && (
                       <button
                         type="button"
                         onClick={() =>
@@ -972,12 +1078,14 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                 </div>
               </div>
 
-              {/* Details Row */}
-              <div className="p-3.5 sm:p-4 space-y-2">
-                <span className="block text-[11px] font-semibold text-slate-400">Details</span>
-                <p className="text-sm font-bold text-slate-900 break-words">
-                  {selectedEntry.note || (isGave ? 'Credit Entry' : 'Payment Received')}
-                </p>
+              {/* Details Row + Full POS Invoice Breakdown */}
+              <div className="p-3.5 sm:p-4 space-y-2.5">
+                <div>
+                  <span className="block text-[11px] font-semibold text-slate-400">Details</span>
+                  <p className="text-sm font-bold text-slate-900 break-words">
+                    {selectedEntry.note || (isGave ? 'Credit Entry' : 'Payment Received')}
+                  </p>
+                </div>
 
                 {selectedEntry.receiptImage && (
                   <button
@@ -994,44 +1102,117 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                   </button>
                 )}
 
-                {/* Linked POS Invoice Items if present */}
-                {!isReturn && sale && sale.items && sale.items.length > 0 && (
-                  <div className="mt-2 pt-2 border-t border-slate-100 space-y-1.5">
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
-                      Invoice {sale.invNo} • Items ({sale.items.length})
-                    </span>
-                    {sale.items.map((it, idx) => {
-                      const imeis =
-                        Array.isArray(it.imeis) && it.imeis.length > 0 ? it.imeis.join(', ') : it.imei;
-                      const retMeta = getSaleItemReturnMeta(sale.invNo, it);
-                      return (
-                        <div
-                          key={idx}
-                          className="flex items-center justify-between gap-2 text-xs bg-slate-50 rounded-lg px-2.5 py-1.5"
+                {/* Linked POS Cart Invoice Summary & Items */}
+                {!isReturn && sale && (
+                  <div className="mt-2 pt-3 border-t border-slate-100 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 block">
+                          Invoice #{sale.invNo}
+                        </span>
+                        <span className="text-[11px] text-slate-400 tabular-nums">
+                          {formatLedgerTimestamp(sale.date)} · {sale.paymentMethod || 'Cash'}
+                          {sale.saleMode === 'wholesale' ? ' · Wholesale' : ''}
+                        </span>
+                      </div>
+                      {onViewReceipt && (
+                        <button
+                          type="button"
+                          onClick={() => onViewReceipt(sale)}
+                          className="h-8 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer"
                         >
-                          <div className="min-w-0">
-                            <span className="font-bold text-slate-800 block truncate">
-                              {it.name}
-                              {it.variantLabel ? ` (${it.variantLabel})` : ''}
-                            </span>
-                            {imeis && (
-                              <span className="text-[10px] font-mono text-emerald-700 break-all">
-                                IMEI: {imeis}
-                              </span>
-                            )}
-                            {retMeta.isReturned && (
-                              <span className="text-[10px] font-bold text-amber-700 block">
-                                Returned ({retMeta.returnedQty})
-                              </span>
-                            )}
-                          </div>
-                          <span className="font-bold text-slate-700 tabular-nums shrink-0">
-                            {it.qty} × {currency} {it.salePrice.toLocaleString()}
+                          <Receipt className="w-3.5 h-3.5 text-emerald-700" />
+                          <span>Full Receipt</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {sale.items && sale.items.length > 0 && (
+                      <div className="space-y-1.5">
+                        {sale.items.map((it, idx) => {
+                          const imeis =
+                            Array.isArray(it.imeis) && it.imeis.length > 0 ? it.imeis.join(', ') : it.imei;
+                          const retMeta = getSaleItemReturnMeta(sale.invNo, it);
+                          const lineTotal = (Number(it.qty) || 0) * (Number(it.salePrice) || 0);
+                          return (
+                            <div
+                              key={idx}
+                              className="flex items-start justify-between gap-2 text-xs bg-slate-50 rounded-lg px-2.5 py-2"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-bold text-slate-800 block truncate">
+                                  {it.name}
+                                  {it.variantLabel ? ` (${it.variantLabel})` : ''}
+                                </span>
+                                {imeis && (
+                                  <span className="text-[10px] font-mono text-emerald-700 break-all block">
+                                    IMEI: {imeis}
+                                  </span>
+                                )}
+                                {retMeta.isReturned && (
+                                  <span className="text-[10px] font-bold text-amber-700 block">
+                                    Returned ({retMeta.returnedQty})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-right tabular-nums shrink-0">
+                                <span className="font-extrabold text-slate-900 block">
+                                  {currency} {lineTotal.toLocaleString()}
+                                </span>
+                                <span className="text-[10px] text-slate-500">
+                                  {it.qty} × {currency} {it.salePrice.toLocaleString()}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Invoice Totals Summary */}
+                    <div className="rounded-xl bg-slate-50/90 border border-slate-200/70 px-3 py-2.5 text-xs space-y-1 tabular-nums">
+                      <div className="flex items-center justify-between text-slate-500">
+                        <span>Subtotal</span>
+                        <span className="font-semibold text-slate-700">
+                          {currency} {(sale.subtotal || 0).toLocaleString()}
+                        </span>
+                      </div>
+                      {sale.discount > 0 && (
+                        <div className="flex items-center justify-between text-slate-500">
+                          <span>Discount</span>
+                          <span className="font-semibold text-rose-600">
+                            -{currency} {sale.discount.toLocaleString()}
                           </span>
                         </div>
-                      );
-                    })}
+                      )}
+                      <div className="flex items-center justify-between font-bold text-slate-900 pt-1 border-t border-slate-200/70">
+                        <span>Invoice Grand Total</span>
+                        <span>
+                          {currency} {(sale.grandTotal || 0).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-emerald-700 font-semibold">
+                        <span>Paid at Checkout</span>
+                        <span>
+                          {currency} {(sale.amountPaid || 0).toLocaleString()}
+                        </span>
+                      </div>
+                      {(sale.amountDue || 0) > 0 && (
+                        <div className="flex items-center justify-between text-rose-600 font-extrabold">
+                          <span>Added to Khata (Due)</span>
+                          <span>
+                            {currency} {(sale.amountDue || 0).toLocaleString()}
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </div>
+                )}
+
+                {!isReturn && entryOrigin === 'cart' && !sale && (
+                  <p className="text-[11px] text-slate-500 bg-slate-50 rounded-lg px-2.5 py-2 border border-slate-200/70">
+                    Original POS invoice record{selectedEntry.originalInvNo ? ` (#${selectedEntry.originalInvNo})` : ''} is no longer in local sales history. You can still edit this ledger entry manually below.
+                  </p>
                 )}
 
                 {/* Returned Items if present */}
@@ -1070,25 +1251,47 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                 </span>
               </div>
 
-              {/* Edit Entry Button */}
-              {isAdmin && onEditTransaction && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCalculatorConfig({
-                      txId: selectedEntry.id,
-                      type: selectedEntry.type === 'credit' ? 'credit' : 'payment',
-                      amount: selectedEntry.amount,
-                      note: selectedEntry.note,
-                      date: selectedEntry.date,
-                      receiptImage: selectedEntry.receiptImage,
-                    })
-                  }
-                  className="w-full py-3.5 px-4 flex items-center justify-center gap-2 text-xs sm:text-sm font-extrabold text-emerald-700 hover:bg-emerald-50/60 transition cursor-pointer"
+              {/* Edit Actions Footer: Edit Manually & Edit in POS Cart */}
+              {(canEditManually || canEditInCart) && (
+                <div
+                  className={`grid ${
+                    canEditManually && canEditInCart ? 'grid-cols-2 divide-x divide-slate-100' : 'grid-cols-1'
+                  }`}
                 >
-                  <Pencil className="w-4 h-4" />
-                  <span>EDIT ENTRY</span>
-                </button>
+                  {canEditManually && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCalculatorConfig({
+                          txId: selectedEntry.id,
+                          type: selectedEntry.type === 'credit' ? 'credit' : 'payment',
+                          amount: selectedEntry.amount,
+                          note: selectedEntry.note,
+                          date: selectedEntry.date,
+                          receiptImage: selectedEntry.receiptImage,
+                        })
+                      }
+                      className="py-3.5 px-3 flex items-center justify-center gap-1.5 text-xs sm:text-sm font-extrabold text-emerald-700 hover:bg-emerald-50/60 transition cursor-pointer whitespace-nowrap"
+                    >
+                      <Pencil className="w-4 h-4 shrink-0" />
+                      <span>{canEditInCart ? 'Edit Manually' : 'EDIT ENTRY'}</span>
+                    </button>
+                  )}
+
+                  {canEditInCart && sale && onEditSale && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onEditSale(sale);
+                      }}
+                      className="py-3.5 px-3 flex items-center justify-center gap-1.5 text-xs sm:text-sm font-extrabold text-blue-700 hover:bg-blue-50/60 transition cursor-pointer whitespace-nowrap"
+                    >
+                      <ShoppingBag className="w-4 h-4 shrink-0" />
+                      <span>Edit in POS Cart</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1583,6 +1786,33 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                           </div>
                         ))}
                       </div>
+                      {(onViewReceipt || (onEditSale && sale.status !== 'CANCELLED')) && (
+                        <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
+                          {onViewReceipt && (
+                            <button
+                              type="button"
+                              onClick={() => onViewReceipt(sale)}
+                              className="h-8 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Receipt className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>View Invoice</span>
+                            </button>
+                          )}
+                          {onEditSale && sale.status !== 'CANCELLED' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onEditSale(sale);
+                              }}
+                              className="h-8 px-3 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <ShoppingBag className="w-3.5 h-3.5" />
+                              <span>Edit in Cart</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))
                 )}
@@ -1875,10 +2105,26 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                   <div className="col-span-6 min-w-0 pr-2 border-r border-slate-100 space-y-0.5">
                     <span className="block text-[10px] text-slate-400 font-medium tabular-nums truncate">
                       {formatLedgerTimestamp(tx.date)}
+                      {' · '}
+                      <span
+                        className={
+                          tx.entryOrigin === 'cart'
+                            ? 'font-bold text-emerald-700'
+                            : tx.entryOrigin === 'return'
+                            ? 'font-bold text-amber-700'
+                            : 'text-slate-500'
+                        }
+                      >
+                        {tx.entryOrigin === 'cart'
+                          ? `POS Cart${tx.linkedSale?.invNo || tx.originalInvNo ? ` · #${tx.linkedSale?.invNo || tx.originalInvNo}` : ''}`
+                          : tx.entryOrigin === 'return'
+                          ? 'Sales Return'
+                          : 'Manual'}
+                      </span>
                     </span>
                     <div className="flex items-center gap-1 min-w-0">
                       <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                        {getDisplayTransactionNote(tx) || (isGave ? 'Credit Added' : 'Cash Received')}
+                        {getDisplayTransactionNote(tx, tx.linkedSale) || (isGave ? 'Credit Added' : 'Cash Received')}
                       </span>
                       {tx.receiptImage && (
                         <ImageIcon className="w-3 h-3 text-emerald-600 shrink-0" />

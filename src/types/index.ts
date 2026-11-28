@@ -98,6 +98,7 @@ export interface KhataTransaction {
   receiptImage?: string;
   returnNo?: string;
   originalInvNo?: string;
+  entrySource?: 'cart' | 'manual' | 'return';
   returnReason?: string;
   returnedItemsSummary?: Array<{
     name: string;

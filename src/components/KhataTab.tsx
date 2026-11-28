@@ -69,6 +69,8 @@ interface KhataTabProps {
   ) => void;
   onUpdateCustomer?: (updated: CustomerAccountUpdatePayload) => void;
   onDeleteTransaction?: (customerId: string, txId: string) => void;
+  onViewReceipt?: (sale: SaleRecord) => void;
+  onEditSale?: (sale: SaleRecord) => void;
   selectedCustomerId?: string | null;
   onClearSelectedCustomer?: () => void;
   onOpenPdfReport?: () => void;
@@ -121,6 +123,8 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
   onEditTransaction,
   onUpdateCustomer,
   onDeleteTransaction,
+  onViewReceipt,
+  onEditSale,
   selectedCustomerId,
   onClearSelectedCustomer,
   onOpenPdfReport,
@@ -1031,6 +1035,8 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
           onEditTransaction={onEditTransaction}
           onUpdateCustomer={onUpdateCustomer}
           onDeleteTransaction={onDeleteTransaction}
+          onViewReceipt={onViewReceipt}
+          onEditSale={onEditSale}
           initialTxId={initialEntryTxId}
           onClearInitialTxId={() => setInitialEntryTxId(null)}
         />

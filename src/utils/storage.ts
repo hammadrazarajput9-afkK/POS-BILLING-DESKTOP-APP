@@ -5,6 +5,7 @@ import {
   InventoryItem,
   SaleRecord,
   KhataCustomer,
+  KhataTransaction,
   ExpenseItem,
   ActivityLog,
   SupplierPurchase,
@@ -1575,13 +1576,7 @@ export async function saveSaleAtomic(
     khataUpdate?: {
       customerId: string;
       newBalance: number;
-      transaction: {
-        id: string;
-        date: string;
-        type: 'credit' | 'payment' | 'debit';
-        amount: number;
-        note?: string;
-      };
+      transaction: KhataTransaction;
     };
     activity?: ActivityLog;
   },

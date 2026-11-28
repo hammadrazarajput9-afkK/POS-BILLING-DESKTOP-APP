@@ -79,6 +79,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     if (!isOpen || isShareModalOpen) return;
     const handleHardwareBack = (e: Event) => {
       e.preventDefault();
+      e.stopImmediatePropagation?.();
       if (deleteConfirmOpen) {
         setDeleteConfirmOpen(false);
       } else {
@@ -211,10 +212,10 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     ? 'max-w-[380px] mx-auto p-3 sm:p-3.5 text-[11px]'
     : 'max-w-[780px] mx-auto p-3.5 sm:p-5 text-xs';
 
-  return (
+  const modalContent = (
     <div
       id="invoice-modal-backdrop"
-      className="fixed inset-0 z-50 glass-modal-backdrop flex items-start sm:items-center justify-center p-1.5 sm:p-3 overflow-y-auto print:static print:block print:p-0 print:bg-white print:overflow-visible"
+      className="fixed inset-0 z-[65] glass-modal-backdrop flex items-start sm:items-center justify-center p-1.5 sm:p-3 overflow-y-auto print:static print:block print:p-0 print:bg-white print:overflow-visible"
     >
       {/* ============================================================== */}
       {/* PRINT-ONLY AREA (True 80mm / 58mm / A4 layout)                 */}
@@ -1027,4 +1028,6 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       )}
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };

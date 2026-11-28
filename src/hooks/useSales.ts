@@ -4,6 +4,7 @@ import {
   SaleRecord,
   SalesReturnRecord,
   KhataCustomer,
+  KhataTransaction,
   ActivityLog,
   SaleItem,
 } from '../types';
@@ -148,13 +149,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
     let khataAtomicUpdate: {
       customerId: string;
       newBalance: number;
-      transaction: {
-        id: string;
-        date: string;
-        type: 'credit' | 'payment' | 'debit';
-        amount: number;
-        note?: string;
-      };
+      transaction: KhataTransaction;
     } | undefined = undefined;
 
     if (saleWithTs.invoiceType === 'credit' && saleWithTs.amountDue && saleWithTs.amountDue > 0) {
@@ -183,6 +178,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               date: txDate,
               type: 'credit',
               amount: saleWithTs.amountDue!,
+              originalInvNo: saleWithTs.invNo,
+              entrySource: 'cart',
               note: formatSaleProductSummary(saleWithTs.items),
             },
           };
@@ -197,6 +194,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 date: txDate,
                 type: 'credit' as const,
                 amount: saleWithTs.amountDue!,
+                originalInvNo: saleWithTs.invNo,
+                entrySource: 'cart' as const,
                 note: formatSaleProductSummary(saleWithTs.items),
               },
               ...c.history,
@@ -223,6 +222,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               date: txDate,
               type: 'credit',
               amount: saleWithTs.amountDue,
+              originalInvNo: saleWithTs.invNo,
+              entrySource: 'cart',
               note: formatSaleProductSummary(saleWithTs.items),
             },
           ],
@@ -237,6 +238,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             date: txDate,
             type: 'credit',
             amount: saleWithTs.amountDue,
+            originalInvNo: saleWithTs.invNo,
+            entrySource: 'cart',
             note: formatSaleProductSummary(saleWithTs.items),
           },
         };
@@ -392,6 +395,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 date: now,
                 type: 'debit' as const,
                 amount: targetSale.amountDue,
+                originalInvNo: targetSale.invNo,
+                entrySource: 'cart' as const,
                 note: `Invoice #${targetSale.invNo} ${permanent ? 'Permanently Deleted' : 'Cancelled/Voided'}`,
               },
               ...matchedCust.history,
@@ -791,6 +796,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               date: now,
               type: netDelta > 0 ? ('credit' as const) : ('debit' as const),
               amount: Math.abs(netDelta),
+              originalInvNo: saleWithTs.invNo,
+              entrySource: 'cart' as const,
               note: formatSaleProductSummary(saleWithTs.items),
             },
             ...targetCust.history,
@@ -812,6 +819,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               date: now,
               type: 'debit' as const,
               amount: origDue,
+              originalInvNo: origSale.invNo,
+              entrySource: 'cart' as const,
               note: `Reversed: ${formatSaleProductSummary(saleWithTs.items)}`,
             },
             ...prevCust.history,
@@ -835,6 +844,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 date: now,
                 type: 'credit' as const,
                 amount: newDue,
+                originalInvNo: saleWithTs.invNo,
+                entrySource: 'cart' as const,
                 note: formatSaleProductSummary(saleWithTs.items),
               },
               ...nextCust.history,
@@ -857,6 +868,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 date: now,
                 type: 'credit',
                 amount: newDue,
+                originalInvNo: saleWithTs.invNo,
+                entrySource: 'cart',
                 note: formatSaleProductSummary(saleWithTs.items),
               },
             ],
