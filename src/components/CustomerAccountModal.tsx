@@ -208,6 +208,45 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     }
   }, [isOpen, initialTxId]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleHardwareBack = (e: Event) => {
+      if (isCameraOpen || calculatorConfig) return;
+      e.preventDefault();
+      if (viewingImageModal) {
+        setViewingImageModal(null);
+        return;
+      }
+      if (isSetDateOpen) {
+        setIsSetDateOpen(false);
+        return;
+      }
+      if (selectedTxId) {
+        setSelectedTxId(null);
+        setConfirmDeleteTxId(null);
+        if (onClearInitialTxId) onClearInitialTxId();
+        return;
+      }
+      if (workspaceView === 'settings') {
+        setWorkspaceView('ledger');
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener('pos-hardware-back', handleHardwareBack);
+    return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
+  }, [
+    isOpen,
+    isCameraOpen,
+    calculatorConfig,
+    viewingImageModal,
+    isSetDateOpen,
+    selectedTxId,
+    workspaceView,
+    onClose,
+    onClearInitialTxId,
+  ]);
+
   const savedPhoneContacts = useSavedPhoneContacts();
   const mergedProfileContacts = useMemo(
     () =>
@@ -379,7 +418,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
       (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
     );
 
-    const calculated = sorted.map(tx => {
+    const calculated = sorted.map((tx, idx) => {
       const prevBalance = running;
       if (tx.type === 'credit') {
         running += tx.amount;
@@ -393,8 +432,10 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         Boolean(tx.returnNo) ||
         Boolean(linkedReturn) ||
         (tx.note || '').toLowerCase().includes('sales return');
+      const rowKey = tx.id || `legacy-${tx.date}-${tx.amount}-${idx}`;
       return {
         ...tx,
+        rowKey,
         prevBalance,
         runningBalance: running,
         linkedSale,
@@ -436,7 +477,10 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   }, [runningLedger, ledgerSearch]);
 
   const selectedEntry = useMemo(
-    () => (selectedTxId ? runningLedger.find(t => t.id === selectedTxId) || null : null),
+    () =>
+      selectedTxId
+        ? runningLedger.find(t => t.id === selectedTxId || t.rowKey === selectedTxId) || null
+        : null,
     [selectedTxId, runningLedger]
   );
 
@@ -842,7 +886,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
     return renderInPortal(
       <>
-        <div className="relative fixed inset-0 z-[55] h-[100dvh] bg-slate-50 flex flex-col overflow-hidden animate-tab-enter">
+        <div className="fixed inset-0 z-[55] h-[100dvh] bg-slate-50 flex flex-col overflow-hidden animate-tab-enter">
           {/* Green Header */}
           <div className="app-fullscreen-modal-header bg-emerald-600 text-white px-3 sm:px-5 pt-[calc(env(safe-area-inset-top,0px)+0.85rem)] sm:pt-3 pb-3 flex items-center justify-between gap-2 shrink-0 shadow-xs">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -1822,9 +1866,9 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
               const isGave = tx.type === 'credit';
               return (
                 <button
-                  key={tx.id || idx}
+                  key={tx.rowKey || tx.id || idx}
                   type="button"
-                  onClick={() => setSelectedTxId(tx.id)}
+                  onClick={() => setSelectedTxId(tx.id || tx.rowKey)}
                   className="w-full px-3 sm:px-5 py-2.5 grid grid-cols-12 gap-2 items-center text-left hover:bg-slate-50 active:bg-slate-100/80 transition cursor-pointer"
                 >
                   {/* Entries Column */}

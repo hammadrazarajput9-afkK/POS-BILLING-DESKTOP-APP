@@ -414,17 +414,27 @@ export const StockModal: React.FC<StockModalProps> = ({
         setPurchasedPhone(editItem.purchasedPhone || '');
         setOpenConditionDropdown(null);
 
-        const existingImeis = editItem.imeis && editItem.imeis.length > 0
+        const activeSoldOnOpen = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+        const rawExistingImeis = editItem.imeis && editItem.imeis.length > 0
           ? [...editItem.imeis]
           : editItem.imei
           ? editItem.imei.split(',').map(s => s.trim()).filter(Boolean)
           : [];
+        const existingImeis = rawExistingImeis.filter(
+          im => im && !activeSoldOnOpen.has(im.trim().toLowerCase())
+        );
 
+        const itemQtyOnOpen = Math.max(0, Number(editItem.qty) || 0);
         if (existingImeis.length > 0) {
-          setImeis(existingImeis);
+          const paddedSingle = [...existingImeis];
+          if (itemQtyOnOpen > 0) {
+            while (paddedSingle.length < itemQtyOnOpen) paddedSingle.push('');
+          }
+          setImeis(itemQtyOnOpen > 0 ? paddedSingle.slice(0, Math.max(itemQtyOnOpen, existingImeis.length)) : []);
+        } else if (itemQtyOnOpen > 0) {
+          setImeis(Array(itemQtyOnOpen).fill(''));
         } else {
-          const q = Math.max(1, editItem.qty || 1);
-          setImeis(Array(q).fill(''));
+          setImeis([]);
         }
 
         if (
@@ -433,24 +443,39 @@ export const StockModal: React.FC<StockModalProps> = ({
           editItem.variants.length > 0
         ) {
           setVariants(
-            editItem.variants.map(v => ({
-              ...v,
-              note: v.note || '',
-              condition: v.condition || editItem.condition || '',
-              costPrice: v.autoCostPrice ? '' : v.costPrice,
-              wholesalePrice: v.autoWholesalePrice
-                ? ''
-                : v.wholesalePrice !== undefined
-                ? v.wholesalePrice
-                : '',
-              salePrice: v.autoSalePrice ? '' : v.salePrice,
-              imeis: v.imeis && v.imeis.length > 0 ? [...v.imeis] : Array(Math.max(1, Number(v.qty) || 1)).fill(''),
-            }))
+            editItem.variants.map(v => {
+              const targetVQty = Math.max(0, Number(v.qty) || 0);
+              const rawVImeis = Array.isArray(v.imeis) ? v.imeis.map(s => (s || '').trim()).filter(Boolean) : [];
+              const unsoldVImeis = rawVImeis.filter(im => !activeSoldOnOpen.has(im.toLowerCase()));
+              const paddedVImeis = [...unsoldVImeis];
+              if (targetVQty > 0) {
+                while (paddedVImeis.length < targetVQty) paddedVImeis.push('');
+              }
+              return {
+                ...v,
+                note: v.note || '',
+                condition: v.condition || editItem.condition || '',
+                costPrice: v.autoCostPrice ? '' : v.costPrice,
+                wholesalePrice: v.autoWholesalePrice
+                  ? ''
+                  : v.wholesalePrice !== undefined
+                  ? v.wholesalePrice
+                  : '',
+                salePrice: v.autoSalePrice ? '' : v.salePrice,
+                imeis: targetVQty === 0 ? [] : paddedVImeis.slice(0, Math.max(targetVQty, unsoldVImeis.length)),
+              };
+            })
           );
         } else if (isMobileCategory(resolvedEditCategory)) {
           // If mobile category without variants, seed the current item as Variant #1
           const parenMatch = editItem.name.match(/\(([^)]+)\)/);
           const parenColor = parenMatch ? parenMatch[1].trim() : '';
+          const seededImeis =
+            existingImeis.length > 0
+              ? existingImeis
+              : itemQtyOnOpen > 0
+              ? Array(itemQtyOnOpen).fill('')
+              : [];
           setVariants([{
             id: 'var-1',
             ram: editItem.ram || (isKeypadCategory(resolvedEditCategory) ? '' : '6GB'),
@@ -461,8 +486,8 @@ export const StockModal: React.FC<StockModalProps> = ({
             costPrice: editItem.costPrice,
             wholesalePrice: editItem.wholesalePrice !== undefined ? editItem.wholesalePrice : '',
             salePrice: editItem.salePrice,
-            qty: editItem.qty || 1,
-            imeis: existingImeis.length > 0 ? existingImeis : [''],
+            qty: itemQtyOnOpen,
+            imeis: seededImeis,
           }]);
         } else {
           setVariants([createDefaultVariant('var-1', '', '')]);
@@ -588,7 +613,7 @@ export const StockModal: React.FC<StockModalProps> = ({
   }, [category]);
 
   // Build sets of all existing database IMEIs for real-time validation and cross-checking
-  const existingDbImeis = useMemo(() => {
+  const { editOwnedImeisList, editSoldHistory, existingDbImeis } = useMemo(() => {
     const invMap = new Map<string, string>(); // lowercase imei -> product name
 
     for (const item of inventory) {
@@ -601,15 +626,61 @@ export const StockModal: React.FC<StockModalProps> = ({
     }
 
     const activeSold = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+    const editOwnedMap = new Map<string, string>(); // lowercase -> original casing
+    if (editItem) {
+      for (const im of extractItemImeis(editItem)) {
+        const clean = im.trim();
+        if (clean) editOwnedMap.set(clean.toLowerCase(), clean);
+      }
+      for (const rec of imeiRecords) {
+        if (rec.productId === editItem.id && rec.imei) {
+          const clean = rec.imei.trim();
+          if (clean) editOwnedMap.set(clean.toLowerCase(), clean);
+        }
+      }
+      for (const sale of sales) {
+        if (sale.status === 'CANCELLED') continue;
+        for (const si of sale.items || []) {
+          if (si.id === editItem.id) {
+            for (const im of extractItemImeis(si)) {
+              const clean = im.trim();
+              if (clean) editOwnedMap.set(clean.toLowerCase(), clean);
+            }
+          }
+        }
+      }
+    }
+
     const soldMap = new Map<string, string>();
-    const editOwnedSet = new Set(
-      (editItem ? extractItemImeis(editItem) : []).map(i => i.trim().toLowerCase()).filter(Boolean)
-    );
     activeSold.forEach((info, lowerImei) => {
-      if (!editOwnedSet.has(lowerImei)) {
+      if (!editOwnedMap.has(lowerImei)) {
         soldMap.set(lowerImei, info.invoiceNo || 'Sold Record');
       }
     });
+
+    // Build preserved Sold Units History list specifically for editItem
+    const historyByLower = new Map<
+      string,
+      { imei: string; invoiceNo?: string; customerName?: string; soldDate?: string }
+    >();
+    if (editItem) {
+      for (const [lowerImei, originalImei] of editOwnedMap.entries()) {
+        const activeInfo = activeSold.get(lowerImei);
+        if (!activeInfo) continue;
+        const rec = imeiRecords.find(r => (r.imei || '').trim().toLowerCase() === lowerImei);
+        const linkedSale = activeInfo.invoiceNo
+          ? sales.find(
+              s => s.status !== 'CANCELLED' && (s.invNo || '').trim().toLowerCase() === activeInfo.invoiceNo!.trim().toLowerCase()
+            )
+          : undefined;
+        historyByLower.set(lowerImei, {
+          imei: rec?.imei || originalImei,
+          invoiceNo: activeInfo.invoiceNo || rec?.invoiceNo,
+          customerName: linkedSale?.custName || rec?.customerName,
+          soldDate: activeInfo.soldDate || linkedSale?.date || rec?.soldDate,
+        });
+      }
+    }
 
     const returnsMap = new Map<string, string>();
     for (const ret of salesReturns) {
@@ -621,7 +692,13 @@ export const StockModal: React.FC<StockModalProps> = ({
       }
     }
 
-    return { invMap, soldMap, returnsMap };
+    return {
+      editOwnedImeisList: Array.from(editOwnedMap.values()),
+      editSoldHistory: Array.from(historyByLower.values()).sort(
+        (a, b) => new Date(b.soldDate || 0).getTime() - new Date(a.soldDate || 0).getTime()
+      ),
+      existingDbImeis: { invMap, soldMap, returnsMap, activeSold },
+    };
   }, [inventory, imeiRecords, sales, salesReturns, editItem]);
 
   // Compute duplicate frequencies within current modal inputs (across all variants)
@@ -776,7 +853,9 @@ export const StockModal: React.FC<StockModalProps> = ({
       const copy = [...prev];
       const target = { ...copy[idx] };
       target.qty = val;
-      const targetCount = val === '' ? 1 : Math.max(1, Math.min(100, Math.floor(Number(val))));
+      const minAllowed = editItem ? 0 : 1;
+      const targetCount =
+        val === '' ? minAllowed : Math.max(minAllowed, Math.min(100, Math.floor(Number(val))));
       const curImeis = target.imeis || [];
       const nextImeis = [...curImeis];
       while (nextImeis.length < targetCount) nextImeis.push('');
@@ -936,7 +1015,8 @@ export const StockModal: React.FC<StockModalProps> = ({
   const handleSingleQtyChange = (val: number | '') => {
     setQty(val);
     if (val !== '' && isMobile) {
-      const targetCount = Math.max(1, Math.min(100, Math.floor(Number(val))));
+      const minAllowed = editItem ? 0 : 1;
+      const targetCount = Math.max(minAllowed, Math.min(100, Math.floor(Number(val))));
       setImeis(prev => {
         const next = [...prev];
         while (next.length < targetCount) next.push('');
@@ -1172,9 +1252,16 @@ export const StockModal: React.FC<StockModalProps> = ({
       }
 
       // 1. Synchronize every variant's imeis array — preserve blank prices as '' (never auto-fill)
+      //    and never re-expose actively SOLD IMEIs of this product back into available stock
       const synchronizedVariants = variants.map(v => {
         const qty = editItem ? Math.max(0, Number(v.qty) || 0) : Math.max(1, Number(v.qty));
-        const curImeis = v.imeis || [];
+        const curImeis = (v.imeis || []).map(im => {
+          const clean = (im || '').trim();
+          if (editItem && clean && existingDbImeis.activeSold.has(clean.toLowerCase())) {
+            return '';
+          }
+          return im;
+        });
         const nextImeis = [...curImeis];
         while (nextImeis.length < qty) nextImeis.push('');
 
@@ -1191,7 +1278,7 @@ export const StockModal: React.FC<StockModalProps> = ({
           autoWholesalePrice: false,
           autoSalePrice: false,
           qty,
-          imeis: nextImeis.slice(0, qty),
+          imeis: qty === 0 ? [] : nextImeis.slice(0, qty),
           note: v.note?.trim() || undefined,
           condition: v.condition?.trim() || undefined,
         };
@@ -1227,7 +1314,7 @@ export const StockModal: React.FC<StockModalProps> = ({
       const validation = validateImeis({
         imeisToCheck: allVariantImeis,
         currentProductId: editItem?.id,
-        allowedSoldImeis: editItem ? extractItemImeis(editItem) : [],
+        allowedSoldImeis: editOwnedImeisList,
         inventory,
         imeiRecords,
         sales,
@@ -1430,13 +1517,16 @@ export const StockModal: React.FC<StockModalProps> = ({
       let finalImeiStr: string | undefined = undefined;
 
       if (isMobile) {
-        const cleaned = imeis.map(i => i.trim()).filter(Boolean);
+        const cleaned = imeis
+          .map(i => i.trim())
+          .filter(Boolean)
+          .filter(im => !(editItem && existingDbImeis.activeSold.has(im.toLowerCase())));
 
         // Validate IMEIs for uniqueness
         const validation = validateImeis({
           imeisToCheck: cleaned,
           currentProductId: editItem?.id,
-          allowedSoldImeis: editItem ? extractItemImeis(editItem) : [],
+          allowedSoldImeis: editOwnedImeisList,
           inventory,
           imeiRecords,
           sales,
@@ -1847,6 +1937,33 @@ export const StockModal: React.FC<StockModalProps> = ({
             )}
           </div>
 
+          {/* Preserved Sold Units History Banner (when editing a product that has sold units) */}
+          {editItem && editSoldHistory.length > 0 && (
+            <div className="p-2.5 bg-amber-50/90 border border-amber-300/80 rounded-2xl space-y-1.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-extrabold text-amber-900 text-[11px] flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  Sold Units History Preserved ({editSoldHistory.length})
+                </span>
+                <span className="text-[10px] font-semibold text-amber-800">
+                  Saved permanently in Invoices &amp; IMEI Ledger
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                {editSoldHistory.map(sh => (
+                  <span
+                    key={sh.imei}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white/90 border border-amber-200 text-[10px] font-bold text-amber-950 tabular-nums"
+                  >
+                    <span className="font-mono">{sh.imei}</span>
+                    {sh.invoiceNo && <span className="text-amber-700">· #{sh.invoiceNo}</span>}
+                    {sh.customerName && <span className="text-slate-600 font-semibold">· {sh.customerName}</span>}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* ========================================================= */}
           {/* MOBILE, USED & KEYPAD MULTI-VARIANT / COLOR SYSTEM         */}
           {/* ========================================================= */}
@@ -1872,7 +1989,7 @@ export const StockModal: React.FC<StockModalProps> = ({
               {/* Variant Cards */}
               <div className="space-y-2.5">
                 {variants.map((v, vIdx) => {
-                  const currentQty = Math.max(1, Number(v.qty) || 1);
+                  const currentQty = editItem ? Math.max(0, Number(v.qty) || 0) : Math.max(1, Number(v.qty) || 1);
                   const effCost = v.costPrice !== '' && v.costPrice !== undefined ? Number(v.costPrice) : 0;
                   const effSale = v.salePrice !== '' && v.salePrice !== undefined ? Number(v.salePrice) : 0;
 
@@ -1895,8 +2012,10 @@ export const StockModal: React.FC<StockModalProps> = ({
                               ? `Color #${vIdx + 1}: ${v.color?.trim() || 'Specify Color'}`
                               : `${v.ram || 'RAM'} / ${v.storage || 'ROM'}${v.color ? ` • ${v.color}` : ''}`}
                           </span>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded font-bold bg-slate-100 text-slate-600 tabular-nums shrink-0">
-                            {currentQty} {currentQty === 1 ? 'Unit' : 'Units'}
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold tabular-nums shrink-0 ${
+                            currentQty === 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-slate-100 text-slate-600'
+                          }`}>
+                            {currentQty === 0 ? '0 Units (Sold Out)' : `${currentQty} ${currentQty === 1 ? 'Unit' : 'Units'}`}
                           </span>
                           {canSeeProfitSummary && marginVal > 0 && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-0.5 tabular-nums shrink-0">
@@ -2099,7 +2218,7 @@ export const StockModal: React.FC<StockModalProps> = ({
                           </label>
                           <input
                             type="number"
-                            min="1"
+                            min={editItem ? 0 : 1}
                             max="100"
                             value={v.qty}
                             onChange={e =>
@@ -2220,6 +2339,11 @@ export const StockModal: React.FC<StockModalProps> = ({
                           </span>
                         </div>
 
+                        {v.imeis.length === 0 ? (
+                          <p className="text-[10.5px] font-semibold text-amber-800 bg-amber-50/80 border border-amber-200/80 rounded-lg px-2.5 py-1.5">
+                            0 units remaining in this variant (sold out). Increase Qty above to add new units.
+                          </p>
+                        ) : (
                         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1.5 max-h-36 sm:max-h-32 overflow-y-auto pr-0.5">
                           {v.imeis.map((imeiStr, imeiIdx) => {
                             const imeiErr = getVariantImeiError(imeiStr, vIdx);
@@ -2284,6 +2408,7 @@ export const StockModal: React.FC<StockModalProps> = ({
                             );
                           })}
                         </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -2366,7 +2491,7 @@ export const StockModal: React.FC<StockModalProps> = ({
                   <input
                     type="number"
                     required
-                    min="1"
+                    min={editItem ? 0 : 1}
                     max="100"
                     value={qty}
                     onChange={e =>
@@ -2523,6 +2648,11 @@ export const StockModal: React.FC<StockModalProps> = ({
                     </span>
                   </div>
 
+                  {imeis.length === 0 ? (
+                    <p className="text-[10.5px] font-semibold text-amber-800 bg-amber-50/80 border border-amber-200/80 rounded-lg px-2.5 py-1.5">
+                      0 units remaining in stock (sold out). Increase Quantity above to add new units.
+                    </p>
+                  ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1.5 max-h-40 overflow-y-auto pr-0.5">
                     {imeis.map((imeiVal, idx) => {
                       const singleErr = getSingleImeiError(imeiVal, idx);
@@ -2577,6 +2707,7 @@ export const StockModal: React.FC<StockModalProps> = ({
                       );
                     })}
                   </div>
+                  )}
                 </div>
               ) : (
                 <div className="p-2 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1">

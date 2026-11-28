@@ -165,7 +165,11 @@ export function distributeImeiInput({
 /**
  * Extracts and sanitizes all IMEIs from an item (both .imeis array and .imei string).
  */
-export function extractItemImeis(item: { imei?: string; imeis?: string[] }): string[] {
+export function extractItemImeis(item: {
+  imei?: string;
+  imeis?: string[];
+  variants?: { imeis?: string[] }[];
+}): string[] {
   const result = new Set<string>();
 
   if (Array.isArray(item.imeis)) {
@@ -179,6 +183,17 @@ export function extractItemImeis(item: { imei?: string; imeis?: string[] }): str
     const parts = item.imei.split(',').map(s => s.trim()).filter(Boolean);
     for (const p of parts) {
       if (p) result.add(p);
+    }
+  }
+
+  if (Array.isArray(item.variants)) {
+    for (const v of item.variants) {
+      if (Array.isArray(v?.imeis)) {
+        for (const im of v.imeis) {
+          const clean = (im || '').toString().trim();
+          if (clean) result.add(clean);
+        }
+      }
     }
   }
 
