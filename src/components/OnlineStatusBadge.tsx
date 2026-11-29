@@ -19,6 +19,7 @@ import {
   downloadJsonBackup,
   loadStoredData,
   calculateStorageUsageStats,
+  isNeutralQueueNote,
   SyncStatusSnapshot,
 } from '../utils/storage';
 import {
@@ -92,7 +93,7 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
     try {
       setQuotaExceededFlag(false);
       setLastCloudError(null);
-      await processPendingWritesQueue();
+      await processPendingWritesQueue({ manualRetry: true });
       if (onRefreshData) {
         await Promise.resolve(onRefreshData());
       }
@@ -107,7 +108,7 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
   };
 
   const queuedError = status.pendingOps.find(
-    (op) => op.lastError && !op.lastError.startsWith('Device offline')
+    (op) => op.lastError && !isNeutralQueueNote(op.lastError)
   )?.lastError;
   const effectiveLastError = status.lastError || queuedError || null;
   const hasCloudError = Boolean(effectiveLastError || status.isQuotaExceeded);
@@ -325,6 +326,48 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
                 </div>
               </div>
 
+              {/* Exact Why-Offline / Pause Reason (shown right at the top when active) */}
+              {(status.offlineReason !== 'online' || hasCloudError) && (
+                <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-extrabold text-rose-800">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>Why Cloud Backup Paused / Offline</span>
+                    </div>
+                    {(status.lastErrorAt || status.dailyUsage?.lastServerQuotaAt) && (
+                      <span className="text-[10px] text-rose-700 font-semibold tabular-nums">
+                        {formatShortTime(status.lastErrorAt || status.dailyUsage?.lastServerQuotaAt)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] font-bold text-rose-900">{offlineReasonTitle}</p>
+                  <p className="text-[11px] leading-relaxed text-rose-800">{offlineReasonDetail}</p>
+                  {(effectiveLastError || rawQuotaError) && (
+                    <p className="text-[10px] font-mono bg-white/70 border border-rose-200/70 rounded-lg p-2 break-words text-rose-800">
+                      Detail: {effectiveLastError || rawQuotaError}
+                    </p>
+                  )}
+                  {isAnonymousAuthDisabled && (
+                    <div className="pt-2 border-t border-rose-200/80 text-[11px] text-rose-900 space-y-1">
+                      <p className="font-bold">How to fix in 10 seconds:</p>
+                      <ol className="list-decimal list-inside space-y-0.5 text-rose-800">
+                        <li>Open Firebase Console → Authentication → Sign-in method</li>
+                        <li>Click <strong>Anonymous</strong>, toggle <strong>Enable</strong>, and click <strong>Save</strong></li>
+                        <li>Return here and click <strong>Retry now</strong></li>
+                      </ol>
+                      <a
+                        href="https://console.firebase.google.com/project/gen-lang-client-0220210628/authentication/providers"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-block mt-1 font-bold text-blue-700 underline hover:text-blue-900"
+                      >
+                        Open Firebase Authentication Settings →
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Daily Quota & Usage Meter */}
               <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-2">
@@ -469,97 +512,89 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
                 );
               })()}
 
-              {/* Exact Why-Offline / Pause Reason */}
-              {(status.offlineReason !== 'online' || hasCloudError) && (
-                <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-extrabold text-rose-800">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span>Why Cloud Backup Paused / Offline</span>
-                    </div>
-                    {(status.lastErrorAt || status.dailyUsage?.lastServerQuotaAt) && (
-                      <span className="text-[10px] text-rose-700 font-semibold tabular-nums">
-                        {formatShortTime(status.lastErrorAt || status.dailyUsage?.lastServerQuotaAt)}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] font-bold text-rose-900">{offlineReasonTitle}</p>
-                  <p className="text-[11px] leading-relaxed text-rose-800">{offlineReasonDetail}</p>
-                  {(effectiveLastError || rawQuotaError) && (
-                    <p className="text-[10px] font-mono bg-white/70 border border-rose-200/70 rounded-lg p-2 break-words text-rose-800">
-                      Detail: {effectiveLastError || rawQuotaError}
-                    </p>
-                  )}
-                  {isAnonymousAuthDisabled && (
-                    <div className="pt-2 border-t border-rose-200/80 text-[11px] text-rose-900 space-y-1">
-                      <p className="font-bold">How to fix in 10 seconds:</p>
-                      <ol className="list-decimal list-inside space-y-0.5 text-rose-800">
-                        <li>Open Firebase Console → Authentication → Sign-in method</li>
-                        <li>Click <strong>Anonymous</strong>, toggle <strong>Enable</strong>, and click <strong>Save</strong></li>
-                        <li>Return here and click <strong>Retry now</strong></li>
-                      </ol>
-                      <a
-                        href="https://console.firebase.google.com/project/gen-lang-client-0220210628/authentication/providers"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-block mt-1 font-bold text-blue-700 underline hover:text-blue-900"
-                      >
-                        Open Firebase Authentication Settings →
-                      </a>
-                    </div>
-                  )}
-                </div>
-              )}
+              {(() => {
+                const activityOpsCount = status.pendingOps.filter(op =>
+                  op.path.includes('/activities/')
+                ).length;
+                const businessOpsCount = status.pendingOps.length - activityOpsCount;
+                const sortedOps = [...status.pendingOps].sort((a, b) => {
+                  const aAct = a.path.includes('/activities/') ? 1 : 0;
+                  const bAct = b.path.includes('/activities/') ? 1 : 0;
+                  return aAct - bAct;
+                });
+                const visibleOps = sortedOps.slice(0, 80);
 
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-[11px] font-black uppercase tracking-wider text-slate-600">
-                    Pending Writes Queue ({status.pendingCount})
-                  </h4>
-                  <span className="text-[10px] text-slate-400">
-                    Auto-retries every 30s & when online
-                  </span>
-                </div>
-
-                {status.pendingOps.length === 0 ? (
-                  <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2 font-semibold">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>All local changes are synchronized to Cloud Firestore.</span>
-                  </div>
-                ) : (
-                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                    {status.pendingOps.map((op) => (
-                      <div
-                        key={op.id}
-                        className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] space-y-0.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
-                              op.op === 'delete'
-                                ? 'bg-rose-100 text-rose-700'
-                                : 'bg-blue-100 text-blue-700'
-                            }`}
-                          >
-                            {op.op}
-                          </span>
-                          <span className="text-[10px] text-slate-400 tabular-nums">
-                            Retries: {op.retryCount || 0}
-                          </span>
-                        </div>
-                        <p className="font-mono text-[10px] text-slate-700 truncate" title={op.path}>
-                          {op.path}
-                        </p>
-                        {op.lastError && (
-                          <p className="text-[10px] text-rose-600 break-words leading-snug">
-                            {op.lastError}
+                return (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-[11px] font-black uppercase tracking-wider text-slate-600">
+                          Pending Writes Queue ({status.pendingCount})
+                        </h4>
+                        {status.pendingCount > 0 && activityOpsCount > 0 && (
+                          <p className="text-[10px] text-slate-500">
+                            {businessOpsCount} business record{businessOpsCount === 1 ? '' : 's'} • {activityOpsCount} activity log{activityOpsCount === 1 ? '' : 's'}
                           </p>
                         )}
                       </div>
-                    ))}
+                      <span className="text-[10px] text-slate-400">
+                        Auto-retries every 30s & when online
+                      </span>
+                    </div>
+
+                    {status.pendingOps.length === 0 ? (
+                      <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2 font-semibold">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>All local changes are synchronized to Cloud Firestore.</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                        {visibleOps.map((op) => {
+                          const neutralNote = isNeutralQueueNote(op.lastError);
+                          return (
+                            <div
+                              key={op.id}
+                              className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] space-y-0.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                                    op.op === 'delete'
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : 'bg-blue-100 text-blue-700'
+                                  }`}
+                                >
+                                  {op.op}
+                                </span>
+                                <span className="text-[10px] text-slate-400 tabular-nums">
+                                  Retries: {op.retryCount || 0}
+                                </span>
+                              </div>
+                              <p className="font-mono text-[10px] text-slate-700 truncate" title={op.path}>
+                                {op.path}
+                              </p>
+                              {op.lastError && (
+                                <p
+                                  className={`text-[10px] break-words leading-snug ${
+                                    neutralNote ? 'text-amber-700' : 'text-rose-600'
+                                  }`}
+                                >
+                                  {op.lastError}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                        {sortedOps.length > visibleOps.length && (
+                          <p className="text-[10px] text-slate-400 text-center py-1">
+                            Showing {visibleOps.length} of {sortedOps.length} queued items (batch sync will clear all)
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">

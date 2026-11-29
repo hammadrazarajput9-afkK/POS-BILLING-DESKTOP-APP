@@ -115,7 +115,7 @@ export function getLocalStorageKey(storeId?: string): string {
 
 const SYNC_BASELINE_PREFIX = 'MOBILE_POS_CLOUD_SYNC_CURSOR_';
 const MIGRATION_DONE_PREFIX = 'MOBILE_POS_MIGRATION_DONE_';
-const SYNC_CURSOR_OVERLAP_MS = 2 * 60 * 1000; // 2 minutes safety overlap (prevents re-reading hours of docs on refresh)
+const SYNC_CURSOR_OVERLAP_MS = 15 * 60 * 1000; // 15 minutes safety overlap so delayed multi-device uploads are always caught without full DB re-reads
 const inFlightCloudSyncByStore = new Map<string, Promise<unknown>>();
 
 export function getStoreSyncBaselineIso(storeId?: string): string | null {
@@ -817,12 +817,26 @@ let currentPendingOps: PendingWriteOp[] = [];
 let isQueueFlushing = false;
 let lastLocalSaveAt: string | null = null;
 
+export function isNeutralQueueNote(msg?: string | null): boolean {
+  if (!msg) return true;
+  const lower = msg.toLowerCase();
+  return (
+    lower.startsWith('device offline') ||
+    lower.startsWith('offline or quota cooldown') ||
+    lower.startsWith('syncing sale to cloud') ||
+    lower.startsWith('queued for cloud sync') ||
+    lower.startsWith('recovered offline') ||
+    lower.startsWith('daily cloud write quota exceeded') ||
+    lower.startsWith('daily firestore free write quota exceeded')
+  );
+}
+
 export function getSyncStatusSnapshot(): SyncStatusSnapshot {
   const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
   const isQuotaExceeded = getQuotaExceededFlag();
   const lastError = getLastCloudError();
   const queuedNonOfflineError = currentPendingOps.find(
-    op => op.lastError && !op.lastError.startsWith('Device offline')
+    op => op.lastError && !isNeutralQueueNote(op.lastError)
   )?.lastError;
   const effectiveError = lastError || queuedNonOfflineError || null;
 
@@ -1147,7 +1161,7 @@ export async function enqueuePendingWrite(params: {
 
 async function awaitWriteWithQuotaAndTimeout(
   writePromise: Promise<void>,
-  timeoutMs = 10000
+  timeoutMs = 18000
 ): Promise<void> {
   if (getQuotaExceededFlag()) {
     throw new Error(
@@ -1185,8 +1199,81 @@ async function awaitWriteWithQuotaAndTimeout(
   try {
     await Promise.race([writePromise, racePromise]);
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
     unsubQuota();
+  }
+}
+
+async function deletePendingOpsBatchFromIDB(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const idb = await getIDB();
+  const tx = idb.transaction(IDB_PENDING_WRITES_STORE, 'readwrite');
+  const store = tx.objectStore(IDB_PENDING_WRITES_STORE);
+  for (const id of ids) {
+    await store.delete(id);
+  }
+  await tx.done;
+}
+
+async function updatePendingOpsBatchInIDB(opsToUpdate: PendingWriteOp[]): Promise<void> {
+  if (opsToUpdate.length === 0) return;
+  const idb = await getIDB();
+  const tx = idb.transaction(IDB_PENDING_WRITES_STORE, 'readwrite');
+  const store = tx.objectStore(IDB_PENDING_WRITES_STORE);
+  for (const op of opsToUpdate) {
+    await store.put(op);
+  }
+  await tx.done;
+}
+
+function getPendingOpPriority(path: string): number {
+  if (path.includes(`/${SUB_COLLECTIONS.SALES}/`)) return 1;
+  if (path.includes(`/${SUB_COLLECTIONS.KHATA}/`)) return 2;
+  if (path.includes(`/${SUB_COLLECTIONS.INVENTORY}/`)) return 3;
+  if (path.includes(`/${SUB_COLLECTIONS.PURCHASES}/`)) return 4;
+  if (path.includes(`/${SUB_COLLECTIONS.SALES_RETURNS}/`)) return 5;
+  if (path.includes(`/${SUB_COLLECTIONS.EXPENSES}/`)) return 6;
+  if (path.includes(`/${SUB_COLLECTIONS.DAILY_CLOSINGS}/`)) return 7;
+  if (path.includes(`/${SUB_COLLECTIONS.PURCHASES_LEDGER}/`)) return 8;
+  if (path.includes(`/${SUB_COLLECTIONS.IMEI_RECORDS}/`)) return 9;
+  if (path.includes(`/${SUB_COLLECTIONS.STOCK_ADJUSTMENTS}/`)) return 10;
+  if (path.includes(`/${SUB_COLLECTIONS.ACTIVITIES}/`)) return 99;
+  return 20;
+}
+
+function estimateJsonByteSize(obj: unknown): number {
+  try {
+    return JSON.stringify(obj).length;
+  } catch {
+    return 2048;
+  }
+}
+
+function fitFirestorePayloadUnder1MiB(payload: Record<string, unknown>): Record<string, unknown> {
+  if (estimateJsonByteSize(payload) <= 920_000) return payload;
+  const trimmed: Record<string, unknown> = { ...payload };
+  const imageKeys = ['image', 'invoiceImage', 'purchasedCustomerImage', 'receiptImage', 'logo', 'shopLogo', 'invoiceLogo', 'loginPageLogo'];
+  for (const k of imageKeys) {
+    const val = trimmed[k];
+    if (typeof val === 'string' && val.length > 250_000) {
+      delete trimmed[k];
+      if (estimateJsonByteSize(trimmed) <= 920_000) break;
+    }
+  }
+  return trimmed;
+}
+
+async function withReadTimeout<T>(promise: Promise<T>, ms = 5000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Read timeout')), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -1223,7 +1310,8 @@ async function executeDocWriteOrQueue(params: {
     if (params.op === 'delete') {
       await awaitWriteWithQuotaAndTimeout(deleteDoc(ref));
     } else {
-      const payload = sanitizeForFirestore(params.data || {}) as Record<string, unknown>;
+      const sanitized = sanitizeForFirestore(params.data || {}) as Record<string, unknown>;
+      const payload = fitFirestorePayloadUnder1MiB(sanitized);
       const writeOp =
         params.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
       await awaitWriteWithQuotaAndTimeout(writeOp);
@@ -1245,7 +1333,9 @@ async function executeDocWriteOrQueue(params: {
   }
 }
 
-export async function processPendingWritesQueue(): Promise<{ processed: number; failed: number }> {
+export async function processPendingWritesQueue(
+  options?: { manualRetry?: boolean }
+): Promise<{ processed: number; failed: number }> {
   if (isQueueFlushing) return { processed: 0, failed: 0 };
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     notifySyncStatusListeners();
@@ -1263,8 +1353,9 @@ export async function processPendingWritesQueue(): Promise<{ processed: number; 
   let failed = 0;
 
   try {
-    const ops = await getPendingWrites();
-    if (ops.length === 0) {
+    const rawOps = await getPendingWrites();
+    if (rawOps.length === 0) {
+      setLastCloudError(null);
       return { processed: 0, failed: 0 };
     }
 
@@ -1274,187 +1365,348 @@ export async function processPendingWritesQueue(): Promise<{ processed: number; 
         getLastCloudError() ||
         'Firebase Anonymous Auth is not enabled. Please enable Anonymous Sign-in in Firebase Console → Authentication.';
       setLastCloudError(authErr);
-      return { processed: 0, failed: ops.length };
+      return { processed: 0, failed: rawOps.length };
     }
 
-    const idb = await getIDB();
+    // Prioritize business-critical data (sales, khata, inventory, purchases) ahead of activity logs
+    const ops = [...rawOps].sort((a, b) => {
+      const pa = getPendingOpPriority(a.path);
+      const pb = getPendingOpPriority(b.path);
+      if (pa !== pb) return pa - pb;
+      return parseTimeMs(a.createdAt) - parseTimeMs(b.createdAt);
+    });
+
+    const isManual = Boolean(options?.manualRetry);
+    const conflictOps: PendingWriteOp[] = [];
+    const batchableOps: PendingWriteOp[] = [];
+
     for (const op of ops) {
-      if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-        if (op.lastError?.includes('Anonymous Auth')) {
-          await idb.put(IDB_PENDING_WRITES_STORE, {
-            ...op,
-            lastError:
-              getQuotaExceededFlag()
-                ? 'Daily Firestore free write quota exceeded — saved locally, auto-retries after reset'
-                : 'Device offline — queued locally',
-          });
-        }
+      // On automatic 30s background retries, skip ops that failed 5+ times with non-transient errors until manual retry
+      if (
+        !isManual &&
+        (op.retryCount || 0) >= 5 &&
+        op.lastError &&
+        !isNeutralQueueNote(op.lastError) &&
+        !op.lastError.toLowerCase().includes('timed out')
+      ) {
         continue;
+      }
+      const segments = op.path.split('/').filter(Boolean);
+      const isKhataConflictOp =
+        op.op === 'set' && segments.length === 4 && segments[2] === SUB_COLLECTIONS.KHATA;
+      const isDelayedInvDeltaOp =
+        op.op === 'set' &&
+        segments.length === 4 &&
+        segments[2] === SUB_COLLECTIONS.INVENTORY &&
+        Boolean((op.data as Record<string, unknown> | undefined)?._saleInvDelta) &&
+        Date.now() -
+          parseTimeMs(
+            ((op.data as Record<string, unknown>)?._saleInvDelta as { createdAt?: string } | undefined)?.createdAt
+          ) >
+          10_000;
+
+      if (isKhataConflictOp || isDelayedInvDeltaOp) {
+        conflictOps.push(op);
+      } else {
+        batchableOps.push(op);
+      }
+    }
+
+    const prepareBatchOpPayload = (op: PendingWriteOp): Record<string, unknown> => {
+      const uploadNow = new Date().toISOString();
+      const rawData: Record<string, unknown> = { ...(op.data || {}) };
+      const pendingKhataTxs = Array.isArray(rawData._pendingKhataTxs)
+        ? (rawData._pendingKhataTxs as KhataCustomer['history'])
+        : [];
+      delete rawData._pendingKhataTxs;
+      delete rawData._saleInvDelta;
+
+      const segments = op.path.split('/').filter(Boolean);
+      if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS) {
+        rawData.updatedAt = uploadNow;
+      }
+      if (pendingKhataTxs.length > 0 && !Array.isArray(rawData.history)) {
+        rawData.history = pendingKhataTxs;
+        rawData.lastUpdated = uploadNow;
+      }
+      const sanitized = sanitizeForFirestore(rawData) as Record<string, unknown>;
+      return fitFirestorePayloadUnder1MiB(sanitized);
+    };
+
+    const commitSingleOpDirect = async (op: PendingWriteOp): Promise<boolean> => {
+      const segments = op.path.split('/').filter(Boolean);
+      const ref = doc(db, ...(segments as [string, ...string[]]));
+      if (op.op === 'delete') {
+        await awaitWriteWithQuotaAndTimeout(deleteDoc(ref), 18000);
+      } else {
+        const payload = prepareBatchOpPayload(op);
+        const writeOp = op.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
+        await awaitWriteWithQuotaAndTimeout(writeOp, 18000);
+      }
+      await deletePendingOpsBatchFromIDB([op.id]);
+      recordCloudWrite(1);
+      processed++;
+      return true;
+    };
+
+    // 1. Flush all simple set/delete operations in fast writeBatches (up to 200 ops or 3.5 MB per batch)
+    const chunks: PendingWriteOp[][] = [];
+    let curChunk: PendingWriteOp[] = [];
+    let curChunkBytes = 0;
+
+    for (const op of batchableOps) {
+      const estBytes = op.op === 'delete' ? 200 : estimateJsonByteSize(op.data || {});
+      if (curChunk.length >= 200 || (curChunk.length > 0 && curChunkBytes + estBytes > 3_500_000)) {
+        chunks.push(curChunk);
+        curChunk = [];
+        curChunkBytes = 0;
+      }
+      curChunk.push(op);
+      curChunkBytes += estBytes;
+    }
+    if (curChunk.length > 0) {
+      chunks.push(curChunk);
+    }
+
+    for (const chunk of chunks) {
+      if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        break;
+      }
+      try {
+        const batch = writeBatch(db);
+        for (const op of chunk) {
+          const segments = op.path.split('/').filter(Boolean);
+          const ref = doc(db, ...(segments as [string, ...string[]]));
+          if (op.op === 'delete') {
+            batch.delete(ref);
+          } else {
+            const payload = prepareBatchOpPayload(op);
+            if (op.merge === false) {
+              batch.set(ref, payload);
+            } else {
+              batch.set(ref, payload, { merge: true });
+            }
+          }
+        }
+        await awaitWriteWithQuotaAndTimeout(batch.commit(), 25000);
+        await deletePendingOpsBatchFromIDB(chunk.map(o => o.id));
+        recordCloudWrite(chunk.length);
+        processed += chunk.length;
+      } catch (batchErr) {
+        if (isQuotaError(batchErr)) {
+          setQuotaExceededFlag(true, batchErr, 'write');
+          break;
+        }
+        // Isolate if 1 bad op broke a multi-op batch so healthy ops still commit immediately
+        if (chunk.length > 1) {
+          const failedUpdates: PendingWriteOp[] = [];
+          for (const op of chunk) {
+            if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+              break;
+            }
+            try {
+              await commitSingleOpDirect(op);
+            } catch (singleErr) {
+              failed++;
+              const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr);
+              if (isQuotaError(singleErr)) {
+                setQuotaExceededFlag(true, singleErr, 'write');
+                break;
+              }
+              failedUpdates.push({
+                ...op,
+                retryCount: (op.retryCount || 0) + 1,
+                lastError: errMsg,
+              });
+              setLastCloudError(`Cloud sync error (${op.path}): ${errMsg}`);
+            }
+          }
+          if (failedUpdates.length > 0) {
+            await updatePendingOpsBatchInIDB(failedUpdates);
+          }
+        } else {
+          failed++;
+          const op = chunk[0];
+          const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+          await updatePendingOpsBatchInIDB([
+            {
+              ...op,
+              retryCount: (op.retryCount || 0) + 1,
+              lastError: errMsg,
+            },
+          ]);
+          setLastCloudError(`Cloud sync error (${op.path}): ${errMsg}`);
+        }
+      }
+    }
+
+    // 2. Process conflict-checked ops (Khata & delayed Inventory sale deltas) with capped server read timeout
+    for (const op of conflictOps) {
+      if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        break;
       }
       try {
         const segments = op.path.split('/').filter(Boolean);
         const ref = doc(db, ...(segments as [string, ...string[]]));
-        if (op.op === 'delete') {
-          await awaitWriteWithQuotaAndTimeout(deleteDoc(ref));
-        } else {
-          const uploadNow = new Date().toISOString();
-          const rawData: Record<string, unknown> = { ...(op.data || {}) };
-          const pendingKhataTxs = Array.isArray(rawData._pendingKhataTxs)
-            ? (rawData._pendingKhataTxs as KhataCustomer['history'])
-            : [];
-          const saleInvDelta = rawData._saleInvDelta as
-            | {
-                soldQty?: number;
-                soldImeis?: string[];
-                variantSoldMap?: Record<string, { qty: number; imeis: string[] }>;
-                createdAt?: string;
-              }
-            | undefined;
-          delete rawData._pendingKhataTxs;
-          delete rawData._saleInvDelta;
+        const uploadNow = new Date().toISOString();
+        const rawData: Record<string, unknown> = { ...(op.data || {}) };
+        const pendingKhataTxs = Array.isArray(rawData._pendingKhataTxs)
+          ? (rawData._pendingKhataTxs as KhataCustomer['history'])
+          : [];
+        const saleInvDelta = rawData._saleInvDelta as
+          | {
+              soldQty?: number;
+              soldImeis?: string[];
+              variantSoldMap?: Record<string, { qty: number; imeis: string[] }>;
+              createdAt?: string;
+            }
+          | undefined;
+        delete rawData._pendingKhataTxs;
+        delete rawData._saleInvDelta;
 
-          // Stamp uploadNow on subcollection records so other devices' delta queries always catch delayed offline uploads
-          if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS) {
-            rawData.updatedAt = uploadNow;
-          }
+        if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS) {
+          rawData.updatedAt = uploadNow;
+        }
 
-          let finalPayload: Record<string, unknown> = rawData;
-          let extraReads = 0;
+        let finalPayload: Record<string, unknown> = rawData;
+        let extraReads = 0;
 
-          if (segments.length === 4 && segments[2] === SUB_COLLECTIONS.KHATA) {
-            try {
-              const srvSnap = await getDocFromServer(ref).catch(() => getDoc(ref));
-              if (srvSnap && !srvSnap.metadata?.fromCache) extraReads++;
-              if (srvSnap && srvSnap.exists()) {
-                const srvCust = srvSnap.data() as KhataCustomer;
-                if (pendingKhataTxs.length > 0) {
-                  const srvHist = Array.isArray(srvCust.history) ? srvCust.history : [];
-                  const deletedSet = new Set(srvCust.deletedTxIds || []);
-                  const existingIds = new Set(srvHist.map(t => t.id));
-                  const newTxs = pendingKhataTxs.filter(
-                    t => t && t.id && !deletedSet.has(t.id) && !existingIds.has(t.id)
-                  );
-                  let nextBal = Number(srvCust.balance) || 0;
-                  for (const tx of newTxs) {
-                    const amt = Number(tx.amount) || 0;
-                    nextBal += tx.type === 'credit' ? amt : -amt;
-                  }
-                  finalPayload = {
-                    balance: nextBal,
-                    lastUpdated: uploadNow,
-                    updatedAt: uploadNow,
-                    history: [...newTxs, ...srvHist].sort(
-                      (a, b) => parseTimeMs(b.date) - parseTimeMs(a.date)
-                    ),
-                  };
-                } else if (Array.isArray(rawData.history)) {
-                  const mergedCust = mergeKhataCustomerRecords(
-                    srvCust,
-                    { ...(rawData as unknown as KhataCustomer), updatedAt: uploadNow },
-                    false
-                  );
-                  finalPayload = { ...mergedCust, updatedAt: uploadNow };
+        if (segments.length === 4 && segments[2] === SUB_COLLECTIONS.KHATA) {
+          try {
+            const srvSnap = await withReadTimeout(getDocFromServer(ref), 5000).catch(() => getDoc(ref));
+            if (srvSnap && !srvSnap.metadata?.fromCache) extraReads++;
+            if (srvSnap && srvSnap.exists()) {
+              const srvCust = srvSnap.data() as KhataCustomer;
+              if (pendingKhataTxs.length > 0) {
+                const srvHist = Array.isArray(srvCust.history) ? srvCust.history : [];
+                const deletedSet = new Set(srvCust.deletedTxIds || []);
+                const existingIds = new Set(srvHist.map(t => t.id));
+                const newTxs = pendingKhataTxs.filter(
+                  t => t && t.id && !deletedSet.has(t.id) && !existingIds.has(t.id)
+                );
+                let nextBal = Number(srvCust.balance) || 0;
+                for (const tx of newTxs) {
+                  const amt = Number(tx.amount) || 0;
+                  nextBal += tx.type === 'credit' ? amt : -amt;
                 }
-              } else if (pendingKhataTxs.length > 0) {
                 finalPayload = {
-                  ...rawData,
-                  history: pendingKhataTxs,
+                  balance: nextBal,
                   lastUpdated: uploadNow,
+                  updatedAt: uploadNow,
+                  history: [...newTxs, ...srvHist].sort(
+                    (a, b) => parseTimeMs(b.date) - parseTimeMs(a.date)
+                  ),
+                };
+              } else if (Array.isArray(rawData.history)) {
+                const mergedCust = mergeKhataCustomerRecords(
+                  srvCust,
+                  { ...(rawData as unknown as KhataCustomer), updatedAt: uploadNow },
+                  false
+                );
+                finalPayload = { ...mergedCust, updatedAt: uploadNow };
+              }
+            } else if (pendingKhataTxs.length > 0) {
+              finalPayload = {
+                ...rawData,
+                history: pendingKhataTxs,
+                lastUpdated: uploadNow,
+                updatedAt: uploadNow,
+              };
+            }
+          } catch {
+            // fallback to rawData
+          }
+        } else if (
+          segments.length === 4 &&
+          segments[2] === SUB_COLLECTIONS.INVENTORY &&
+          saleInvDelta &&
+          (saleInvDelta.soldQty || (saleInvDelta.soldImeis && saleInvDelta.soldImeis.length > 0))
+        ) {
+          try {
+            const srvSnap = await withReadTimeout(getDocFromServer(ref), 5000).catch(() => getDoc(ref));
+            if (srvSnap && !srvSnap.metadata?.fromCache) extraReads++;
+            if (srvSnap && srvSnap.exists()) {
+              const srvInv = srvSnap.data() as InventoryItem;
+              const srvMs = parseTimeMs(srvInv.updatedAt || srvInv.createdAt);
+              const saleBaseMs = parseTimeMs(saleInvDelta.createdAt);
+              if (srvMs > saleBaseMs) {
+                const soldQty = Number(saleInvDelta.soldQty) || 0;
+                const soldImeisLower = new Set(
+                  (saleInvDelta.soldImeis || []).map(im => im.trim().toLowerCase()).filter(Boolean)
+                );
+                const srvImeis = Array.isArray(srvInv.imeis)
+                  ? srvInv.imeis
+                  : srvInv.imei
+                  ? srvInv.imei.split(',').map(s => s.trim()).filter(Boolean)
+                  : [];
+                const nextImeis = srvImeis.filter(im => !soldImeisLower.has(im.trim().toLowerCase()));
+                const nextVariants = Array.isArray(srvInv.variants)
+                  ? srvInv.variants.map(v => {
+                      const vDelta = v.id ? saleInvDelta.variantSoldMap?.[v.id] : undefined;
+                      if (!vDelta && soldImeisLower.size === 0) return v;
+                      const curVImeis = Array.isArray(v.imeis) ? v.imeis.filter(Boolean) : [];
+                      const vSoldImeisLower = new Set(
+                        (vDelta?.imeis || []).map(im => im.trim().toLowerCase()).filter(Boolean)
+                      );
+                      const nextVImeis = curVImeis.filter(
+                        im => !vSoldImeisLower.has(im.trim().toLowerCase()) && !soldImeisLower.has(im.trim().toLowerCase())
+                      );
+                      const curVQty = v.qty === '' || v.qty === undefined ? curVImeis.length : Number(v.qty) || 0;
+                      return {
+                        ...v,
+                        qty: Math.max(0, curVQty - (vDelta?.qty || 0)),
+                        imeis: nextVImeis,
+                      };
+                    })
+                  : srvInv.variants;
+
+                finalPayload = {
+                  qty: Math.max(0, (Number(srvInv.qty) || 0) - soldQty),
+                  imeis: nextImeis,
+                  imei: nextImeis.length > 0 ? nextImeis.join(', ') : null,
+                  ...(nextVariants !== undefined ? { variants: nextVariants } : {}),
                   updatedAt: uploadNow,
                 };
               }
-            } catch {
-              // fallback to rawData if server read fails transiently
             }
-          } else if (
-            segments.length === 4 &&
-            segments[2] === SUB_COLLECTIONS.INVENTORY &&
-            saleInvDelta &&
-            (saleInvDelta.soldQty || (saleInvDelta.soldImeis && saleInvDelta.soldImeis.length > 0))
-          ) {
-            try {
-              const srvSnap = await getDocFromServer(ref).catch(() => getDoc(ref));
-              if (srvSnap && !srvSnap.metadata?.fromCache) extraReads++;
-              if (srvSnap && srvSnap.exists()) {
-                const srvInv = srvSnap.data() as InventoryItem;
-                const srvMs = parseTimeMs(srvInv.updatedAt || srvInv.createdAt);
-                const saleBaseMs = parseTimeMs(saleInvDelta.createdAt);
-                // Only rebase onto server doc if another device updated this product while we were offline
-                if (srvMs > saleBaseMs) {
-                  const soldQty = Number(saleInvDelta.soldQty) || 0;
-                  const soldImeisLower = new Set(
-                    (saleInvDelta.soldImeis || []).map(im => im.trim().toLowerCase()).filter(Boolean)
-                  );
-                  const srvImeis = Array.isArray(srvInv.imeis)
-                    ? srvInv.imeis
-                    : srvInv.imei
-                    ? srvInv.imei.split(',').map(s => s.trim()).filter(Boolean)
-                    : [];
-                  const nextImeis = srvImeis.filter(im => !soldImeisLower.has(im.trim().toLowerCase()));
-                  const nextVariants = Array.isArray(srvInv.variants)
-                    ? srvInv.variants.map(v => {
-                        const vDelta = v.id ? saleInvDelta.variantSoldMap?.[v.id] : undefined;
-                        if (!vDelta && soldImeisLower.size === 0) return v;
-                        const curVImeis = Array.isArray(v.imeis) ? v.imeis.filter(Boolean) : [];
-                        const vSoldImeisLower = new Set(
-                          (vDelta?.imeis || []).map(im => im.trim().toLowerCase()).filter(Boolean)
-                        );
-                        const nextVImeis = curVImeis.filter(
-                          im => !vSoldImeisLower.has(im.trim().toLowerCase()) && !soldImeisLower.has(im.trim().toLowerCase())
-                        );
-                        const curVQty = v.qty === '' || v.qty === undefined ? curVImeis.length : Number(v.qty) || 0;
-                        return {
-                          ...v,
-                          qty: Math.max(0, curVQty - (vDelta?.qty || 0)),
-                          imeis: nextVImeis,
-                        };
-                      })
-                    : srvInv.variants;
-
-                  finalPayload = {
-                    qty: Math.max(0, (Number(srvInv.qty) || 0) - soldQty),
-                    imeis: nextImeis,
-                    imei: nextImeis.length > 0 ? nextImeis.join(', ') : null,
-                    ...(nextVariants !== undefined ? { variants: nextVariants } : {}),
-                    updatedAt: uploadNow,
-                  };
-                }
-              }
-            } catch {
-              // fallback to rawData
-            }
+          } catch {
+            // fallback to rawData
           }
-
-          if (extraReads > 0) recordCloudRead(extraReads);
-
-          const payload = sanitizeForFirestore(finalPayload) as Record<string, unknown>;
-          const writeOp =
-            op.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
-          await awaitWriteWithQuotaAndTimeout(writeOp);
         }
-        await idb.delete(IDB_PENDING_WRITES_STORE, op.id);
+
+        if (extraReads > 0) recordCloudRead(extraReads);
+
+        const sanitized = sanitizeForFirestore(finalPayload) as Record<string, unknown>;
+        const payload = fitFirestorePayloadUnder1MiB(sanitized);
+        const writeOp =
+          op.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
+        await awaitWriteWithQuotaAndTimeout(writeOp, 18000);
+        await deletePendingOpsBatchFromIDB([op.id]);
         recordCloudWrite(1);
         processed++;
       } catch (err) {
         failed++;
         const errMsg = err instanceof Error ? err.message : String(err);
-        await idb.put(IDB_PENDING_WRITES_STORE, {
-          ...op,
-          retryCount: (op.retryCount || 0) + 1,
-          lastError: errMsg,
-        });
+        await updatePendingOpsBatchInIDB([
+          {
+            ...op,
+            retryCount: (op.retryCount || 0) + 1,
+            lastError: errMsg,
+          },
+        ]);
         if (isQuotaError(err)) {
           setQuotaExceededFlag(true, err, 'write');
+          break;
         } else {
           setLastCloudError(`Cloud sync error (${op.path}): ${errMsg}`);
         }
       }
     }
 
-    if (processed > 0 && failed === 0) {
+    const remaining = await getPendingWrites();
+    if (failed === 0 && (processed > 0 || remaining.length === 0)) {
       setLastCloudError(null);
     }
-    await getPendingWrites();
   } finally {
     isQueueFlushing = false;
     notifySyncStatusListeners();
@@ -1866,21 +2118,27 @@ export async function saveActivityLogToFirestore(activity: ActivityLog, targetSt
 export async function clearActivitiesFromFirestore(activityIds: string[], targetStoreId?: string): Promise<void> {
   if (!activityIds || activityIds.length === 0) return;
   const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const cleanIds = activityIds.filter(id => Boolean(id && id.trim()));
+  if (cleanIds.length === 0) return;
 
   const enqueueAll = async (reason?: string) => {
-    for (const id of activityIds) {
-      if (!id || !id.trim()) continue;
+    const batchEntries = cleanIds.map(id => {
       const docId = toValidFirestoreDocId(id, 'ACT');
-      await enqueuePendingWrite({
-        op: 'delete',
+      return {
+        op: 'delete' as const,
         path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.ACTIVITIES}/${docId}`,
         lastError: reason,
-      });
-    }
+      };
+    });
+    await enqueuePendingWritesBatch(batchEntries, true);
   };
 
   if ((typeof navigator !== 'undefined' && !navigator.onLine) || getQuotaExceededFlag()) {
-    await enqueueAll('Offline or quota cooldown');
+    await enqueueAll(
+      typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'Device offline — queued locally'
+        : 'Offline or quota cooldown'
+    );
     return;
   }
 
@@ -1891,7 +2149,7 @@ export async function clearActivitiesFromFirestore(activityIds: string[], target
       return;
     }
 
-    const chunks = chunkArray(activityIds.filter(id => Boolean(id && id.trim())), 450);
+    const chunks = chunkArray(cleanIds, 250);
     for (const chunk of chunks) {
       const batch = writeBatch(db);
       for (const id of chunk) {
@@ -1899,7 +2157,7 @@ export async function clearActivitiesFromFirestore(activityIds: string[], target
         const ref = doc(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES, docId);
         batch.delete(ref);
       }
-      await awaitWriteWithQuotaAndTimeout(batch.commit());
+      await awaitWriteWithQuotaAndTimeout(batch.commit(), 25000);
       recordCloudWrite(chunk.length);
     }
     setLastCloudError(null);
@@ -2318,11 +2576,12 @@ export function subscribeToStoreFullData(
               (snapshot) => {
                 if (snapshot.metadata.hasPendingWrites) return;
 
-                if (!snapshot.metadata.fromCache) {
+                if (!snapshot.metadata.fromCache && (typeof navigator === 'undefined' || navigator.onLine) && !getQuotaExceededFlag()) {
                   const nowMs = Date.now();
                   if (nowMs - lastBaselineTouchMs > 60_000) {
                     lastBaselineTouchMs = nowMs;
-                    setStoreSyncBaselineIso(storeId, new Date(nowMs).toISOString());
+                    // Keep a 2-minute lag buffer so delayed uploads from other devices are never skipped
+                    setStoreSyncBaselineIso(storeId, new Date(Math.max(0, nowMs - 2 * 60 * 1000)).toISOString());
                   }
                 }
 
@@ -2673,6 +2932,7 @@ export async function loadAppDataFromFirestoreWithMeta(
     forceServer?: boolean;
     forceFullSync?: boolean;
     skipSubcollectionsIfRecentMs?: number;
+    catchUpSinceIso?: string;
   }
 ): Promise<CloudLoadResult> {
   if (getQuotaExceededFlag()) return { data: null, fromServer: false, isFullSnapshot: false };
@@ -2680,7 +2940,7 @@ export async function loadAppDataFromFirestoreWithMeta(
 
   // Deduplicate concurrent cloud loads for the same store so listeners/callers don't double-read
   const existingInFlight = inFlightCloudSyncByStore.get(storeId) as Promise<CloudLoadResult> | undefined;
-  if (existingInFlight && !options?.forceFullSync && !options?.forceServer) {
+  if (existingInFlight && !options?.forceFullSync && !options?.forceServer && !options?.catchUpSinceIso) {
     return existingInFlight;
   }
 
@@ -2765,6 +3025,7 @@ export async function loadAppDataFromFirestoreWithMeta(
     const baselineAgeMs = baselineIso ? Date.now() - parseTimeMs(baselineIso) : Infinity;
     if (
       !options?.forceFullSync &&
+      !options?.catchUpSinceIso &&
       options?.skipSubcollectionsIfRecentMs &&
       baselineIso &&
       baselineAgeMs >= 0 &&
@@ -2776,7 +3037,16 @@ export async function loadAppDataFromFirestoreWithMeta(
       return { data: rootMetaPayload, fromServer, isFullSnapshot: false };
     }
 
-    const deltaCursor = options?.forceFullSync ? null : getDeltaCursorIso(storeId);
+    const baseCursor = options?.forceFullSync ? null : getDeltaCursorIso(storeId);
+    let deltaCursor = baseCursor;
+    if (options?.catchUpSinceIso && baseCursor) {
+      deltaCursor =
+        parseTimeMs(options.catchUpSinceIso) < parseTimeMs(baseCursor)
+          ? options.catchUpSinceIso
+          : baseCursor;
+    } else if (options?.catchUpSinceIso && !baseCursor) {
+      deltaCursor = null; // no baseline yet: do full snapshot once
+    }
     const isFullSnapshot = !deltaCursor;
 
     const emptySnap = { docs: [], forEach: () => {}, metadata: { fromCache: true } } as any;
@@ -3343,7 +3613,7 @@ interface OfflineSaleJournal {
   inventoryPatches: Record<string, OfflineJournalInvPatch>;
 }
 
-const MAX_JOURNAL_SALES = 25;
+const MAX_JOURNAL_SALES = 60;
 
 function getOfflineJournalKey(storeId?: string): string {
   const sid = storeId || currentActiveStoreId || DEFAULT_STORE_ID;
@@ -3647,21 +3917,29 @@ function safeSetLocalStorage(key: string, data: AppData): void {
     lastLocalSaveAt = new Date().toISOString();
   } catch {
     try {
-      const lightweight: AppData = {
-        ...stripLargePayloadForLocalStorage(data),
-        sales: (data.sales || []).slice(0, 100),
-        activities: (data.activities || []).slice(0, 50),
+      // First shed bulky audit/ledger arrays from localStorage mirror while preserving ALL sales & inventory
+      const stripped = stripLargePayloadForLocalStorage(data);
+      const compactMirror: AppData = {
+        ...stripped,
+        activities: [],
+        imeiRecords: [],
+        purchasesLedger: (stripped.purchasesLedger || []).slice(0, 60),
       };
-      localStorage.setItem(key, JSON.stringify(lightweight));
+      localStorage.setItem(key, JSON.stringify(compactMirror));
+      lastLocalSaveAt = new Date().toISOString();
     } catch {
       try {
         for (const legacyKey of LEGACY_STORAGE_KEYS) {
           localStorage.removeItem(legacyKey);
         }
+        const stripped = stripLargePayloadForLocalStorage(data);
         const minimal: AppData = {
-          ...stripLargePayloadForLocalStorage(data),
-          sales: (data.sales || []).slice(0, 40),
+          ...stripped,
+          sales: (stripped.sales || []).slice(0, 120),
           activities: [],
+          imeiRecords: [],
+          purchasesLedger: [],
+          stockAdjustments: [],
         };
         localStorage.setItem(key, JSON.stringify(minimal));
       } catch {
@@ -4375,12 +4653,13 @@ export async function enqueuePreservedLocalSalesIfMissingFromCloud(
     lastError: string;
   }> = [];
 
+  const now = new Date().toISOString();
   for (const sale of missingSales) {
     const saleDocId = toValidFirestoreDocId(sale.invNo, 'INV');
     entries.push({
       op: 'set',
       path: `${STORES_COLLECTION}/${sid}/${SUB_COLLECTIONS.SALES}/${saleDocId}`,
-      data: sanitizeForFirestore(sale) as Record<string, unknown>,
+      data: sanitizeForFirestore({ ...sale, updatedAt: now }) as Record<string, unknown>,
       merge: true,
       lastError: 'Recovered offline sale queued for cloud sync',
     });
@@ -4430,6 +4709,7 @@ export async function migrateAndInitializeData(
     skipCloudIfUnauthenticated?: boolean;
     skipCloudIfBaselineExists?: boolean;
     skipSubcollectionsIfRecentMs?: number;
+    catchUpSinceIso?: string;
   }
 ): Promise<void> {
   const storeId = targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID;
@@ -4481,8 +4761,9 @@ export async function migrateAndInitializeData(
       return;
     }
 
-    // When a sync baseline already exists on startup, real-time delta listeners handle all incremental syncs
-    if (options?.skipCloudIfBaselineExists && getStoreSyncBaselineIso(storeId)) {
+    // When a sync baseline already exists on startup, real-time delta listeners handle incremental syncs
+    // unless a catch-up window or manual refresh was requested
+    if (options?.skipCloudIfBaselineExists && !options?.catchUpSinceIso && getStoreSyncBaselineIso(storeId)) {
       onDataLoaded(currentBestData);
       return;
     }
@@ -4493,6 +4774,7 @@ export async function migrateAndInitializeData(
       forceServer: options?.forceServer,
       forceFullSync: options?.forceFullSync,
       skipSubcollectionsIfRecentMs: options?.skipSubcollectionsIfRecentMs,
+      catchUpSinceIso: options?.catchUpSinceIso,
     });
     inFlightCloudSyncByStore.set(storeId, loadPromise);
     let remoteRes: CloudLoadResult;

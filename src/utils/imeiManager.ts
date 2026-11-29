@@ -590,18 +590,8 @@ export function generateNextInvoiceNumber(
     }
   }
 
-  const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
-  let hasQuotaOrPending = false;
-  try {
-    hasQuotaOrPending =
-      Boolean(localStorage.getItem('MOBILE_POS_QUOTA_EXCEEDED_AT')) ||
-      localStorage.getItem('MOBILE_POS_HAS_PENDING_SALES') === '1';
-  } catch {
-    hasQuotaOrPending = false;
-  }
-
-  const useDeviceTag = isOfflineNow || isLikelyMobileDevice() || hasQuotaOrPending;
-  const suffix = useDeviceTag ? `-${getDeviceShortTag()}` : '';
+  // Always attach a persistent per-device short tag so two devices never generate the same invoice ID
+  const suffix = `-${getDeviceShortTag()}`;
 
   let nextSeq = maxSeq + 1;
   let candidate = `${prefix}${String(nextSeq).padStart(4, '0')}${suffix}`;

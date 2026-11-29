@@ -29,6 +29,7 @@ export const db: Firestore = initializeFirestore(
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager(),
     }),
+    experimentalAutoDetectLongPolling: true,
   },
   (firebaseConfig as any).firestoreDatabaseId
 );

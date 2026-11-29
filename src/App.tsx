@@ -1077,7 +1077,8 @@ function AppContent() {
     const activeSid = DEFAULT_STORE_ID;
     try {
       showToast('Syncing pending writes & refreshing from Cloud Firestore...', 'info');
-      await processPendingWritesQueue();
+      await processPendingWritesQueue({ manualRetry: true });
+      const catchUp7dIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
       await migrateAndInitializeData(
         (reloadedData) => {
           setData(prev => ({
@@ -1087,7 +1088,12 @@ function AppContent() {
           }));
         },
         activeSid,
-        { currentState: dataRef.current, forceServer: true, forceFullSync: false }
+        {
+          currentState: dataRef.current,
+          forceServer: true,
+          forceFullSync: false,
+          catchUpSinceIso: catchUp7dIso,
+        }
       );
       showToast('Latest data & images synchronized cleanly!', 'success');
     } catch (err) {
@@ -2577,18 +2583,26 @@ function AppContent() {
               })
               .catch(() => {});
 
-            // 3. Background refresh from Cloud Firestore only on first-time device sync (no baseline cursor yet);
-            //    returning devices rely on real-time delta listeners attached immediately on auth
+            // 3. Background catch-up from Cloud Firestore (throttled every 2 minutes if baseline exists;
+            //    pulls last 24h changes only so missed cross-device invoices appear without re-reading old photos)
             (async () => {
               try {
                 await processPendingWritesQueue().catch(() => {});
-                if (getStoreSyncBaselineIso(activeStoreId)) {
+                const baselineIso = getStoreSyncBaselineIso(activeStoreId);
+                const baselineAgeMs = baselineIso ? Date.now() - Date.parse(baselineIso) : Infinity;
+                if (baselineIso && Number.isFinite(baselineAgeMs) && baselineAgeMs >= 0 && baselineAgeMs < 2 * 60 * 1000) {
                   return;
                 }
                 const pendingOps = await getPendingWrites();
+                const catchUp24hIso = baselineIso
+                  ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+                  : undefined;
                 const { data: remoteData, fromServer, isFullSnapshot } = await loadAppDataFromFirestoreWithMeta(
                   activeStoreId,
-                  { skipSubcollectionsIfRecentMs: 10 * 60 * 1000 }
+                  {
+                    skipSubcollectionsIfRecentMs: 2 * 60 * 1000,
+                    catchUpSinceIso: catchUp24hIso,
+                  }
                 );
                 if (remoteData) {
                   const preMerged =
