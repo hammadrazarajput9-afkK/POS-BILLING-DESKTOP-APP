@@ -4810,6 +4810,14 @@ export async function migrateAndInitializeData(
       try {
         const idbData = await loadFromIndexedDB(storeId);
         if (idbData) {
+          if (
+            !getStoreSyncBaselineIso(storeId) &&
+            idbData.lastModified &&
+            parseTimeMs(idbData.lastModified) > 0 &&
+            (idbData.migrationDone || (idbData.inventory?.length || 0) > 0 || (idbData.sales?.length || 0) > 0)
+          ) {
+            setStoreSyncBaselineIso(storeId, idbData.lastModified);
+          }
           currentBestData = applyOfflineJournalToData(mergeAppData(localData, idbData), storeId);
           onDataLoaded(currentBestData);
         }

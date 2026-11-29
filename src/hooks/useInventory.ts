@@ -306,6 +306,16 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
               : undefined;
           if (newSale === undefined && newWholesale === undefined) return existing;
 
+          let priceChanged = false;
+          const nextSalePrice =
+            newSale !== undefined && newSale !== existing.salePrice
+              ? (priceChanged = true, newSale)
+              : existing.salePrice;
+          const nextWholesalePrice =
+            newWholesale !== undefined && newWholesale !== existing.wholesalePrice
+              ? (priceChanged = true, newWholesale)
+              : existing.wholesalePrice;
+
           const updatedVariants = existing.variants?.map(v => {
             if (matchingNew.variants && matchingNew.variants.length > 0) {
               const matchedSpecVar = matchingNew.variants.find(
@@ -320,27 +330,39 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
                 srcVar.wholesalePrice !== undefined && srcVar.wholesalePrice !== '' && Number(srcVar.wholesalePrice) > 0
                   ? Number(srcVar.wholesalePrice)
                   : newWholesale;
+              const nextVSale = varSale !== undefined ? varSale : v.salePrice;
+              const nextVWs = varWs !== undefined ? varWs : v.wholesalePrice;
+              if (nextVSale !== v.salePrice || nextVWs !== v.wholesalePrice) {
+                priceChanged = true;
+              }
               return {
                 ...v,
-                salePrice: varSale !== undefined ? varSale : v.salePrice,
-                wholesalePrice: varWs !== undefined ? varWs : v.wholesalePrice,
+                salePrice: nextVSale,
+                wholesalePrice: nextVWs,
                 autoSalePrice: varSale !== undefined ? false : v.autoSalePrice,
                 autoWholesalePrice: varWs !== undefined ? false : v.autoWholesalePrice,
               };
             }
+            const nextVSale = newSale !== undefined ? newSale : v.salePrice;
+            const nextVWs = newWholesale !== undefined ? newWholesale : v.wholesalePrice;
+            if (nextVSale !== v.salePrice || nextVWs !== v.wholesalePrice) {
+              priceChanged = true;
+            }
             return {
               ...v,
-              salePrice: newSale !== undefined ? newSale : v.salePrice,
-              wholesalePrice: newWholesale !== undefined ? newWholesale : v.wholesalePrice,
+              salePrice: nextVSale,
+              wholesalePrice: nextVWs,
               autoSalePrice: newSale !== undefined ? false : v.autoSalePrice,
               autoWholesalePrice: newWholesale !== undefined ? false : v.autoWholesalePrice,
             };
           });
 
+          if (!priceChanged) return existing;
+
           const updated: InventoryItem = {
             ...existing,
-            salePrice: newSale !== undefined ? newSale : existing.salePrice,
-            wholesalePrice: newWholesale !== undefined ? newWholesale : existing.wholesalePrice,
+            salePrice: nextSalePrice,
+            wholesalePrice: nextWholesalePrice,
             variants: updatedVariants,
             updatedAt: now,
           };
