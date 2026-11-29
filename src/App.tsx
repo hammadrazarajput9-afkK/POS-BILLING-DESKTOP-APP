@@ -59,6 +59,7 @@ import {
   CollectionDeltaEvent,
   DEFAULT_STORE_ID,
 } from './utils/storage';
+import { getQuotaExceededFlag } from './utils/firebase';
 import {
   recordImeisReversed,
   recordImeisAvailable,
@@ -1078,7 +1079,11 @@ function AppContent() {
     try {
       showToast('Syncing pending writes & refreshing from Cloud Firestore...', 'info');
       await processPendingWritesQueue({ manualRetry: true });
-      const catchUp7dIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      if (getQuotaExceededFlag()) {
+        showToast('Cloud sync paused due to Firebase quota limit — local data is safe.', 'warning');
+        return;
+      }
+      const lightCatchUp48hIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
       await migrateAndInitializeData(
         (reloadedData) => {
           setData(prev => ({
@@ -1092,10 +1097,10 @@ function AppContent() {
           currentState: dataRef.current,
           forceServer: true,
           forceFullSync: false,
-          catchUpSinceIso: catchUp7dIso,
+          lightCatchUpSinceIso: lightCatchUp48hIso,
         }
       );
-      showToast('Latest data & images synchronized cleanly!', 'success');
+      showToast('Latest data synchronized cleanly!', 'success');
     } catch (err) {
       console.warn('Manual sync warning:', err);
       showToast('Data sync complete with offline cache', 'info');
@@ -2583,27 +2588,18 @@ function AppContent() {
               })
               .catch(() => {});
 
-            // 3. Background catch-up from Cloud Firestore (throttled every 2 minutes if baseline exists;
-            //    pulls last 24h changes only so missed cross-device invoices appear without re-reading old photos)
-            (async () => {
-              try {
-                await processPendingWritesQueue().catch(() => {});
-                const baselineIso = getStoreSyncBaselineIso(activeStoreId);
-                const baselineAgeMs = baselineIso ? Date.now() - Date.parse(baselineIso) : Infinity;
-                if (baselineIso && Number.isFinite(baselineAgeMs) && baselineAgeMs >= 0 && baselineAgeMs < 2 * 60 * 1000) {
-                  return;
-                }
-                const pendingOps = await getPendingWrites();
-                const catchUp24hIso = baselineIso
-                  ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
-                  : undefined;
-                const { data: remoteData, fromServer, isFullSnapshot } = await loadAppDataFromFirestoreWithMeta(
-                  activeStoreId,
-                  {
-                    skipSubcollectionsIfRecentMs: 2 * 60 * 1000,
-                    catchUpSinceIso: catchUp24hIso,
-                  }
-                );
+            // 3. Background hydration from Cloud Firestore ONLY on first-time device sync (no baseline cursor yet);
+            //    returning devices rely exclusively on real-time delta listeners attached immediately on auth
+            //    so logout/login NEVER causes duplicate reads or re-reads heavy photos!
+            processPendingWritesQueue().catch(() => {});
+            if (!getStoreSyncBaselineIso(activeStoreId)) {
+              (async () => {
+                try {
+                  const pendingOps = await getPendingWrites();
+                  const { data: remoteData, fromServer, isFullSnapshot } = await loadAppDataFromFirestoreWithMeta(
+                    activeStoreId,
+                    { skipSubcollectionsIfRecentMs: 10 * 60 * 1000 }
+                  );
                 if (remoteData) {
                   const preMerged =
                     pendingOps.length === 0 && fromServer && isFullSnapshot
@@ -2638,10 +2634,11 @@ function AppContent() {
                     ).catch(() => {});
                   }
                 }
-              } catch (err) {
-                console.warn('Background remote load on auth notice:', err);
-              }
-            })();
+                } catch (err) {
+                  console.warn('Background remote load on auth notice:', err);
+                }
+              })();
+            }
 
             const knownUser = (localStoreData.users || dataRef.current.users || []).find(u => u.id === user.id);
             const userNeedsCloudSync =

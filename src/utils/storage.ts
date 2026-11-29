@@ -115,7 +115,7 @@ export function getLocalStorageKey(storeId?: string): string {
 
 const SYNC_BASELINE_PREFIX = 'MOBILE_POS_CLOUD_SYNC_CURSOR_';
 const MIGRATION_DONE_PREFIX = 'MOBILE_POS_MIGRATION_DONE_';
-const SYNC_CURSOR_OVERLAP_MS = 15 * 60 * 1000; // 15 minutes safety overlap so delayed multi-device uploads are always caught without full DB re-reads
+const SYNC_CURSOR_OVERLAP_MS = 2 * 60 * 1000; // 2-minute overlap keeps delta queries tiny while catching cross-device clock skew
 const inFlightCloudSyncByStore = new Map<string, Promise<unknown>>();
 
 export function getStoreSyncBaselineIso(storeId?: string): string | null {
@@ -747,6 +747,9 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
 export function sanitizeForFirestore<T>(obj: T): unknown {
   if (obj === undefined) return null;
   if (obj === null) return null;
+  if (typeof obj === 'number') {
+    return Number.isFinite(obj) ? obj : 0;
+  }
   if (Array.isArray(obj)) {
     return obj.map(item => sanitizeForFirestore(item));
   }
@@ -754,7 +757,7 @@ export function sanitizeForFirestore<T>(obj: T): unknown {
     const res: Record<string, unknown> = {};
     for (const key of Object.keys(obj as Record<string, unknown>)) {
       const val = (obj as Record<string, unknown>)[key];
-      if (val !== undefined) {
+      if (val !== undefined && typeof val !== 'function' && typeof val !== 'symbol') {
         res[key] = sanitizeForFirestore(val);
       }
     }
@@ -1259,16 +1262,31 @@ function estimateJsonByteSize(obj: unknown): number {
   }
 }
 
+function estimateReadUnits(docData: unknown): number {
+  return Math.max(1, Math.ceil(estimateJsonByteSize(docData) / 4096));
+}
+
 function fitFirestorePayloadUnder1MiB(payload: Record<string, unknown>): Record<string, unknown> {
-  if (estimateJsonByteSize(payload) <= 920_000) return payload;
+  if (estimateJsonByteSize(payload) <= 900_000) return payload;
   const trimmed: Record<string, unknown> = { ...payload };
   const imageKeys = ['image', 'invoiceImage', 'purchasedCustomerImage', 'receiptImage', 'logo', 'shopLogo', 'invoiceLogo', 'loginPageLogo'];
   for (const k of imageKeys) {
     const val = trimmed[k];
     if (typeof val === 'string' && val.length > 250_000) {
       delete trimmed[k];
-      if (estimateJsonByteSize(trimmed) <= 920_000) break;
+      if (estimateJsonByteSize(trimmed) <= 900_000) return trimmed;
     }
+  }
+  if (Array.isArray(trimmed.items) && estimateJsonByteSize(trimmed) > 900_000) {
+    trimmed.items = trimmed.items.map((it) => {
+      if (it && typeof it === 'object') {
+        const copy = { ...(it as Record<string, unknown>) };
+        delete copy.image;
+        delete copy.purchasedCustomerImage;
+        return copy;
+      }
+      return it;
+    });
   }
   return trimmed;
 }
@@ -1459,14 +1477,17 @@ export async function processPendingWritesQueue(
       return true;
     };
 
-    // 1. Flush all simple set/delete operations in fast writeBatches (up to 200 ops or 3.5 MB per batch)
+    // 1. Flush simple set/delete operations in fast, mobile-safe writeBatches
+    // Business ops use tiny 10-op chunks (commit < 1s); activity log deletes use 35-op chunks
     const chunks: PendingWriteOp[][] = [];
     let curChunk: PendingWriteOp[] = [];
     let curChunkBytes = 0;
 
     for (const op of batchableOps) {
       const estBytes = op.op === 'delete' ? 200 : estimateJsonByteSize(op.data || {});
-      if (curChunk.length >= 200 || (curChunk.length > 0 && curChunkBytes + estBytes > 3_500_000)) {
+      const isActivityOp = getPendingOpPriority(op.path) >= 90;
+      const chunkMaxOps = isActivityOp ? 35 : 10;
+      if (curChunk.length >= chunkMaxOps || (curChunk.length > 0 && curChunkBytes + estBytes > 600_000)) {
         chunks.push(curChunk);
         curChunk = [];
         curChunkBytes = 0;
@@ -1478,8 +1499,12 @@ export async function processPendingWritesQueue(
       chunks.push(curChunk);
     }
 
+    let consecutiveNetworkTimeouts = 0;
     for (const chunk of chunks) {
       if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        break;
+      }
+      if (consecutiveNetworkTimeouts >= 2) {
         break;
       }
       try {
@@ -1498,30 +1523,38 @@ export async function processPendingWritesQueue(
             }
           }
         }
-        await awaitWriteWithQuotaAndTimeout(batch.commit(), 25000);
+        await awaitWriteWithQuotaAndTimeout(batch.commit(), 20000);
         await deletePendingOpsBatchFromIDB(chunk.map(o => o.id));
         recordCloudWrite(chunk.length);
         processed += chunk.length;
+        consecutiveNetworkTimeouts = 0;
       } catch (batchErr) {
         if (isQuotaError(batchErr)) {
           setQuotaExceededFlag(true, batchErr, 'write');
           break;
         }
-        // Isolate if 1 bad op broke a multi-op batch so healthy ops still commit immediately
+        // Isolate if 1 bad op broke a multi-op batch, but abort quickly if network itself is timing out
         if (chunk.length > 1) {
           const failedUpdates: PendingWriteOp[] = [];
           for (const op of chunk) {
             if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
               break;
             }
+            if (consecutiveNetworkTimeouts >= 2) {
+              break;
+            }
             try {
               await commitSingleOpDirect(op);
+              consecutiveNetworkTimeouts = 0;
             } catch (singleErr) {
               failed++;
               const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr);
               if (isQuotaError(singleErr)) {
                 setQuotaExceededFlag(true, singleErr, 'write');
                 break;
+              }
+              if (errMsg.toLowerCase().includes('timed out')) {
+                consecutiveNetworkTimeouts++;
               }
               failedUpdates.push({
                 ...op,
@@ -1538,6 +1571,9 @@ export async function processPendingWritesQueue(
           failed++;
           const op = chunk[0];
           const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+          if (errMsg.toLowerCase().includes('timed out')) {
+            consecutiveNetworkTimeouts++;
+          }
           await updatePendingOpsBatchInIDB([
             {
               ...op,
@@ -2588,34 +2624,35 @@ export function subscribeToStoreFullData(
 
                 if (!snapshot.metadata.fromCache && (typeof navigator === 'undefined' || navigator.onLine) && !getQuotaExceededFlag()) {
                   const nowMs = Date.now();
-                  if (nowMs - lastBaselineTouchMs > 60_000) {
+                  if (nowMs - lastBaselineTouchMs > 30_000) {
                     lastBaselineTouchMs = nowMs;
-                    // Keep a 2-minute lag buffer so delayed uploads from other devices are never skipped
-                    setStoreSyncBaselineIso(storeId, new Date(Math.max(0, nowMs - 2 * 60 * 1000)).toISOString());
+                    // Keep a 30s lag buffer (+ 2m overlap = 2.5m window) so reloads/logins never re-read old photos
+                    setStoreSyncBaselineIso(storeId, new Date(Math.max(0, nowMs - 30_000)).toISOString());
                   }
                 }
 
                 const upserts: Array<{ docId: string; item: Record<string, unknown> }> = [];
                 const removals: string[] = [];
-                let serverReadsCount = 0;
+                let serverReadUnits = 0;
 
                 snapshot.docChanges().forEach((change) => {
                   if (change.doc.metadata.hasPendingWrites) return;
+                  const docData = change.doc.data() as Record<string, unknown>;
                   if (!change.doc.metadata.fromCache && (change.type === 'added' || change.type === 'modified')) {
-                    serverReadsCount++;
+                    serverReadUnits += estimateReadUnits(docData);
                   }
                   if (change.type === 'added' || change.type === 'modified') {
                     upserts.push({
                       docId: change.doc.id,
-                      item: change.doc.data() as Record<string, unknown>,
+                      item: docData,
                     });
                   } else if (change.type === 'removed') {
                     removals.push(change.doc.id);
                   }
                 });
 
-                if (serverReadsCount > 0) {
-                  recordCloudRead(serverReadsCount);
+                if (serverReadUnits > 0) {
+                  recordCloudRead(serverReadUnits);
                 }
 
                 if (upserts.length > 0 || removals.length > 0) {
@@ -2943,6 +2980,7 @@ export async function loadAppDataFromFirestoreWithMeta(
     forceFullSync?: boolean;
     skipSubcollectionsIfRecentMs?: number;
     catchUpSinceIso?: string;
+    lightCatchUpSinceIso?: string;
   }
 ): Promise<CloudLoadResult> {
   if (getQuotaExceededFlag()) return { data: null, fromServer: false, isFullSnapshot: false };
@@ -2950,7 +2988,13 @@ export async function loadAppDataFromFirestoreWithMeta(
 
   // Deduplicate concurrent cloud loads for the same store so listeners/callers don't double-read
   const existingInFlight = inFlightCloudSyncByStore.get(storeId) as Promise<CloudLoadResult> | undefined;
-  if (existingInFlight && !options?.forceFullSync && !options?.forceServer && !options?.catchUpSinceIso) {
+  if (
+    existingInFlight &&
+    !options?.forceFullSync &&
+    !options?.forceServer &&
+    !options?.catchUpSinceIso &&
+    !options?.lightCatchUpSinceIso
+  ) {
     return existingInFlight;
   }
 
@@ -3036,6 +3080,7 @@ export async function loadAppDataFromFirestoreWithMeta(
     if (
       !options?.forceFullSync &&
       !options?.catchUpSinceIso &&
+      !options?.lightCatchUpSinceIso &&
       options?.skipSubcollectionsIfRecentMs &&
       baselineIso &&
       baselineAgeMs >= 0 &&
@@ -3056,6 +3101,15 @@ export async function loadAppDataFromFirestoreWithMeta(
           : baseCursor;
     } else if (options?.catchUpSinceIso && !baseCursor) {
       deltaCursor = null; // no baseline yet: do full snapshot once
+    }
+
+    // Light cursor applies ONLY to text-heavy collections (sales, returns, expenses, closings, ledger, imei, adjustments, activities)
+    // while photo-heavy collections (inventory, khata, supplierPurchases) stay strictly on deltaCursor to protect daily Read Units
+    let lightCursor = deltaCursor;
+    if (options?.lightCatchUpSinceIso && lightCursor) {
+      if (parseTimeMs(options.lightCatchUpSinceIso) < parseTimeMs(lightCursor)) {
+        lightCursor = options.lightCatchUpSinceIso;
+      }
     }
     const isFullSnapshot = !deltaCursor;
 
@@ -3078,15 +3132,20 @@ export async function loadAppDataFromFirestoreWithMeta(
       }
     };
 
-    const subQuery = (subCol: string) => {
+    const heavySubQuery = (subCol: string) => {
       const colRef = collection(db, STORES_COLLECTION, storeId, subCol);
       return deltaCursor ? query(colRef, where('updatedAt', '>=', deltaCursor)) : colRef;
     };
 
-    const activitiesQuery = deltaCursor
+    const lightSubQuery = (subCol: string) => {
+      const colRef = collection(db, STORES_COLLECTION, storeId, subCol);
+      return lightCursor ? query(colRef, where('updatedAt', '>=', lightCursor)) : colRef;
+    };
+
+    const activitiesQuery = lightCursor
       ? query(
           collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES),
-          where('updatedAt', '>=', deltaCursor)
+          where('updatedAt', '>=', lightCursor)
         )
       : query(
           collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES),
@@ -3108,22 +3167,22 @@ export async function loadAppDataFromFirestoreWithMeta(
       ledgerSnap,
       imeiSnap,
     ] = await Promise.all([
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.SALES)),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.INVENTORY)),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.KHATA)),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.EXPENSES)),
+      fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.SALES)),
+      fetchSubSnap(heavySubQuery(SUB_COLLECTIONS.INVENTORY)),
+      fetchSubSnap(heavySubQuery(SUB_COLLECTIONS.KHATA)),
+      fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.EXPENSES)),
       fetchSubSnap(activitiesQuery).catch(() =>
         fetchSubSnap(collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES), true)
       ),
       isFullSnapshot
         ? fetchSubSnap(collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.USERS), true)
         : Promise.resolve(null),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.PURCHASES), true),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.DAILY_CLOSINGS), true),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.SALES_RETURNS), true),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.STOCK_ADJUSTMENTS), true),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.PURCHASES_LEDGER), true),
-      fetchSubSnap(subQuery(SUB_COLLECTIONS.IMEI_RECORDS), true),
+      fetchSubSnap(heavySubQuery(SUB_COLLECTIONS.PURCHASES), true),
+      fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.DAILY_CLOSINGS), true),
+      fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.SALES_RETURNS), true),
+      fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.STOCK_ADJUSTMENTS), true),
+      fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.PURCHASES_LEDGER), true),
+      fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.IMEI_RECORDS), true),
     ]);
 
     let anySubFromServer = false;
@@ -3136,19 +3195,19 @@ export async function loadAppDataFromFirestoreWithMeta(
       const tombstones = normalizedDeleted[key] || [];
       const arr: T[] = [];
       if (snap && typeof snap.forEach === 'function') {
-        let count = 0;
+        let readUnits = 0;
         const snapFromServer = snap.metadata ? !snap.metadata.fromCache : false;
         if (snapFromServer) anySubFromServer = true;
         snap.forEach((docSnap: any) => {
-          count++;
           const item = docSnap.data() as T;
+          readUnits += estimateReadUnits(item);
           const id = idFn(item) || docSnap.id;
           if (!isItemTombstoned(id, timeFn(item), tombstones)) {
             arr.push(item);
           }
         });
-        if (snapFromServer && (count > 0 || fromServer)) {
-          recordCloudRead(Math.max(1, count));
+        if (snapFromServer && (readUnits > 0 || fromServer)) {
+          recordCloudRead(Math.max(1, readUnits));
         }
       }
       return arr;
@@ -4720,6 +4779,7 @@ export async function migrateAndInitializeData(
     skipCloudIfBaselineExists?: boolean;
     skipSubcollectionsIfRecentMs?: number;
     catchUpSinceIso?: string;
+    lightCatchUpSinceIso?: string;
   }
 ): Promise<void> {
   const storeId = targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID;
@@ -4773,7 +4833,12 @@ export async function migrateAndInitializeData(
 
     // When a sync baseline already exists on startup, real-time delta listeners handle incremental syncs
     // unless a catch-up window or manual refresh was requested
-    if (options?.skipCloudIfBaselineExists && !options?.catchUpSinceIso && getStoreSyncBaselineIso(storeId)) {
+    if (
+      options?.skipCloudIfBaselineExists &&
+      !options?.catchUpSinceIso &&
+      !options?.lightCatchUpSinceIso &&
+      getStoreSyncBaselineIso(storeId)
+    ) {
       onDataLoaded(currentBestData);
       return;
     }
@@ -4785,6 +4850,7 @@ export async function migrateAndInitializeData(
       forceFullSync: options?.forceFullSync,
       skipSubcollectionsIfRecentMs: options?.skipSubcollectionsIfRecentMs,
       catchUpSinceIso: options?.catchUpSinceIso,
+      lightCatchUpSinceIso: options?.lightCatchUpSinceIso,
     });
     inFlightCloudSyncByStore.set(storeId, loadPromise);
     let remoteRes: CloudLoadResult;

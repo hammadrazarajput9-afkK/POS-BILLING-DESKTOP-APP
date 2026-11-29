@@ -1,8 +1,7 @@
 import { initializeApp, getApps, getApp, FirebaseApp, setLogLevel, onLog } from 'firebase/app';
 import {
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
   Firestore,
   doc,
   getDocFromServer,
@@ -22,17 +21,43 @@ export { firebaseConfig };
 // Initialize Firebase App instance singleton
 export const app: FirebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Initialize Cloud Firestore with multi-tab persistent offline cache
+// Initialize Cloud Firestore with memory cache + forced long polling:
+// Our app persists 100% of store data & pending write queues in FMZ_POS_LOCAL_DATABASE (IndexedDB),
+// so memoryLocalCache eliminates stale SDK write-queue deadlocks & 130+ MB duplicate browser storage.
 export const db: Firestore = initializeFirestore(
   app,
   {
-    localCache: persistentLocalCache({
-      tabManager: persistentMultipleTabManager(),
-    }),
-    experimentalAutoDetectLongPolling: true,
+    localCache: memoryLocalCache(),
+    experimentalForceLongPolling: true,
   },
   (firebaseConfig as any).firestoreDatabaseId
 );
+
+// One-time safe cleanup of legacy Firestore SDK IndexedDB caches (never touches FMZ_POS_LOCAL_DATABASE)
+async function clearLegacyFirestoreIndexedDB(): Promise<void> {
+  try {
+    if (typeof window === 'undefined' || !window.indexedDB) return;
+    const cleanedKey = 'MOBILE_POS_FIRESTORE_MEMCACHE_CLEANED_V1';
+    if (localStorage.getItem(cleanedKey) === '1') return;
+    if (typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases();
+      for (const info of dbs) {
+        if (info.name && info.name.startsWith('firestore/')) {
+          await new Promise<void>((resolve) => {
+            const req = indexedDB.deleteDatabase(info.name!);
+            req.onsuccess = () => resolve();
+            req.onerror = () => resolve();
+            req.onblocked = () => resolve();
+          });
+        }
+      }
+    }
+    localStorage.setItem(cleanedKey, '1');
+  } catch {
+    // ignore cleanup errors
+  }
+}
+clearLegacyFirestoreIndexedDB().catch(() => {});
 
 // Initialize Firebase Auth instance
 export const auth: Auth = getAuth(app);

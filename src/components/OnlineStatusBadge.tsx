@@ -433,7 +433,7 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
                 </div>
 
                 <p className="text-[10px] text-slate-500 leading-snug">
-                  Free quota resets in <strong>{formatTimeUntilQuotaReset()}</strong>. Note: Counts above only track <strong>document reads on this device</strong>, while Firebase&apos;s 50,000 daily Read Unit limit is shared across all devices/tabs and counts <strong>4 KB per unit</strong> (so documents with saved photos use ~15–25 Read Units each).
+                  Free quota resets in <strong>{formatTimeUntilQuotaReset()}</strong>. Estimated Read Units above track this device only (4 KB = 1 unit, so photo docs use ~15–35 units); Firebase&apos;s 50,000/day limit is shared across all devices/tabs.
                 </p>
               </div>
 
