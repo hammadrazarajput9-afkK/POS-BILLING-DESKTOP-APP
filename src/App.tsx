@@ -411,7 +411,7 @@ function AppContent() {
   const currentUserId = data.currentUser?.id;
   const currentUserRole = data.currentUser?.role;
 
-  // Role-based session timeout enforcement: Admin = 1 hour, Salesman = 1 day (24 hours)
+  // Role-based session timeout enforcement: Admin = 6 hours, Salesman = 1 day (24 hours)
   useEffect(() => {
     if (!currentUserId) return;
 
@@ -430,7 +430,7 @@ function AppContent() {
         };
       });
       if (showNotice) {
-        const limitLabel = currentUserRole === 'salesman' ? '1 day (24h)' : '1 hour';
+        const limitLabel = currentUserRole === 'salesman' ? '1 day (24h)' : '6 hours';
         const roleLabel = currentUserRole === 'salesman' ? 'Salesman' : 'Admin';
         showToast(`${roleLabel} session expired (${limitLabel} limit). Please sign in again.`, 'warning');
       }

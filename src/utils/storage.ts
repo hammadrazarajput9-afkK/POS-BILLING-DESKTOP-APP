@@ -156,7 +156,7 @@ function getDeltaCursorIso(storeId: string): string | null {
 
 export const SESSION_STORAGE_KEY = 'MOBILE_POS_ACTIVE_USER_SESSION';
 export const TAB_SESSION_STORAGE_KEY = 'MOBILE_POS_TAB_USER_SESSION';
-export const ADMIN_SESSION_DURATION_MS = 60 * 60 * 1000; // 1 hour
+export const ADMIN_SESSION_DURATION_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const SALESMAN_SESSION_DURATION_MS = 24 * 60 * 60 * 1000; // 1 day (24 hours)
 
 export interface StoredSessionRecord {
@@ -223,11 +223,21 @@ export function getSavedSessionRecord(): StoredSessionRecord | null {
       typeof parsed.expiresAt === 'number' &&
       Number.isFinite(parsed.expiresAt)
     ) {
-      if (Date.now() >= parsed.expiresAt) {
+      const role: UserRole =
+        parsed.role === 'salesman' || parsed.user?.role === 'salesman' ? 'salesman' : 'admin';
+      const effectiveExpiresAt =
+        typeof parsed.issuedAt === 'number' && Number.isFinite(parsed.issuedAt)
+          ? parsed.issuedAt + getSessionDurationMsForRole(role)
+          : parsed.expiresAt;
+      if (Date.now() >= effectiveExpiresAt) {
         clearCurrentSession();
         return null;
       }
-      return parsed as StoredSessionRecord;
+      return {
+        ...(parsed as StoredSessionRecord),
+        role,
+        expiresAt: effectiveExpiresAt,
+      };
     }
     // Legacy unstamped session records are cleared so role-based timeout is enforced strictly
     clearCurrentSession();
