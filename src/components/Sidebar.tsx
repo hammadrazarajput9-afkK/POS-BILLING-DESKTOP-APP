@@ -97,7 +97,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Sidebar Panel */}
       <aside
-        className={`fixed lg:static top-0 left-0 bottom-0 z-40 ios-liquid-sidebar flex flex-col overflow-y-auto transition-all duration-300 ease-in-out shrink-0 ${
+        className={`fixed lg:static top-0 left-0 bottom-0 z-40 ios-liquid-sidebar flex flex-col overflow-y-auto transition-[transform,opacity] duration-250 ease-out shrink-0 ${
           isOpen
             ? 'w-64 translate-x-0 opacity-100 shadow-xl lg:shadow-none'
             : 'w-0 -translate-x-full lg:-translate-x-full opacity-0 pointer-events-none overflow-hidden border-none'

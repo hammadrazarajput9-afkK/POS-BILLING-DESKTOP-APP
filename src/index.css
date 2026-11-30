@@ -10,11 +10,12 @@
 
 @layer base {
   html, body, #root {
-    height: 100dvh;
+    height: 100%;
     width: 100%;
     margin: 0;
     padding: 0;
     overflow: hidden;
+    overscroll-behavior: none;
   }
 
   html {
@@ -58,15 +59,17 @@
   /* Fullscreen Edge-to-Edge Mobile Display (Mobile viewport only) */
   @media (max-width: 767px) {
     html {
-      height: 100dvh !important;
-      min-height: 100dvh !important;
+      height: 100% !important;
+      min-height: 100% !important;
       background-color: var(--theme-card-bg, #ffffff);
+      overscroll-behavior: none !important;
     }
 
     body, #root {
-      height: 100dvh !important;
-      min-height: 100dvh !important;
+      height: 100% !important;
+      min-height: 100% !important;
       background-color: var(--theme-app-bg, #f8fafc);
+      overscroll-behavior: none !important;
     }
 
     body {
@@ -76,9 +79,10 @@
     }
 
     .app-root-container {
-      height: 100dvh !important;
-      min-height: 100dvh !important;
+      height: 100% !important;
+      min-height: 100% !important;
       padding: 0;
+      overscroll-behavior: none;
     }
   }
 
@@ -1073,10 +1077,12 @@ body,
 
 @keyframes tabEnter {
   from {
-    opacity: 0;
+    opacity: 0.92;
+    transform: translate3d(0, 4px, 0);
   }
   to {
     opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -1101,19 +1107,22 @@ body,
 }
 
 .animate-tab-enter {
-  animation: tabEnter 0.14s ease-out;
+  animation: tabEnter 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
 }
 
 .animate-card-in {
-  animation: fadeInUp 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: fadeInUp 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.animate-stagger-1 { animation-delay: 15ms; }
-.animate-stagger-2 { animation-delay: 30ms; }
-.animate-stagger-3 { animation-delay: 45ms; }
-.animate-stagger-4 { animation-delay: 60ms; }
-.animate-stagger-5 { animation-delay: 75ms; }
-.animate-stagger-6 { animation-delay: 90ms; }
+.animate-stagger-1,
+.animate-stagger-2,
+.animate-stagger-3,
+.animate-stagger-4,
+.animate-stagger-5,
+.animate-stagger-6 {
+  animation-delay: 0ms;
+}
 
 .animate-ambient-glow {
   opacity: 0.75;
@@ -1409,17 +1418,17 @@ button:not(:disabled):active {
 
 @keyframes modalPopIn {
   0% {
-    opacity: 0;
-    transform: translateY(10px) scale(0.96);
+    opacity: 0.88;
+    transform: translate3d(0, 6px, 0) scale(0.985);
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 .animate-modal-pop {
-  animation: modalPopIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: modalPopIn 0.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
   will-change: transform, opacity;
 }
 
@@ -1525,12 +1534,12 @@ button:not(:disabled):active {
    ======================================================== */
 @keyframes liquidEnter {
   from {
-    opacity: 0;
-    transform: translate3d(0, 8px, 0) scale(0.98);
+    opacity: 0.94;
+    transform: translate3d(0, 4px, 0);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -1541,7 +1550,7 @@ button:not(:disabled):active {
 }
 
 .animate-liquid-in {
-  animation: liquidEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: liquidEnter 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 /* Global Ambient Mesh Background (Zero-cost GPU radial gradient canvas) */
@@ -1551,6 +1560,9 @@ button:not(:disabled):active {
   pointer-events: none;
   overflow: hidden;
   z-index: 0;
+  transform: translateZ(0);
+  backface-visibility: hidden;
+  contain: strict;
   background: radial-gradient(
       110% 80% at 8% 0%,
       rgba(56, 189, 248, 0.16) 0%,
@@ -1631,15 +1643,32 @@ button:not(:disabled):active {
 .ios-liquid-header {
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.86) 0%,
-    rgba(248, 250, 252, 0.78) 100%
+    rgba(255, 255, 255, 0.9) 0%,
+    rgba(248, 250, 252, 0.84) 100%
   ) !important;
-  backdrop-filter: blur(12px) saturate(155%);
-  -webkit-backdrop-filter: blur(12px) saturate(155%);
+  backdrop-filter: blur(10px) saturate(145%);
+  -webkit-backdrop-filter: blur(10px) saturate(145%);
   border-bottom: 1px solid rgba(255, 255, 255, 0.85) !important;
   box-shadow:
     0 6px 20px -10px rgba(15, 23, 42, 0.09),
     inset 0 -1px 0 rgba(148, 163, 184, 0.14);
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+
+@media (max-width: 1023px) {
+  .ios-liquid-glass {
+    background: linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.92) 0%,
+      rgba(248, 250, 252, 0.82) 55%,
+      rgba(241, 245, 249, 0.88) 100%
+    );
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    transform: translateZ(0);
+    backface-visibility: hidden;
+  }
 }
 
 /* Frosted Left Navigation Sidebar */

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import {
   AppData,
   ShopSettings,
@@ -376,6 +376,13 @@ function AppContent() {
     });
   }, [getRootTab]);
 
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (mainScrollRef.current && mainScrollRef.current.scrollTop !== 0) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+  }, [activeTab]);
+
   const navGuardRef = useRef({
     activeTab,
     isMenuOpen,
@@ -501,11 +508,16 @@ function AppContent() {
     }
 
     const pushGuardSentinel = () => {
-      try {
-        window.history.pushState({ posGuard: true }, '');
-      } catch {
-        // Ignore
-      }
+      window.requestAnimationFrame(() => {
+        if (allowNativeExitRef.current) return;
+        try {
+          if (!window.history.state?.posGuard) {
+            window.history.pushState({ posGuard: true }, '');
+          }
+        } catch {
+          // Ignore
+        }
+      });
     };
 
     const handlePopState = () => {
@@ -749,7 +761,12 @@ function AppContent() {
       document.documentElement.classList.toggle('ios-standalone', isStandalone);
     };
 
-    const syncIOSViewport = () => {
+    let lastHeight = Math.round(window.innerHeight || 0);
+    let rafViewportId: number | null = null;
+
+    const applyIOSViewport = () => {
+      rafViewportId = null;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       syncStandaloneClass();
       const active = document.activeElement as HTMLElement | null;
       const isTyping =
@@ -759,41 +776,48 @@ function AppContent() {
           active.tagName === 'SELECT' ||
           active.isContentEditable);
 
-      if (!isTyping && window.innerHeight > 0) {
-        document.documentElement.style.setProperty('--ios-app-height', `${Math.round(window.innerHeight)}px`);
+      const nextH = Math.round(window.innerHeight || 0);
+      if (!isTyping && nextH > 0 && Math.abs(nextH - lastHeight) >= 60) {
+        lastHeight = nextH;
+        document.documentElement.style.setProperty('--ios-app-height', `${nextH}px`);
       }
 
-      if (!isTyping && (window.scrollY !== 0 || window.scrollX !== 0)) {
+      if (!isTyping && (window.scrollY > 2 || window.scrollX > 2)) {
         window.scrollTo(0, 0);
       }
     };
 
-    const handleFocusOut = () => {
-      window.setTimeout(syncIOSViewport, 60);
+    const syncIOSViewport = () => {
+      if (rafViewportId !== null) return;
+      rafViewportId = window.requestAnimationFrame(applyIOSViewport);
     };
 
-    syncIOSViewport();
-    const t1 = window.setTimeout(syncIOSViewport, 50);
-    const t2 = window.setTimeout(syncIOSViewport, 250);
-    const t3 = window.setTimeout(syncIOSViewport, 600);
+    const handleFocusOut = () => {
+      window.setTimeout(syncIOSViewport, 80);
+    };
+
+    syncStandaloneClass();
+    if (lastHeight > 0) {
+      document.documentElement.style.setProperty('--ios-app-height', `${lastHeight}px`);
+    }
+    const t1 = window.setTimeout(syncIOSViewport, 60);
+    const t2 = window.setTimeout(syncIOSViewport, 300);
 
     const vv = window.visualViewport;
-    window.addEventListener('resize', syncIOSViewport);
+    window.addEventListener('resize', syncIOSViewport, { passive: true });
     vv?.addEventListener('resize', syncIOSViewport);
-    window.addEventListener('orientationchange', syncIOSViewport);
-    window.addEventListener('pageshow', syncIOSViewport);
-    document.addEventListener('visibilitychange', syncIOSViewport);
-    window.addEventListener('focusout', handleFocusOut);
+    window.addEventListener('orientationchange', syncIOSViewport, { passive: true });
+    window.addEventListener('focusout', handleFocusOut, { passive: true });
 
     return () => {
+      if (rafViewportId !== null) {
+        window.cancelAnimationFrame(rafViewportId);
+      }
       window.clearTimeout(t1);
       window.clearTimeout(t2);
-      window.clearTimeout(t3);
       window.removeEventListener('resize', syncIOSViewport);
       vv?.removeEventListener('resize', syncIOSViewport);
       window.removeEventListener('orientationchange', syncIOSViewport);
-      window.removeEventListener('pageshow', syncIOSViewport);
-      document.removeEventListener('visibilitychange', syncIOSViewport);
       window.removeEventListener('focusout', handleFocusOut);
     };
   }, []);
@@ -821,6 +845,7 @@ function AppContent() {
   }, [data]);
 
   useEffect(() => {
+    let resumeFlushTimer: ReturnType<typeof setTimeout> | null = null;
     const flushPendingSave = () => {
       if (pendingLocalSaveRef.current) {
         clearTimeout(pendingLocalSaveRef.current);
@@ -830,14 +855,23 @@ function AppContent() {
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
+        if (resumeFlushTimer) {
+          clearTimeout(resumeFlushTimer);
+          resumeFlushTimer = null;
+        }
         flushPendingSave();
       } else if (document.visibilityState === 'visible') {
-        processPendingWritesQueue().catch(() => {});
+        if (resumeFlushTimer) clearTimeout(resumeFlushTimer);
+        resumeFlushTimer = setTimeout(() => {
+          resumeFlushTimer = null;
+          processPendingWritesQueue().catch(() => {});
+        }, 450);
       }
     };
     window.addEventListener('beforeunload', flushPendingSave);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
+      if (resumeFlushTimer) clearTimeout(resumeFlushTimer);
       window.removeEventListener('beforeunload', flushPendingSave);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
@@ -2660,7 +2694,7 @@ function AppContent() {
   }
 
   return (
-    <div className="relative flex h-[100dvh] w-full overflow-hidden bg-slate-50 text-slate-800 app-root-container">
+    <div className="relative flex h-full w-full overflow-hidden bg-slate-50 text-slate-800 app-root-container">
       {/* Global iOS Fluid Liquid Ambient Canvas (Zero-cost radial gradient glow, no GPU blur lag) */}
       <div className="ios-liquid-canvas print:hidden" aria-hidden="true">
         <div
@@ -2730,8 +2764,9 @@ function AppContent() {
           permissions={effectivePermissions}
         />
 
-        {/* Scrollable Tab Content - Optimized with Conditional Rendering (Unmounts Inactive Tabs) */}
+        {/* Scrollable Tab Content - Keeps Mobile Home Launcher cached for instant smooth back */}
         <main
+          ref={mainScrollRef}
           className={`flex-1 ${
             activeTab === 'home'
               ? 'overflow-hidden p-2.5 pb-[calc(0.65rem+env(safe-area-inset-bottom,0px))] lg:hidden flex flex-col'
@@ -2749,7 +2784,7 @@ function AppContent() {
                 : 'max-w-7xl mx-auto'
             }
           >
-            {activeTab === 'home' && (
+            <div className={activeTab === 'home' ? 'w-full h-full flex-1 min-h-0 flex flex-col overflow-hidden lg:hidden' : 'hidden'}>
               <MobileHomeLauncher
                 currentRole={data.currentRole || 'admin'}
                 permissions={effectivePermissions}
@@ -2784,7 +2819,7 @@ function AppContent() {
                 }
                 onOpenUsedMobiles={() => setUsedMobilesModalOpen(true)}
               />
-            )}
+            </div>
 
             {activeTab === 'dashboard' && effectivePermissions.canViewDashboard && (
               <DashboardTab

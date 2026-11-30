@@ -181,7 +181,7 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
     <div className="relative h-full w-full flex flex-col justify-between gap-2.5 overflow-y-auto select-none px-1.5 py-2 pb-20">
 
       {/* Section 1: Quick Actions (Sale, Party, Khata, Daily Closing) */}
-      <div className="relative z-10 space-y-1.5 shrink-0 animate-liquid-in">
+      <div className="relative z-10 space-y-1.5 shrink-0">
         <div className="flex items-center justify-between px-1.5">
           <span className="text-[11px] font-extrabold tracking-wider uppercase text-slate-500/90 dark:text-neutral-400">
             Quick Actions
@@ -288,7 +288,7 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
 
       {/* Used Mobile Box (Opens full screen inventory view of used mobiles + Add shortcut) */}
       {effectivePerms.canViewInventory && (
-        <div className="relative z-10 space-y-1.5 shrink-0 animate-liquid-in animate-stagger-2">
+        <div className="relative z-10 space-y-1.5 shrink-0">
           <div className="flex items-center justify-between px-1.5">
             <span className="text-[11px] font-extrabold tracking-wider uppercase text-slate-500/90 dark:text-neutral-400">
               Used Devices Hub
@@ -344,15 +344,14 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
-          {secondaryBoxes.map((box, idx) => {
+          {secondaryBoxes.map((box) => {
             const Icon = box.icon;
-            const staggerClass = `animate-stagger-${Math.min(6, (idx % 6) + 1)}`;
             return (
               <button
                 key={box.id}
                 type="button"
                 onClick={box.action}
-                className={`animate-liquid-in ${staggerClass} ios-liquid-glass relative rounded-[22px] px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer h-[60px] overflow-hidden`}
+                className="ios-liquid-glass relative rounded-[22px] px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer h-[60px] overflow-hidden"
               >
                 <div className={`absolute inset-0 bg-gradient-to-br ${box.glowTint} pointer-events-none`} />
                 <div
@@ -379,7 +378,7 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
         <button
           type="button"
           onClick={() => onSelectTab('dashboard')}
-          className="animate-liquid-in animate-stagger-5 ios-liquid-hero ios-liquid-sheen-layer relative z-10 overflow-hidden rounded-[22px] bg-gradient-to-r from-slate-900/88 via-neutral-900/84 to-emerald-950/90 px-3.5 py-2.5 text-white flex items-center justify-between gap-2.5 shrink-0 cursor-pointer h-[60px]"
+          className="ios-liquid-hero ios-liquid-sheen-layer relative z-10 overflow-hidden rounded-[22px] bg-gradient-to-r from-slate-900/88 via-neutral-900/84 to-emerald-950/90 px-3.5 py-2.5 text-white flex items-center justify-between gap-2.5 shrink-0 cursor-pointer h-[60px]"
         >
           <div className="flex items-center gap-3 min-w-0 relative z-10">
             <div className="w-9 h-9 rounded-[14px] bg-emerald-400/22 border border-emerald-300/35 flex items-center justify-center shrink-0 shadow-inner">

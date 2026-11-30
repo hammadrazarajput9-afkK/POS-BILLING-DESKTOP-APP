@@ -246,38 +246,13 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     };
   }, [isMobileCartOpen]);
 
-  // Intercept hardware Back to close topmost POS modal/drawer before tab navigation
+  // Intercept hardware Back to close topmost POS modal/drawer before tab navigation (bound once via ref)
+  const hardwareBackHandlerRef = React.useRef<(e: Event) => void>(() => {});
   React.useEffect(() => {
-    const handleHardwareBack = (e: Event) => {
-      if (unadjustedPriceAlert) {
-        e.preventDefault();
-        setUnadjustedPriceAlert(null);
-        return;
-      }
-      if (shareModalSale || isCameraScannerOpen) return;
-      if (variantPickerItem) {
-        e.preventDefault();
-        setVariantPickerItem(null);
-      } else if (selectedProductDetails) {
-        e.preventDefault();
-        setSelectedProductDetails(null);
-      } else if (editModalSale) {
-        e.preventDefault();
-        setEditModalSale(null);
-      } else if (deleteModalSale) {
-        e.preventDefault();
-        setDeleteModalSale(null);
-      } else if (isMobileCartOpen) {
-        e.preventDefault();
-        setIsMobileCartOpen(false);
-      } else if (posSubTab === 'history') {
-        e.preventDefault();
-        setPosSubTab('billing');
-      }
-    };
-    window.addEventListener('pos-hardware-back', handleHardwareBack);
-    return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
-  });
+    const listener = (e: Event) => hardwareBackHandlerRef.current(e);
+    window.addEventListener('pos-hardware-back', listener);
+    return () => window.removeEventListener('pos-hardware-back', listener);
+  }, []);
 
   // Sub-tab Navigation and Invoice History range filters
   const [posSubTab, setPosSubTab] = useState<'billing' | 'history'>('billing');
@@ -398,6 +373,34 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   const [quickCustName, setQuickCustName] = useState('');
   const [quickCustPhone, setQuickCustPhone] = useState('');
   const [quickNotes, setQuickNotes] = useState('');
+
+  hardwareBackHandlerRef.current = (e: Event) => {
+    if (unadjustedPriceAlert) {
+      e.preventDefault();
+      setUnadjustedPriceAlert(null);
+      return;
+    }
+    if (shareModalSale || isCameraScannerOpen) return;
+    if (variantPickerItem) {
+      e.preventDefault();
+      setVariantPickerItem(null);
+    } else if (selectedProductDetails) {
+      e.preventDefault();
+      setSelectedProductDetails(null);
+    } else if (editModalSale) {
+      e.preventDefault();
+      setEditModalSale(null);
+    } else if (deleteModalSale) {
+      e.preventDefault();
+      setDeleteModalSale(null);
+    } else if (isMobileCartOpen) {
+      e.preventDefault();
+      setIsMobileCartOpen(false);
+    } else if (posSubTab === 'history') {
+      e.preventDefault();
+      setPosSubTab('billing');
+    }
+  };
 
   // Handle external saleToEdit (e.g. from Reports tab or Receipt modal)
   React.useEffect(() => {
