@@ -109,11 +109,33 @@ export interface InwardDraftItem {
   costPrice: number | '';
   salePrice: number | '';
   wholesalePrice?: number | '';
+  autoCostPrice?: boolean;
+  autoWholesalePrice?: boolean;
+  autoSalePrice?: boolean;
   imei: string;
   imeis: string[];
   barcode: string;
   note?: string;
 }
+
+const normInwardSpec = (val?: string): string =>
+  (val || '').trim().toLowerCase().replace(/\s+/g, '');
+
+const normInwardModel = (val?: string): string =>
+  (val || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+const doInwardRowsShareVariant = (a: InwardDraftItem, b: InwardDraftItem): boolean => {
+  if (!isAndroidCategory(a.category) || !isAndroidCategory(b.category)) return false;
+  const aRam = normInwardSpec(a.ram);
+  const bRam = normInwardSpec(b.ram);
+  const aSto = normInwardSpec(a.storage);
+  const bSto = normInwardSpec(b.storage);
+  if (!aRam || !aSto || aRam !== bRam || aSto !== bSto) return false;
+  const aName = normInwardModel(a.name);
+  const bName = normInwardModel(b.name);
+  if (aName && bName) return aName === bName;
+  return true;
+};
 
 const DRAFT_KEY = 'mobilepos_purchase_draft_v2';
 
@@ -390,14 +412,15 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
   const handleSelectProductFromInventory = (inv: InventoryItem) => {
     const resolvedCategory = resolveItemCategory(inv.category);
-    setItems(prev => [
-      ...prev,
-      {
+    const defaultRam = isAndroidCategory(resolvedCategory) ? (inv.ram || inv.variants?.[0]?.ram || '') : '';
+    const defaultStorage = isAndroidCategory(resolvedCategory) ? (inv.storage || inv.variants?.[0]?.storage || '') : '';
+    setItems(prev => {
+      const candidate: InwardDraftItem = {
         name: inv.name,
         category: resolvedCategory,
         qty: '',
-        ram: '',
-        storage: '',
+        ram: defaultRam,
+        storage: defaultStorage,
         color: '',
         costPrice: '',
         salePrice: '',
@@ -406,8 +429,26 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         imeis: [],
         barcode: '',
         note: '',
-      },
-    ]);
+      };
+      const match = isAndroidCategory(resolvedCategory) && defaultRam && defaultStorage
+        ? prev.find(o => doInwardRowsShareVariant(candidate, o))
+        : undefined;
+      if (match) {
+        if (match.costPrice !== '' && match.costPrice !== undefined) {
+          candidate.costPrice = match.costPrice;
+          candidate.autoCostPrice = true;
+        }
+        if (match.wholesalePrice !== '' && match.wholesalePrice !== undefined) {
+          candidate.wholesalePrice = match.wholesalePrice;
+          candidate.autoWholesalePrice = true;
+        }
+        if (match.salePrice !== '' && match.salePrice !== undefined) {
+          candidate.salePrice = match.salePrice;
+          candidate.autoSalePrice = true;
+        }
+      }
+      return [...prev, candidate];
+    });
     showToast(`Selected "${inv.name}" (${resolvedCategory}) — enter new stock details`, 'success');
     setProductSearch('');
     setIsSearchOpen(false);
@@ -664,6 +705,17 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const handleDuplicateItemRow = (index: number) => {
     const source = items[index];
     if (!source) return;
+    const sameSpecAndroid =
+      isAndroidCategory(source.category) &&
+      Boolean(normInwardSpec(source.ram)) &&
+      Boolean(normInwardSpec(source.storage));
+    const carriedCost = sameSpecAndroid && source.costPrice !== '' && source.costPrice !== undefined ? source.costPrice : '';
+    const carriedWholesale =
+      sameSpecAndroid && source.wholesalePrice !== '' && source.wholesalePrice !== undefined
+        ? source.wholesalePrice
+        : '';
+    const carriedSale = sameSpecAndroid && source.salePrice !== '' && source.salePrice !== undefined ? source.salePrice : '';
+
     const nextRow: InwardDraftItem = {
       name: source.name,
       category: source.category,
@@ -671,9 +723,12 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       ram: source.ram || '',
       storage: source.storage || '',
       color: '',
-      costPrice: '',
-      wholesalePrice: '',
-      salePrice: '',
+      costPrice: carriedCost,
+      wholesalePrice: carriedWholesale,
+      salePrice: carriedSale,
+      autoCostPrice: carriedCost !== '',
+      autoWholesalePrice: carriedWholesale !== '',
+      autoSalePrice: carriedSale !== '',
       imei: '',
       imeis: [],
       barcode: source.barcode || '',
@@ -684,7 +739,12 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       copy.splice(index + 1, 0, nextRow);
       return copy;
     });
-    showToast('Row duplicated — enter prices & IMEIs for this variant', 'info');
+    showToast(
+      sameSpecAndroid && (carriedCost !== '' || carriedSale !== '' || carriedWholesale !== '')
+        ? `Row duplicated — ${source.ram}/${source.storage} prices auto-applied!`
+        : 'Row duplicated — enter prices & IMEIs for this variant',
+      'info'
+    );
   };
 
   const handleItemQtyChange = (index: number, rawVal: string) => {
@@ -961,7 +1021,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
   const handleItemChange = (index: number, field: string, value: any) => {
     setItems(prev => {
-      const updated = [...prev];
+      const updated = prev.map(item => ({ ...item }));
       const current = { ...updated[index], [field]: value };
 
       if (field === 'category') {
@@ -981,6 +1041,64 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           while (curImeis.length < targetCount) curImeis.push('');
           current.imeis = curImeis.slice(0, targetCount);
           current.imei = current.imeis.filter(Boolean).join(', ');
+        }
+      }
+
+      if (field === 'costPrice' || field === 'wholesalePrice' || field === 'salePrice') {
+        const autoFlagKey =
+          field === 'costPrice'
+            ? 'autoCostPrice'
+            : field === 'wholesalePrice'
+            ? 'autoWholesalePrice'
+            : 'autoSalePrice';
+        current[autoFlagKey] = false;
+
+        if (
+          isAndroidCategory(current.category) &&
+          normInwardSpec(current.ram) &&
+          normInwardSpec(current.storage)
+        ) {
+          for (let i = 0; i < updated.length; i++) {
+            if (i === index) continue;
+            const other = updated[i];
+            if (!doInwardRowsShareVariant(current, other)) continue;
+            const otherVal = other[field];
+            if (otherVal === '' || otherVal === undefined || other[autoFlagKey] === true) {
+              updated[i] = {
+                ...other,
+                [field]: value,
+                [autoFlagKey]: value !== '',
+              };
+            }
+          }
+        }
+      } else if (field === 'ram' || field === 'storage' || field === 'name' || field === 'category') {
+        if (
+          isAndroidCategory(current.category) &&
+          normInwardSpec(current.ram) &&
+          normInwardSpec(current.storage)
+        ) {
+          const pricePairs: Array<[
+            'costPrice' | 'wholesalePrice' | 'salePrice',
+            'autoCostPrice' | 'autoWholesalePrice' | 'autoSalePrice'
+          ]> = [
+            ['costPrice', 'autoCostPrice'],
+            ['wholesalePrice', 'autoWholesalePrice'],
+            ['salePrice', 'autoSalePrice'],
+          ];
+
+          for (const [priceKey, autoKey] of pricePairs) {
+            const matchWithPrice = updated.find((other, oIdx) => {
+              if (oIdx === index) return false;
+              if (!doInwardRowsShareVariant(current, other)) return false;
+              return other[priceKey] !== '' && other[priceKey] !== undefined;
+            });
+            const curVal = current[priceKey];
+            if (matchWithPrice && (curVal === '' || curVal === undefined || current[autoKey] === true)) {
+              current[priceKey] = matchWithPrice[priceKey] as any;
+              current[autoKey] = true;
+            }
+          }
         }
       }
 

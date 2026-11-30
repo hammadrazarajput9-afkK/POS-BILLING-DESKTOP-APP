@@ -65,6 +65,7 @@ import {
   recordImeisAvailable,
   diffChangedImeiRecords,
   isUsedCategory,
+  resolveUsedCategoryName,
   extractItemImeis,
 } from './utils/imeiManager';
 import { generateEntityId } from './utils/id';
@@ -2769,7 +2770,7 @@ function AppContent() {
                     return;
                   }
                   setEditStockItem(null);
-                  setStockInitialCategory('Used Android');
+                  setStockInitialCategory(resolveUsedCategoryName(data.categories || []));
                   setStockModalOpen(true);
                 }}
                 onEditStockItem={
@@ -2865,7 +2866,7 @@ function AppContent() {
                 onOpenUsedMobiles={() => setUsedMobilesModalOpen(true)}
                 onOpenAddUsedStock={() => {
                   setEditStockItem(null);
-                  setStockInitialCategory('Used Android');
+                  setStockInitialCategory(resolveUsedCategoryName(data.categories || []));
                   setStockModalOpen(true);
                 }}
                 onBackToHome={() => handleSelectTab(getRootTab())}
@@ -3128,7 +3129,7 @@ function AppContent() {
         permissions={effectivePermissions}
         onOpenAddUsedStock={() => {
           setEditStockItem(null);
-          setStockInitialCategory('Used Android');
+          setStockInitialCategory(resolveUsedCategoryName(data.categories || []));
           setStockModalOpen(true);
         }}
         onEditStockItem={item => {

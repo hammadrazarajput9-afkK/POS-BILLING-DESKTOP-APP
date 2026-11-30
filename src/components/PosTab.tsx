@@ -61,6 +61,19 @@ interface PosTabProps {
   onBackToHome?: () => void;
 }
 
+const formatLocalYmd = (d: Date): string =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+const parseLocalYmdParts = (ymd: string): [number, number, number] | null => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((ymd || '').trim());
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return [year, month, day];
+};
+
 interface PosDraftState {
   cart: CartItem[];
   invoiceType: InvoiceType;
@@ -76,6 +89,7 @@ interface PosDraftState {
   accountId: string;
   amountPaid: number | '';
   billNote: string;
+  selectedSaleDate?: string;
   editingOriginalDate?: string;
   editingOriginalInvNo?: string;
 }
@@ -95,6 +109,7 @@ const initialPosDraft: PosDraftState = {
   accountId: '',
   amountPaid: '',
   billNote: '',
+  selectedSaleDate: undefined,
   editingOriginalDate: undefined,
   editingOriginalInvNo: undefined,
 };
@@ -266,10 +281,42 @@ const PosTabComponent: React.FC<PosTabProps> = ({
 
   // Sub-tab Navigation and Invoice History range filters
   const [posSubTab, setPosSubTab] = useState<'billing' | 'history'>('billing');
+  const [isSaleDatePickerOpen, setIsSaleDatePickerOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [historyRange, setHistoryRange] = useState<'today' | 'weekly' | 'monthly' | 'yearly' | 'custom'>('today');
-  const [historyStartDate, setHistoryStartDate] = useState(new Date().toISOString().split('T')[0]);
-  const [historyEndDate, setHistoryEndDate] = useState(new Date().toISOString().split('T')[0]);
+  const [historyStartDate, setHistoryStartDate] = useState(() => formatLocalYmd(new Date()));
+  const [historyEndDate, setHistoryEndDate] = useState(() => formatLocalYmd(new Date()));
+
+  const last7DaysOptions = useMemo(() => {
+    const countsByYmd = new Map<string, number>();
+    for (const s of sales || []) {
+      if (s.status === 'CANCELLED') continue;
+      const d = new Date(s.date);
+      if (isNaN(d.getTime())) continue;
+      const k = formatLocalYmd(d);
+      countsByYmd.set(k, (countsByYmd.get(k) || 0) + 1);
+    }
+    const baseToday = new Date();
+    const list: Array<{
+      ymd: string;
+      dayShort: string;
+      dateLabel: string;
+      isToday: boolean;
+      billCount: number;
+    }> = [];
+    for (let offset = 0; offset < 7; offset++) {
+      const d = new Date(baseToday.getFullYear(), baseToday.getMonth(), baseToday.getDate() - offset);
+      const ymd = formatLocalYmd(d);
+      list.push({
+        ymd,
+        dayShort: offset === 0 ? 'Today' : offset === 1 ? 'Yest' : d.toLocaleDateString('en-US', { weekday: 'short' }),
+        dateLabel: d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }),
+        isToday: offset === 0,
+        billCount: countsByYmd.get(ymd) || 0,
+      });
+    }
+    return list;
+  }, [sales]);
 
   // Compute filtered historical sales list
   const filteredSales = useMemo(() => {
@@ -282,8 +329,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       if (historyRange === 'today') {
         inRange = saleDate.toDateString() === now.toDateString();
       } else if (historyRange === 'weekly') {
-        const oneWeekAgo = new Date();
-        oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
+        const oneWeekAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7, 0, 0, 0, 0);
         inRange = saleDate >= oneWeekAgo;
       } else if (historyRange === 'monthly') {
         const oneMonthAgo = new Date();
@@ -294,10 +340,16 @@ const PosTabComponent: React.FC<PosTabProps> = ({
         oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
         inRange = saleDate >= oneYearAgo;
       } else if (historyRange === 'custom') {
-        const start = new Date(historyStartDate);
-        start.setHours(0, 0, 0, 0);
-        const end = new Date(historyEndDate);
-        end.setHours(23, 59, 59, 999);
+        const startParts = parseLocalYmdParts(historyStartDate);
+        const endParts = parseLocalYmdParts(historyEndDate);
+        const start = startParts
+          ? new Date(startParts[0], startParts[1] - 1, startParts[2], 0, 0, 0, 0)
+          : new Date(historyStartDate);
+        const end = endParts
+          ? new Date(endParts[0], endParts[1] - 1, endParts[2], 23, 59, 59, 999)
+          : new Date(historyEndDate);
+        if (!startParts) start.setHours(0, 0, 0, 0);
+        if (!endParts) end.setHours(23, 59, 59, 999);
         inRange = saleDate >= start && saleDate <= end;
       }
 
@@ -1471,6 +1523,115 @@ const PosTabComponent: React.FC<PosTabProps> = ({
           </div>
         )}
 
+        {!draft.editingOriginalDate && (() => {
+          const todayYmd = formatLocalYmd(new Date());
+          const activeYmd = draft.selectedSaleDate && last7DaysOptions.some(d => d.ymd === draft.selectedSaleDate)
+            ? draft.selectedSaleDate
+            : todayYmd;
+          const activeOpt = last7DaysOptions.find(d => d.ymd === activeYmd) || last7DaysOptions[0];
+          const isBackdated = Boolean(draft.selectedSaleDate && activeYmd !== todayYmd);
+
+          return (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setIsSaleDatePickerOpen(prev => !prev)}
+                  className={`flex-1 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-left transition cursor-pointer ${
+                    isBackdated
+                      ? 'bg-amber-50/95 border-amber-300 text-amber-950 shadow-2xs'
+                      : 'bg-white/80 hover:bg-white border-slate-200/80 text-slate-700'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold min-w-0 truncate">
+                    <Calendar className={`w-3.5 h-3.5 shrink-0 ${isBackdated ? 'text-amber-600' : 'text-blue-600'}`} />
+                    <span className="truncate">
+                      Bill Date: <strong className={isBackdated ? 'text-amber-900' : 'text-slate-900'}>
+                        {activeOpt ? `${activeOpt.dayShort} (${activeOpt.dateLabel})` : 'Today'}
+                      </strong>
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    {activeOpt && (
+                      <span className={`text-[9.5px] font-extrabold px-1.5 py-0.5 rounded-md tabular-nums ${
+                        activeOpt.billCount === 0
+                          ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                          : isBackdated
+                          ? 'bg-amber-200/80 text-amber-950'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}>
+                        {activeOpt.billCount === 0 ? '0 Bills' : `${activeOpt.billCount} Bills`}
+                      </span>
+                    )}
+                    <span className="text-[10px] font-extrabold text-blue-600">
+                      {isSaleDatePickerOpen ? 'Hide' : '7 Days ▾'}
+                    </span>
+                  </span>
+                </button>
+                {isBackdated && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft(prev => ({ ...prev, selectedSaleDate: undefined }));
+                      setIsSaleDatePickerOpen(false);
+                    }}
+                    className="px-2 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-extrabold cursor-pointer shrink-0 transition"
+                    title="Reset back to Today"
+                  >
+                    Today
+                  </button>
+                )}
+              </div>
+
+              {isSaleDatePickerOpen && (
+                <div className="bg-white/95 border border-slate-200/90 rounded-xl p-1.5 shadow-sm grid grid-cols-4 sm:grid-cols-7 gap-1 animate-fade-in">
+                  {last7DaysOptions.map(opt => {
+                    const selected = opt.ymd === activeYmd;
+                    return (
+                      <button
+                        key={opt.ymd}
+                        type="button"
+                        onClick={() => {
+                          setDraft(prev => ({
+                            ...prev,
+                            selectedSaleDate: opt.isToday ? undefined : opt.ymd,
+                          }));
+                          setIsSaleDatePickerOpen(false);
+                        }}
+                        className={`px-1.5 py-1.5 rounded-lg border text-center transition cursor-pointer flex flex-col items-center justify-center ${
+                          selected
+                            ? opt.isToday
+                              ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                              : 'bg-amber-500 text-white border-amber-500 shadow-xs'
+                            : 'bg-slate-50/80 hover:bg-blue-50/70 text-slate-800 border-slate-200/80'
+                        }`}
+                      >
+                        <span className="text-[10px] font-extrabold leading-tight">
+                          {opt.dayShort}
+                        </span>
+                        <span className={`text-[9px] font-semibold leading-tight mt-0.5 tabular-nums ${
+                          selected ? 'text-white/90' : 'text-slate-500'
+                        }`}>
+                          {opt.dateLabel}
+                        </span>
+                        <span className={`text-[8.5px] font-bold mt-0.5 tabular-nums ${
+                          selected
+                            ? 'text-white/95'
+                            : opt.billCount === 0
+                            ? 'text-rose-600'
+                            : 'text-emerald-600'
+                        }`}>
+                          {opt.billCount} bill{opt.billCount === 1 ? '' : 's'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Customer & Payment Mode Card */}
         <div className={`bg-white/75 rounded-xl border border-slate-200/75 shadow-2xs ${isMobile ? 'p-2 space-y-1.5' : 'p-2.5 space-y-2'}`}>
           <div className="grid grid-cols-2 gap-1 bg-slate-100/90 p-0.5 rounded-xl">
@@ -1938,11 +2099,33 @@ const PosTabComponent: React.FC<PosTabProps> = ({
 
     const effectivePaymentMethod: PaymentMethod = 'Cash';
 
-    // Preserve original invoice date & invoice number when editing an active invoice
+    // Preserve original invoice date & invoice number when editing an active invoice,
+    // or apply selected backdated date (within last 7 days) when chosen in Cart.
     const parsedOriginalDate = draft.editingOriginalDate ? new Date(draft.editingOriginalDate) : null;
     const hasValidOriginalDate = Boolean(parsedOriginalDate && !isNaN(parsedOriginalDate.getTime()));
-    const effectiveSaleDate = hasValidOriginalDate ? draft.editingOriginalDate! : new Date().toISOString();
-    const effectiveDateForInvNo = hasValidOriginalDate ? parsedOriginalDate! : new Date();
+    const now = new Date();
+    const backdateParts = !hasValidOriginalDate && draft.selectedSaleDate
+      ? parseLocalYmdParts(draft.selectedSaleDate)
+      : null;
+    const chosenBackdate = backdateParts
+      ? new Date(
+          backdateParts[0],
+          backdateParts[1] - 1,
+          backdateParts[2],
+          now.getHours(),
+          now.getMinutes(),
+          now.getSeconds(),
+          now.getMilliseconds()
+        )
+      : null;
+    const effectiveSaleDate = hasValidOriginalDate
+      ? draft.editingOriginalDate!
+      : chosenBackdate
+      ? chosenBackdate.toISOString()
+      : now.toISOString();
+    const effectiveDateForInvNo = hasValidOriginalDate
+      ? parsedOriginalDate!
+      : chosenBackdate || now;
 
     const isReplacingExistingSale = Boolean(draft.editingOriginalInvNo && editingOriginalSale);
     const invNo = isReplacingExistingSale
@@ -2007,6 +2190,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       onCompleteSale(saleRecord);
     }
     resetDraft();
+    setIsSaleDatePickerOpen(false);
     setLastScannedItem(null);
   };
 

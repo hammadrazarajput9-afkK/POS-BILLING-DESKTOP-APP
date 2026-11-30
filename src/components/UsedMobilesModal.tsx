@@ -165,7 +165,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
   onOpenAddUsedStock,
   onEditStockItem,
 }) => {
-  const canViewCost = permissions?.canViewCostAndProfit ?? isAdmin;
+  const canViewProfitAndTotals = permissions?.canViewCostAndProfit ?? isAdmin;
   const canEdit = permissions?.canEditInventory ?? true;
   const [search, setSearch] = useState('');
   const [subTab, setSubTab] = useState<'all' | 'customers' | 'repairable' | 'low' | 'archived'>('all');
@@ -523,7 +523,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
           {/* Overlapping Frosted Valuation Card (Total Cost, Total Sale, Margin, Total Pcs) */}
           <div className="-mt-8 mx-2 sm:mx-4 ios-liquid-surface rounded-2xl px-3.5 py-3 relative z-10">
             <div className="flex items-center justify-between gap-2 mb-1.5">
-              {canViewCost ? (
+              {canViewProfitAndTotals ? (
                 <button
                   type="button"
                   onClick={() => setHideValuation(prev => !prev)}
@@ -541,7 +541,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
               </span>
             </div>
 
-            {canViewCost ? (
+            {canViewProfitAndTotals ? (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1 text-center">
                 <div className="bg-slate-50/80 border border-slate-200/70 rounded-xl py-2 px-2">
                   <p className="text-sm sm:text-lg font-extrabold text-slate-900 tabular-nums leading-tight">
@@ -578,19 +578,24 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="flex items-center justify-around py-1 text-center">
+              <div className="grid grid-cols-3 gap-2 py-1 text-center">
                 <div>
                   <p className="text-lg font-extrabold text-blue-600 tabular-nums">
                     {metrics.totalPcs.toLocaleString()} Pcs
                   </p>
                   <p className="text-[11px] text-slate-500">Total Used Stock</p>
                 </div>
-                <div className="w-px h-8 bg-slate-200" />
                 <div>
-                  <p className="text-lg font-extrabold text-emerald-600 tabular-nums">
-                    {currency} {metrics.totalSale.toLocaleString()}
+                  <p className="text-lg font-extrabold text-purple-600 tabular-nums">
+                    {activeUsedEntries.length.toLocaleString()}
                   </p>
-                  <p className="text-[11px] text-slate-500">Total Sale Value</p>
+                  <p className="text-[11px] text-slate-500">Active Entries</p>
+                </div>
+                <div>
+                  <p className="text-lg font-extrabold text-slate-800 tabular-nums">
+                    {customerDirectory.length.toLocaleString()}
+                  </p>
+                  <p className="text-[11px] text-slate-500">Seller Parties</p>
                 </div>
               </div>
             )}
@@ -789,11 +794,13 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                           </div>
 
                           <div className="text-right shrink-0 tabular-nums">
-                            <span className="block text-xs font-black text-slate-900">
-                              {!canViewCost || hideValuation
-                                ? `${currency} ••••`
-                                : `${currency} ${group.totalPaid.toLocaleString()}`}
-                            </span>
+                            {canViewProfitAndTotals && (
+                              <span className="block text-xs font-black text-slate-900">
+                                {hideValuation
+                                  ? `${currency} ••••`
+                                  : `${currency} ${group.totalPaid.toLocaleString()}`}
+                              </span>
+                            )}
                             <span className="text-[10px] font-semibold text-slate-500">
                               {group.entries.length} {group.entries.length === 1 ? 'Receipt' : 'Receipts'} · {group.totalPcs} Pcs
                             </span>
@@ -877,9 +884,16 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                             </div>
 
                             <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="text-xs font-black text-slate-800 tabular-nums mr-1">
-                                {!canViewCost || hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
-                              </span>
+                              <div className="text-right tabular-nums mr-1">
+                                <span className="block text-[11px] font-black text-slate-800">
+                                  {canViewProfitAndTotals && hideValuation
+                                    ? 'Cost: ••••'
+                                    : `Cost: ${currency} ${costPrice.toLocaleString()}`}
+                                </span>
+                                <span className="block text-[10px] font-bold text-emerald-700">
+                                  Sale: {currency} {entry.salePrice.toLocaleString()}
+                                </span>
+                              </div>
                               <button
                                 type="button"
                                 onClick={e => {
@@ -921,7 +935,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
             </div>
             <h3 className="text-base font-extrabold text-slate-900">No Used Mobiles Found</h3>
             <p className="text-xs text-slate-500 max-w-sm mx-auto">
-              Add used mobile stock using "+ Add Used Mobile" — it will automatically select the Used Android category with Condition grades.
+              Add used mobile stock using "+ Add Used Mobile" — it will automatically select your Used category with Condition grades.
             </p>
             {canEdit && (
               <button
@@ -1060,7 +1074,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                     <div>
                       <span className="text-[10px] text-slate-400 block font-semibold">Cost Price</span>
                       <span className="text-xs font-extrabold text-slate-800">
-                        {!canViewCost || hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
+                        {canViewProfitAndTotals && hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
                       </span>
                     </div>
                     <div>
@@ -1171,7 +1185,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-right font-bold text-slate-700">
-                          {!canViewCost || hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
+                          {canViewProfitAndTotals && hideValuation ? '••••' : `${currency} ${costPrice.toLocaleString()}`}
                         </td>
                         <td className="py-2.5 px-3 text-right font-extrabold text-emerald-700">
                           {currency} {salePrice.toLocaleString()}

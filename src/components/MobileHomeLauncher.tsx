@@ -324,7 +324,7 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
                 <span className="block text-[10px] font-semibold text-purple-100/95 truncate mt-0.5 tabular-nums">
                   {canViewCost
                     ? `Cost: ${currency} ${usedTotals.cost.toLocaleString()} · Sale: ${currency} ${usedTotals.sale.toLocaleString()}`
-                    : `Sale Value: ${currency} ${usedTotals.sale.toLocaleString()}`}
+                    : 'Cost, Sale & Seller Receipts'}
                 </span>
               </div>
             </div>

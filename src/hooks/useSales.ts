@@ -194,7 +194,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             ...c,
             balance: newBal,
             lastUpdated: txDate,
-            updatedAt: txDate,
+            updatedAt: now,
             history: [
               {
                 id: txId,
@@ -222,7 +222,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
           phone: saleWithTs.custPhone || 'N/A',
           balance: saleWithTs.amountDue,
           lastUpdated: txDate,
-          updatedAt: txDate,
+          updatedAt: now,
           history: [
             {
               id: txId,
@@ -281,12 +281,17 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
         saleWithTs.invNo,
         prev.deletedInventoryIds
       );
+      const nextSales = [saleWithTs, ...prev.sales].sort((a, b) => {
+        const ta = Date.parse(a.date || '') || 0;
+        const tb = Date.parse(b.date || '') || 0;
+        return tb - ta;
+      });
       return {
         ...prev,
         lastModified: now,
         inventory: updatedInventory,
         khata: updatedKhata,
-        sales: [saleWithTs, ...prev.sales],
+        sales: nextSales,
         imeiRecords: updatedImeiRecords,
         activities: [activityData, ...(prev.activities || [])].slice(0, 500),
         deletedIds: cleanedTombstones.deletedIds,

@@ -41,6 +41,7 @@ import {
   distributeImeiInput,
   getActiveSoldImeiMap,
   isUsedCategory,
+  resolveUsedCategoryName,
   MAX_SINGLE_IMEI_LENGTH,
 } from '../utils/imeiManager';
 import { KhataCustomer, SupplierPurchase } from '../types';
@@ -164,8 +165,9 @@ const LAST_SELECTED_CAT_KEY = 'mobile_pos_last_selected_category';
 export const getLastSelectedCategory = (categories: string[]): string => {
   try {
     const saved = localStorage.getItem(LAST_SELECTED_CAT_KEY);
-    if (saved && categories && categories.includes(saved)) {
-      return saved;
+    if (saved && categories) {
+      const match = categories.find(c => c.trim().toLowerCase() === saved.trim().toLowerCase());
+      if (match) return match;
     }
   } catch {
     // ignore
@@ -347,6 +349,8 @@ export const StockModal: React.FC<StockModalProps> = ({
 
   const [name, setName] = useState('');
   const [category, setCategory] = useState<string>('Android Mobile');
+  const isUsedCatSelected = isUsedCategoryName(category);
+  const canSeeCostInput = canSeeCostAndWholesale || isUsedCatSelected;
   const [image, setImage] = useState<string>('');
   const [cameraTarget, setCameraTarget] = useState<'product' | 'customer' | null>(null);
   const [zoomCustomerPreview, setZoomCustomerPreview] = useState(false);
@@ -518,10 +522,19 @@ export const StockModal: React.FC<StockModalProps> = ({
       } else {
         isEditingRef.current = false;
         const resolvedInitialCat = initialCategory
-          ? categories.find(c => c.trim().toLowerCase() === initialCategory.trim().toLowerCase()) || initialCategory
+          ? isUsedCategory(initialCategory)
+            ? resolveUsedCategoryName(categories, initialCategory)
+            : categories.find(c => c.trim().toLowerCase() === initialCategory.trim().toLowerCase()) || initialCategory
           : getLastSelectedCategory(categories);
-        if (initialCategory && !categories.some(c => c.trim().toLowerCase() === initialCategory.trim().toLowerCase())) {
-          onAddCategory(initialCategory);
+        if (
+          initialCategory &&
+          !categories.some(c =>
+            isUsedCategory(initialCategory)
+              ? isUsedCategory(c)
+              : c.trim().toLowerCase() === initialCategory.trim().toLowerCase()
+          )
+        ) {
+          onAddCategory(resolvedInitialCat);
         }
         const hasMeaningfulDraft = Boolean(
           (draftData.name && draftData.name.trim()) ||
@@ -1326,12 +1339,8 @@ export const StockModal: React.FC<StockModalProps> = ({
       return;
     }
 
-    // Enforce Seller Customer Photo, Name & Phone when adding a new Used Mobile purchase
+    // Enforce Seller Customer Name & Phone when adding a new Used Mobile purchase (Photo is optional)
     if (!editItem && isUsedCategoryName(category)) {
-      if (!purchasedCustomerImage) {
-        showToast('Customer Picture is required for Used Mobile purchase!', 'warning');
-        return;
-      }
       if (!purchasedFrom.trim()) {
         showToast('Customer Name is required for Used Mobile purchase!', 'warning');
         return;
@@ -1465,7 +1474,7 @@ export const StockModal: React.FC<StockModalProps> = ({
           ? v.color?.trim() || `Var #${idx + 1}`
           : [v.ram, v.storage, v.color?.trim()].filter(Boolean).join('/') || `Var #${idx + 1}`;
         const varMissing: string[] = [];
-        if (canSeeCostAndWholesale && (v.costPrice === '' || v.costPrice === undefined)) varMissing.push('Cost Price');
+        if (canSeeCostInput && (v.costPrice === '' || v.costPrice === undefined)) varMissing.push('Cost Price');
         if (v.salePrice === '' || v.salePrice === undefined) varMissing.push('Sale Price');
         if (canSeeCostAndWholesale && (v.wholesalePrice === '' || v.wholesalePrice === undefined)) varMissing.push('Wholesale Price');
         const emptyImeiIndices = (v.imeis || [])
@@ -2016,7 +2025,7 @@ export const StockModal: React.FC<StockModalProps> = ({
                     Seller Customer Details &amp; Photo
                   </span>
                   <span className="text-[10px] font-semibold text-slate-500">
-                    {editItem ? 'Update seller info & purchase slip record' : 'Required: Picture, Name & Phone for Used Receipt'}
+                    {editItem ? 'Update seller info & purchase slip record' : 'Required: Name & Phone (Photo Optional)'}
                   </span>
                 </div>
 
@@ -2053,13 +2062,13 @@ export const StockModal: React.FC<StockModalProps> = ({
                     ) : (
                       <div className="w-14 h-14 rounded-xl border border-dashed border-purple-300 bg-white/90 flex flex-col items-center justify-center text-purple-400 shrink-0">
                         <User className="w-5 h-5" />
-                        <span className="text-[8.5px] font-bold uppercase mt-0.5">Pic {!editItem ? '*' : ''}</span>
+                        <span className="text-[8.5px] font-bold uppercase mt-0.5">Optional</span>
                       </div>
                     )}
 
                     <div className="shrink-0 space-y-1">
                       <span className="block font-bold text-slate-700 text-[10px]">
-                        Customer Pic {!editItem && <span className="text-rose-600">*</span>}
+                        Customer Pic <span className="text-slate-400 font-semibold">(Optional)</span>
                       </span>
                       <input
                         type="file"
@@ -2361,8 +2370,8 @@ export const StockModal: React.FC<StockModalProps> = ({
                       )}
 
                       {/* Compact Pricing & Quantity Row */}
-                      <div className={`grid gap-1.5 sm:gap-2 bg-slate-50/80 p-2 rounded-lg border border-slate-200/70 items-center ${canSeeCostAndWholesale ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'}`}>
-                        {canSeeCostAndWholesale && (
+                      <div className={`grid gap-1.5 sm:gap-2 bg-slate-50/80 p-2 rounded-lg border border-slate-200/70 items-center ${canSeeCostAndWholesale ? 'grid-cols-2 sm:grid-cols-4' : canSeeCostInput ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                        {canSeeCostInput && (
                           <div>
                             <label className="block font-bold text-slate-700 mb-0.5 text-[10px] truncate" title="Cost Price">
                               1. Cost ({currency})
@@ -2651,8 +2660,8 @@ export const StockModal: React.FC<StockModalProps> = ({
               )}
 
               {/* Pricing & Quantity Row */}
-              <div className={`grid gap-1.5 sm:gap-2 ${canSeeCostAndWholesale ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'}`}>
-                {canSeeCostAndWholesale && (
+              <div className={`grid gap-1.5 sm:gap-2 ${canSeeCostAndWholesale ? 'grid-cols-2 sm:grid-cols-4' : canSeeCostInput ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                {canSeeCostInput && (
                   <div>
                     <label className="block font-bold text-slate-700 mb-0.5 text-[10px] sm:text-[11px] truncate" title="Cost Price">
                       1. Cost Price ({currency})

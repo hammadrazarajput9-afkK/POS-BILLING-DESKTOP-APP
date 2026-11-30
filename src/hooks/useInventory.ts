@@ -648,18 +648,32 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
     showToast(`Product "${itemToRestore.name}" restored to active inventory!`, 'success');
   };
 
+  const getMonotonicCategoryTs = (prevTs?: string): string => {
+    const prevMs = prevTs ? Date.parse(prevTs) : 0;
+    const safePrev = Number.isFinite(prevMs) ? prevMs : 0;
+    return new Date(Math.max(Date.now(), safePrev + 1000)).toISOString();
+  };
+
   const handleAddCategory = (catName: string) => {
     const trimmed = catName.trim();
-    if (!trimmed || data.categories.includes(trimmed)) return;
+    if (!trimmed) return;
+    const lowerKey = trimmed.toLowerCase().replace(/\s+/g, ' ');
+    if (data.categories.some(c => c.trim().toLowerCase().replace(/\s+/g, ' ') === lowerKey)) return;
 
-    const now = new Date().toISOString();
+    const now = getMonotonicCategoryTs(data.categoriesUpdatedAt);
     const updatedCategories = [...data.categories, trimmed];
-    setData(prev => ({
-      ...prev,
-      lastModified: now,
-      categoriesUpdatedAt: now,
-      categories: updatedCategories,
-    }));
+    setData(prev => {
+      if (prev.categories.some(c => c.trim().toLowerCase().replace(/\s+/g, ' ') === lowerKey)) {
+        return prev;
+      }
+      const nextTs = getMonotonicCategoryTs(prev.categoriesUpdatedAt);
+      return {
+        ...prev,
+        lastModified: nextTs,
+        categoriesUpdatedAt: nextTs,
+        categories: [...prev.categories, trimmed],
+      };
+    });
 
     saveRootConfigToFirestore({
       categories: updatedCategories,
@@ -673,18 +687,36 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
   };
 
   const handleDeleteCategory = (catName: string): boolean => {
-    const now = new Date().toISOString();
-    const updatedCategories = data.categories.filter(c => c !== catName);
-    setData(prev => ({
-      ...prev,
-      lastModified: now,
-      categoriesUpdatedAt: now,
-      categories: updatedCategories,
-    }));
+    const targetLower = catName.trim().toLowerCase().replace(/\s+/g, ' ');
+    const nextTs = getMonotonicCategoryTs(data.categoriesUpdatedAt);
+    const updatedCategories = data.categories.filter(
+      c => c.trim().toLowerCase().replace(/\s+/g, ' ') !== targetLower
+    );
+
+    try {
+      const lastCat = localStorage.getItem('mobile_pos_last_selected_category');
+      if (lastCat && lastCat.trim().toLowerCase().replace(/\s+/g, ' ') === targetLower) {
+        localStorage.removeItem('mobile_pos_last_selected_category');
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    setData(prev => {
+      const ts = getMonotonicCategoryTs(prev.categoriesUpdatedAt);
+      return {
+        ...prev,
+        lastModified: ts,
+        categoriesUpdatedAt: ts,
+        categories: (prev.categories || []).filter(
+          c => c.trim().toLowerCase().replace(/\s+/g, ' ') !== targetLower
+        ),
+      };
+    });
 
     saveRootConfigToFirestore({
       categories: updatedCategories,
-      categoriesUpdatedAt: now,
+      categoriesUpdatedAt: nextTs,
     }).catch(err => {
       console.warn('Firestore category deletion sync warning:', err);
     });
@@ -709,7 +741,7 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
       return false;
     }
 
-    const now = new Date().toISOString();
+    const now = getMonotonicCategoryTs(data.categoriesUpdatedAt);
     const updatedCategories = (data.categories || []).map(c =>
       c.toLowerCase() === cleanOld.toLowerCase() ? cleanNew : c
     );

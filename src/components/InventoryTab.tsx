@@ -37,6 +37,7 @@ import {
   EyeOff,
   Phone,
   Users,
+  Smartphone,
 } from 'lucide-react';
 import { useToast } from './Toast';
 import { ConfirmModal } from './ConfirmModal';
@@ -724,6 +725,18 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {onOpenUsedMobiles && (
+                <button
+                  type="button"
+                  onClick={onOpenUsedMobiles}
+                  className="px-2.5 py-1.5 rounded-full bg-violet-500/85 hover:bg-violet-500 text-white text-[11px] font-extrabold shadow-xs transition cursor-pointer inline-flex items-center gap-1"
+                  title="Open Used Mobiles & Seller Receipts"
+                >
+                  <Smartphone className="w-3 h-3" />
+                  <span>Used</span>
+                </button>
+              )}
+
               {canEdit && (
                 <button
                   type="button"

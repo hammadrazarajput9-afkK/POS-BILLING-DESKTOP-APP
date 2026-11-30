@@ -237,6 +237,29 @@ export function isUsedCategory(cat?: string): boolean {
 }
 
 /**
+ * Resolves the active Used Mobile category from existing user categories (e.g. "USED ANDROID")
+ * so adding a used mobile defaults to the user's existing category instead of creating duplicates.
+ */
+export function resolveUsedCategoryName(
+  categories: string[] = [],
+  fallbackName: string = 'USED ANDROID'
+): string {
+  const cleanList = (categories || []).map(c => (c || '').trim()).filter(Boolean);
+  const exactUsedAndroid = cleanList.find(
+    c => c.toLowerCase().replace(/\s+/g, ' ') === 'used android'
+  );
+  if (exactUsedAndroid) return exactUsedAndroid;
+
+  const anyUsedAndroid = cleanList.find(c => isUsedAndroidCategory(c));
+  if (anyUsedAndroid) return anyUsedAndroid;
+
+  const anyUsed = cleanList.find(c => isUsedCategory(c));
+  if (anyUsed) return anyUsed;
+
+  return fallbackName;
+}
+
+/**
  * Computes the accurate map of currently SOLD IMEIs, properly excluding:
  * - Cancelled / Voided invoices (`sale.status === 'CANCELLED'`)
  * - Returned items/IMEIs tracked via `salesReturns` OR inline `sale.returnStatus` / `soldItem.returnedImeis`

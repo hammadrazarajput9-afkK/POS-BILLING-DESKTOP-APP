@@ -182,7 +182,7 @@ export function saveCurrentSession(user?: UserAccount | null, persistAcrossResta
         expiresAt: now + getSessionDurationMsForRole(role),
       };
       const serialized = JSON.stringify(record);
-      if (persistAcrossRestarts) {
+      if (persistAcrossRestarts || role === 'admin') {
         localStorage.setItem(SESSION_STORAGE_KEY, serialized);
       } else {
         localStorage.removeItem(SESSION_STORAGE_KEY);

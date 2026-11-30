@@ -119,7 +119,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [activeTab, setActiveTab] = useState<UserRole>('admin');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
 
   // Admin TOTP 2FA Login States
   const [adminLoginStep, setAdminLoginStep] = useState<'credentials' | 'totp' | 'setup'>('credentials');
@@ -465,7 +465,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     await saveUserToFirestore(updatedAdmin, updatedAdmin.storeId);
     showToast('Master Password reset successfully! Logging you in...', 'success');
-    onAuthSuccess(updatedAdmin);
+    onAuthSuccess(updatedAdmin, rememberMe);
   };
 
   return (
