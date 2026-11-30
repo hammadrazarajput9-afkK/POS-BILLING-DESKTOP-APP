@@ -33,6 +33,13 @@ import {
   getSavedSessionUser,
   getSessionExpirationTimestamp,
   getStoreSyncBaselineIso,
+  setStoreSyncBaselineIso,
+  touchStoreSyncBaselineNow,
+  deriveCursorFromLocalData,
+  computeMediaHash,
+  fetchMediaDocIfMissing,
+  fetchBrandLogosIfMissing,
+  offloadExistingInlinePhotosOnce,
   SESSION_STORAGE_KEY,
   clearCurrentSession,
   loadAppDataFromFirestoreWithMeta,
@@ -289,6 +296,137 @@ function AppContent() {
   // Safe Schema Migration and Firebase Synchronization on Mount (No Risky Data Wipe!)
   const isInitialSyncDoneRef = useRef(false);
 
+  const computeLocalBrandLogosHash = useCallback((settings?: ShopSettings): string => {
+    if (!settings) return '';
+    const entries: Array<[string, string]> = [];
+    (['logo', 'shopLogo', 'invoiceLogo', 'loginPageLogo'] as const).forEach(k => {
+      const v = settings[k];
+      if (typeof v === 'string' && v.startsWith('data:') && v.length > 2048) {
+        entries.push([k, v]);
+      }
+    });
+    if (entries.length === 0) return '';
+    entries.sort(([a], [b]) => a.localeCompare(b));
+    return computeMediaHash(entries.map(([k, v]) => `${k}:${v}`).join('|'));
+  }, []);
+
+  const hydrateMissingMediaInBackground = useCallback(
+    (snapshotData: AppData, storeId = DEFAULT_STORE_ID) => {
+      if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+
+      const remoteBrandHash = snapshotData.settings?.brandLogosHash;
+      if (remoteBrandHash && computeLocalBrandLogosHash(snapshotData.settings) !== remoteBrandHash) {
+        fetchBrandLogosIfMissing(storeId)
+          .then(logos => {
+            if (!logos) return;
+            setData(prev => ({
+              ...prev,
+              settings: {
+                ...prev.settings,
+                ...(logos.logo ? { logo: logos.logo } : {}),
+                ...(logos.shopLogo ? { shopLogo: logos.shopLogo } : {}),
+                ...(logos.invoiceLogo ? { invoiceLogo: logos.invoiceLogo } : {}),
+                ...(logos.loginPageLogo ? { loginPageLogo: logos.loginPageLogo } : {}),
+                ...(logos.brandLogosHash ? { brandLogosHash: logos.brandLogosHash } : {}),
+              },
+            }));
+          })
+          .catch(() => {});
+      }
+
+      const fetchAndPatch = (
+        colKey: 'inventory' | 'khata' | 'expenses' | 'supplierPurchases',
+        idKey: string,
+        itemId: string,
+        field: 'image' | 'purchasedCustomerImage' | 'invoiceImage',
+        mediaId: string,
+        expectedHash?: string
+      ) => {
+        fetchMediaDocIfMissing(storeId, mediaId, expectedHash)
+          .then(dataUrl => {
+            if (!dataUrl) return;
+            setData(prev => {
+              const arr = (prev as any)[colKey];
+              if (!Array.isArray(arr)) return prev;
+              let touched = false;
+              const nextArr = arr.map((row: any) => {
+                const rowId = row?.[idKey] || (colKey === 'supplierPurchases' ? row?.billNo : undefined);
+                if (rowId === itemId && row?.[field] !== dataUrl) {
+                  touched = true;
+                  return { ...row, [field]: dataUrl };
+                }
+                return row;
+              });
+              return touched ? { ...prev, [colKey]: nextArr } : prev;
+            });
+          })
+          .catch(() => {});
+      };
+
+      (snapshotData.inventory || []).forEach(item => {
+        if (
+          item.imageMediaId &&
+          (!item.image || (item.imageHash && computeMediaHash(item.image) !== item.imageHash))
+        ) {
+          fetchAndPatch('inventory', 'id', item.id, 'image', item.imageMediaId, item.imageHash);
+        }
+        if (
+          item.purchasedCustomerImageMediaId &&
+          (!item.purchasedCustomerImage ||
+            (item.purchasedCustomerImageHash &&
+              computeMediaHash(item.purchasedCustomerImage) !== item.purchasedCustomerImageHash))
+        ) {
+          fetchAndPatch(
+            'inventory',
+            'id',
+            item.id,
+            'purchasedCustomerImage',
+            item.purchasedCustomerImageMediaId,
+            item.purchasedCustomerImageHash
+          );
+        }
+      });
+
+      (snapshotData.khata || []).forEach(cust => {
+        if (
+          cust.imageMediaId &&
+          (!cust.image || (cust.imageHash && computeMediaHash(cust.image) !== cust.imageHash))
+        ) {
+          fetchAndPatch('khata', 'id', cust.id, 'image', cust.imageMediaId, cust.imageHash);
+        }
+      });
+
+      (snapshotData.expenses || []).forEach(exp => {
+        if (
+          exp.imageMediaId &&
+          (!exp.image || (exp.imageHash && computeMediaHash(exp.image) !== exp.imageHash))
+        ) {
+          fetchAndPatch('expenses', 'id', exp.id, 'image', exp.imageMediaId, exp.imageHash);
+        }
+      });
+
+      (snapshotData.supplierPurchases || []).forEach(pur => {
+        const pid = pur.id || pur.billNo;
+        if (
+          pid &&
+          pur.invoiceImageMediaId &&
+          (!pur.invoiceImage ||
+            (pur.invoiceImageHash && computeMediaHash(pur.invoiceImage) !== pur.invoiceImageHash))
+        ) {
+          fetchAndPatch(
+            'supplierPurchases',
+            'id',
+            pid,
+            'invoiceImage',
+            pur.invoiceImageMediaId,
+            pur.invoiceImageHash
+          );
+        }
+      });
+    },
+    [computeLocalBrandLogosHash]
+  );
+
   useEffect(() => {
     // Check if an active authenticated user session exists (e.g., across refreshes)
     const sessionUser = getSavedSessionUser();
@@ -315,12 +453,15 @@ function AppContent() {
         };
       });
       isInitialSyncDoneRef.current = true;
+      if (sessionUser) {
+        hydrateMissingMediaInBackground(updatedData, DEFAULT_STORE_ID);
+      }
     }, DEFAULT_STORE_ID, {
       skipCloudIfUnauthenticated: !sessionUser,
       skipCloudIfBaselineExists: true,
       skipSubcollectionsIfRecentMs: 10 * 60 * 1000,
     });
-  }, []);
+  }, [hydrateMissingMediaInBackground]);
 
   // Safeguard: Ensure active role is never on restricted tabs & desktop never stays on mobile 'home'
   useEffect(() => {
@@ -419,6 +560,16 @@ function AppContent() {
   const isAuthenticated = Boolean(data.currentUser);
   const currentUserId = data.currentUser?.id;
   const currentUserRole = data.currentUser?.role;
+
+  // One-time background migration to move existing inline base64 photos into stores/{storeId}/media/*
+  // so live listeners and root docs stay tiny (<1 KB/doc) without losing any photo.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const timer = setTimeout(() => {
+      offloadExistingInlinePhotosOnce(dataRef.current, DEFAULT_STORE_ID).catch(() => {});
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated]);
 
   // Role-based session timeout enforcement: Admin = 6 hours, Salesman = 1 day (24 hours)
   useEffect(() => {
@@ -860,6 +1011,7 @@ function AppContent() {
   useEffect(() => {
     let resumeFlushTimer: ReturnType<typeof setTimeout> | null = null;
     const flushPendingSave = () => {
+      touchStoreSyncBaselineNow(DEFAULT_STORE_ID);
       if (pendingLocalSaveRef.current) {
         clearTimeout(pendingLocalSaveRef.current);
         pendingLocalSaveRef.current = null;
@@ -969,6 +1121,28 @@ function AppContent() {
 
     const unsubscribe = subscribeToStoreFullData(activeSid, {
       onRootConfig: (incomingPatch) => {
+        const incomingBrandHash = incomingPatch.settings?.brandLogosHash;
+        if (
+          incomingBrandHash &&
+          computeLocalBrandLogosHash(dataRef.current.settings) !== incomingBrandHash
+        ) {
+          fetchBrandLogosIfMissing(activeSid)
+            .then(logos => {
+              if (!logos) return;
+              setData(prev => ({
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  ...(logos.logo ? { logo: logos.logo } : {}),
+                  ...(logos.shopLogo ? { shopLogo: logos.shopLogo } : {}),
+                  ...(logos.invoiceLogo ? { invoiceLogo: logos.invoiceLogo } : {}),
+                  ...(logos.loginPageLogo ? { loginPageLogo: logos.loginPageLogo } : {}),
+                  ...(logos.brandLogosHash ? { brandLogosHash: logos.brandLogosHash } : {}),
+                },
+              }));
+            })
+            .catch(() => {});
+        }
         setData(prev => {
           const merged = mergeAppData(prev, incomingPatch);
           return {
@@ -979,6 +1153,61 @@ function AppContent() {
         });
       },
       onCollectionDelta: (delta: CollectionDeltaEvent) => {
+        const mediaChecks: Array<{
+          colKey: 'inventory' | 'khata' | 'expenses' | 'supplierPurchases';
+          idKey: string;
+          itemId: string;
+          field: 'image' | 'purchasedCustomerImage' | 'invoiceImage';
+          mediaId: string;
+          expectedHash?: string;
+        }> = [];
+        if (
+          delta.collection === 'inventory' ||
+          delta.collection === 'khata' ||
+          delta.collection === 'expenses' ||
+          delta.collection === 'supplierPurchases'
+        ) {
+          const idKey = delta.collection === 'supplierPurchases' ? 'id' : 'id';
+          const currentList = ((dataRef.current as any)[delta.collection] || []) as any[];
+          for (const { docId, item } of delta.upserts) {
+            const rawId =
+              (item as any).id ||
+              (delta.collection === 'supplierPurchases' ? (item as any).billNo : undefined) ||
+              docId;
+            const localMatch = currentList.find(
+              row => row?.id === rawId || (delta.collection === 'supplierPurchases' && row?.billNo === rawId)
+            );
+            const checkField = (
+              field: 'image' | 'purchasedCustomerImage' | 'invoiceImage',
+              mediaIdField: string,
+              hashField: string
+            ) => {
+              const mId = (item as any)[mediaIdField] as string | undefined;
+              const mHash = (item as any)[hashField] as string | undefined;
+              if (!mId) return;
+              const resolvedImg = ((item as any)[field] as string | undefined) || localMatch?.[field];
+              if (!resolvedImg || (mHash && computeMediaHash(resolvedImg) !== mHash)) {
+                mediaChecks.push({
+                  colKey: delta.collection as any,
+                  idKey,
+                  itemId: rawId,
+                  field,
+                  mediaId: mId,
+                  expectedHash: mHash,
+                });
+              }
+            };
+            if (delta.collection === 'inventory') {
+              checkField('image', 'imageMediaId', 'imageHash');
+              checkField('purchasedCustomerImage', 'purchasedCustomerImageMediaId', 'purchasedCustomerImageHash');
+            } else if (delta.collection === 'khata' || delta.collection === 'expenses') {
+              checkField('image', 'imageMediaId', 'imageHash');
+            } else if (delta.collection === 'supplierPurchases') {
+              checkField('invoiceImage', 'invoiceImageMediaId', 'invoiceImageHash');
+            }
+          }
+        }
+
         setData(prev => {
           const { collection: colKey, upserts, removals } = delta;
           const meta = getCollectionMeta(colKey);
@@ -1054,7 +1283,11 @@ function AppContent() {
                 }
 
                 mergedItem = { ...existingItem, ...item };
-                if (colKey === 'inventory' || colKey === 'expenses') {
+                if (colKey === 'inventory') {
+                  mergedItem.image = (item as any).image || existingItem.image;
+                  mergedItem.purchasedCustomerImage =
+                    (item as any).purchasedCustomerImage || existingItem.purchasedCustomerImage;
+                } else if (colKey === 'expenses') {
                   mergedItem.image = (item as any).image || existingItem.image;
                 } else if (colKey === 'supplierPurchases') {
                   mergedItem.invoiceImage = (item as any).invoiceImage || existingItem.invoiceImage;
@@ -1088,13 +1321,36 @@ function AppContent() {
             [colKey]: nextArr,
           };
         });
+
+        for (const mc of mediaChecks) {
+          fetchMediaDocIfMissing(activeSid, mc.mediaId, mc.expectedHash)
+            .then(dataUrl => {
+              if (!dataUrl) return;
+              setData(prev => {
+                const arr = (prev as any)[mc.colKey];
+                if (!Array.isArray(arr)) return prev;
+                let touched = false;
+                const nextArr = arr.map((row: any) => {
+                  const rowId =
+                    row?.[mc.idKey] || (mc.colKey === 'supplierPurchases' ? row?.billNo : undefined);
+                  if (rowId === mc.itemId && row?.[mc.field] !== dataUrl) {
+                    touched = true;
+                    return { ...row, [mc.field]: dataUrl };
+                  }
+                  return row;
+                });
+                return touched ? { ...prev, [mc.colKey]: nextArr } : prev;
+              });
+            })
+            .catch(() => {});
+        }
       },
     });
 
     return () => {
       unsubscribe();
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, computeLocalBrandLogosHash]);
 
   // Mobile keyboard scroll into view handler
   useEffect(() => {
@@ -1131,7 +1387,7 @@ function AppContent() {
         showToast('Cloud sync paused due to Firebase quota limit — local data is safe.', 'warning');
         return;
       }
-      const lightCatchUp48hIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      const lightCatchUp12hIso = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
       await migrateAndInitializeData(
         (reloadedData) => {
           setData(prev => ({
@@ -1139,13 +1395,14 @@ function AppContent() {
             currentUser: prev.currentUser,
             currentRole: prev.currentRole || prev.currentUser?.role || 'admin',
           }));
+          hydrateMissingMediaInBackground(reloadedData, activeSid);
         },
         activeSid,
         {
           currentState: dataRef.current,
           forceServer: true,
           forceFullSync: false,
-          lightCatchUpSinceIso: lightCatchUp48hIso,
+          lightCatchUpSinceIso: lightCatchUp12hIso,
         }
       );
       showToast('Latest data synchronized cleanly!', 'success');
@@ -2564,13 +2821,13 @@ function AppContent() {
   };
 
   const handleLogout = () => {
+    touchStoreSyncBaselineNow(DEFAULT_STORE_ID);
     clearCurrentSession();
     setData(prev => ({
       ...prev,
       currentUser: undefined,
       currentRole: 'admin',
     }));
-    logActivity('Security', 'Signed Out of Terminal', 'User logged out securely', 'update');
     showToast('Signed out successfully', 'info');
   };
 
@@ -2603,6 +2860,23 @@ function AppContent() {
 
             // 1. Open app IMMEDIATELY (<50ms) using already-mounted / local cached store data
             const localStoreData = loadStoredData(activeStoreId);
+            const hasLocalStoreData =
+              (localStoreData.inventory?.length || 0) > 0 ||
+              (localStoreData.sales?.length || 0) > 0 ||
+              (localStoreData.khata?.length || 0) > 0 ||
+              (dataRef.current.inventory?.length || 0) > 0 ||
+              (dataRef.current.sales?.length || 0) > 0;
+
+            // Ensure monotonic baseline cursor is set BEFORE setData enables live listeners,
+            // so returning devices NEVER trigger unbounded collection reads on login.
+            if (hasLocalStoreData && !getStoreSyncBaselineIso(activeStoreId)) {
+              const derived =
+                deriveCursorFromLocalData(dataRef.current) ||
+                deriveCursorFromLocalData(localStoreData) ||
+                new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
+              setStoreSyncBaselineIso(activeStoreId, derived);
+            }
+
             setData(prev => {
               const base = (prev.inventory && prev.inventory.length > 0) || (prev.sales && prev.sales.length > 0)
                 ? mergeAppData(localStoreData, prev)
@@ -2621,6 +2895,8 @@ function AppContent() {
             });
 
             // 2. Immediately rehydrate full images & offline data from IndexedDB right after login
+            //    and only check cloud user sync / initial full load if IndexedDB also lacks data.
+            processPendingWritesQueue().catch(() => {});
             loadFromIndexedDB(activeStoreId)
               .then(idbData => {
                 if (idbData) {
@@ -2632,73 +2908,92 @@ function AppContent() {
                       currentRole: prev.currentRole || user.role,
                     };
                   });
+                  hydrateMissingMediaInBackground(idbData, activeStoreId);
+                }
+
+                const idbHasRecords =
+                  Boolean(idbData) &&
+                  ((idbData?.inventory?.length || 0) > 0 ||
+                    (idbData?.sales?.length || 0) > 0 ||
+                    (idbData?.khata?.length || 0) > 0);
+
+                if (idbHasRecords && !getStoreSyncBaselineIso(activeStoreId)) {
+                  const derived =
+                    deriveCursorFromLocalData(idbData) ||
+                    new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
+                  setStoreSyncBaselineIso(activeStoreId, derived);
+                }
+
+                // Sync user record ONLY when none of local memory/localStorage/IDB already has matching user
+                const poolUsers =
+                  (idbData?.users && idbData.users.length > 0 ? idbData.users : null) ||
+                  (dataRef.current.users && dataRef.current.users.length > 0 ? dataRef.current.users : null) ||
+                  localStoreData.users ||
+                  [];
+                const knownUser = poolUsers.find(u => u.id === user.id);
+                const userNeedsCloudSync =
+                  !knownUser ||
+                  knownUser.storeId !== activeStoreId ||
+                  knownUser.password !== user.password ||
+                  knownUser.role !== user.role ||
+                  knownUser.is2faEnabled !== user.is2faEnabled ||
+                  knownUser.totpSecret !== user.totpSecret;
+                if (userNeedsCloudSync) {
+                  saveUserToFirestore(user, activeStoreId).catch(() => {});
+                }
+
+                // 3. Background hydration from Cloud Firestore ONLY on truly empty first-time device sync
+                if (!hasLocalStoreData && !idbHasRecords && !getStoreSyncBaselineIso(activeStoreId)) {
+                  (async () => {
+                    try {
+                      const pendingOps = await getPendingWrites();
+                      const { data: remoteData, fromServer, isFullSnapshot } =
+                        await loadAppDataFromFirestoreWithMeta(activeStoreId, {
+                          skipSubcollectionsIfRecentMs: 10 * 60 * 1000,
+                        });
+                      if (remoteData) {
+                        const preMerged =
+                          pendingOps.length === 0 && fromServer && isFullSnapshot
+                            ? reconcileWithAuthoritativeCloud(dataRef.current, remoteData as AppData)
+                            : mergeAppData(dataRef.current, remoteData);
+
+                        setData(prev => {
+                          const merged =
+                            pendingOps.length === 0 && fromServer && isFullSnapshot
+                              ? reconcileWithAuthoritativeCloud(prev, remoteData as AppData)
+                              : mergeAppData(prev, remoteData);
+
+                          const rUsers = (merged.users || []).filter(
+                            u => u && u.id && (u.role !== 'admin' || u.id === user.id)
+                          );
+                          const rUpdatedUsers = rUsers.some(u => u.id === user.id)
+                            ? rUsers
+                            : [user, ...rUsers];
+
+                          const finalData: AppData = {
+                            ...merged,
+                            users: rUpdatedUsers,
+                            currentUser: prev.currentUser || user,
+                            currentRole: prev.currentRole || user.role,
+                          };
+                          saveStoredData(finalData, activeStoreId);
+                          return finalData;
+                        });
+                        if (fromServer && isFullSnapshot) {
+                          enqueuePreservedLocalSalesIfMissingFromCloud(
+                            preMerged,
+                            remoteData,
+                            activeStoreId
+                          ).catch(() => {});
+                        }
+                      }
+                    } catch (err) {
+                      console.warn('Background remote load on auth notice:', err);
+                    }
+                  })();
                 }
               })
               .catch(() => {});
-
-            // 3. Background hydration from Cloud Firestore ONLY on first-time device sync (no baseline cursor yet);
-            //    returning devices rely exclusively on real-time delta listeners attached immediately on auth
-            //    so logout/login NEVER causes duplicate reads or re-reads heavy photos!
-            processPendingWritesQueue().catch(() => {});
-            if (!getStoreSyncBaselineIso(activeStoreId)) {
-              (async () => {
-                try {
-                  const pendingOps = await getPendingWrites();
-                  const { data: remoteData, fromServer, isFullSnapshot } = await loadAppDataFromFirestoreWithMeta(
-                    activeStoreId,
-                    { skipSubcollectionsIfRecentMs: 10 * 60 * 1000 }
-                  );
-                if (remoteData) {
-                  const preMerged =
-                    pendingOps.length === 0 && fromServer && isFullSnapshot
-                      ? reconcileWithAuthoritativeCloud(dataRef.current, remoteData as AppData)
-                      : mergeAppData(dataRef.current, remoteData);
-
-                  setData(prev => {
-                    const merged =
-                      pendingOps.length === 0 && fromServer && isFullSnapshot
-                        ? reconcileWithAuthoritativeCloud(prev, remoteData as AppData)
-                        : mergeAppData(prev, remoteData);
-
-                    const rUsers = (merged.users || []).filter(
-                      u => u && u.id && (u.role !== 'admin' || u.id === user.id)
-                    );
-                    const rUpdatedUsers = rUsers.some(u => u.id === user.id) ? rUsers : [user, ...rUsers];
-
-                    const finalData: AppData = {
-                      ...merged,
-                      users: rUpdatedUsers,
-                      currentUser: prev.currentUser || user,
-                      currentRole: prev.currentRole || user.role,
-                    };
-                    saveStoredData(finalData, activeStoreId);
-                    return finalData;
-                  });
-                  if (fromServer && isFullSnapshot) {
-                    enqueuePreservedLocalSalesIfMissingFromCloud(
-                      preMerged,
-                      remoteData,
-                      activeStoreId
-                    ).catch(() => {});
-                  }
-                }
-                } catch (err) {
-                  console.warn('Background remote load on auth notice:', err);
-                }
-              })();
-            }
-
-            const knownUser = (localStoreData.users || dataRef.current.users || []).find(u => u.id === user.id);
-            const userNeedsCloudSync =
-              !knownUser ||
-              knownUser.storeId !== activeStoreId ||
-              knownUser.password !== user.password ||
-              knownUser.role !== user.role ||
-              knownUser.is2faEnabled !== user.is2faEnabled ||
-              knownUser.totpSecret !== user.totpSecret;
-            if (userNeedsCloudSync) {
-              saveUserToFirestore(user, activeStoreId).catch(() => {});
-            }
           }}
           settings={data.settings}
         />

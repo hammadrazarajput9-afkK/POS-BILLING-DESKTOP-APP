@@ -53,7 +53,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     let recentlySynced = false;
     try {
       const lastTs = Number(localStorage.getItem(USERS_SYNC_TS_KEY) || '0');
-      if (existingUsers.length > 0 && Number.isFinite(lastTs) && Date.now() - lastTs < 30 * 60 * 1000) {
+      if (existingUsers.length > 0 && Number.isFinite(lastTs) && Date.now() - lastTs < 12 * 60 * 60 * 1000) {
         recentlySynced = true;
       }
     } catch {

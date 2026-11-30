@@ -58,6 +58,7 @@ import {
   limit,
   where,
   onSnapshot,
+  deleteField,
 } from 'firebase/firestore';
 import { generateEntityId } from './id';
 import { openDB, IDBPDatabase } from 'idb';
@@ -82,6 +83,7 @@ export const SUB_COLLECTIONS = {
   STOCK_ADJUSTMENTS: 'stock_adjustments',
   PURCHASES_LEDGER: 'purchases_ledger',
   IMEI_RECORDS: 'imei_records',
+  MEDIA: 'media',
 } as const;
 
 export const STORAGE_KEY = 'MOBILE_POS_PRO_DATA_V10';
@@ -115,8 +117,22 @@ export function getLocalStorageKey(storeId?: string): string {
 
 const SYNC_BASELINE_PREFIX = 'MOBILE_POS_CLOUD_SYNC_CURSOR_';
 const MIGRATION_DONE_PREFIX = 'MOBILE_POS_MIGRATION_DONE_';
-const SYNC_CURSOR_OVERLAP_MS = 2 * 60 * 1000; // 2-minute overlap keeps delta queries tiny while catching cross-device clock skew
+const MEDIA_HASH_CACHE_PREFIX = 'MOBILE_POS_UPLOADED_MEDIA_HASHES_';
+const MEDIA_OFFLOAD_DONE_PREFIX = 'MOBILE_POS_MEDIA_OFFLOADED_V1_';
+const SYNC_CURSOR_OVERLAP_MS = 5_000; // 5-second safety floor avoids re-downloading recent docs on login/refresh
 const inFlightCloudSyncByStore = new Map<string, Promise<unknown>>();
+const inFlightMediaFetchMap = new Map<string, Promise<string | null>>();
+let inFlightBrandLogosFetch: Promise<{
+  logo?: string;
+  shopLogo?: string;
+  invoiceLogo?: string;
+  loginPageLogo?: string;
+  brandLogosHash?: string;
+} | null> | null = null;
+
+function getSyncMetaIdbKey(storeId: string): string {
+  return `__sync_meta_${storeId}`;
+}
 
 export function getStoreSyncBaselineIso(storeId?: string): string | null {
   const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
@@ -130,11 +146,82 @@ export function getStoreSyncBaselineIso(storeId?: string): string | null {
 
 export function setStoreSyncBaselineIso(storeId?: string, iso?: string): void {
   const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const nextIso = iso && parseTimeMs(iso) > 0 ? iso : new Date().toISOString();
   try {
-    localStorage.setItem(`${SYNC_BASELINE_PREFIX}${sid}`, iso || new Date().toISOString());
+    const existing = getStoreSyncBaselineIso(sid);
+    // Keep cursor monotonic unless explicitly rolling forward
+    if (existing && parseTimeMs(existing) > parseTimeMs(nextIso)) {
+      return;
+    }
+    localStorage.setItem(`${SYNC_BASELINE_PREFIX}${sid}`, nextIso);
   } catch {
     // ignore
   }
+  getIDB()
+    .then(idb =>
+      idb.put(IDB_STORE_NAME, {
+        storeId: getSyncMetaIdbKey(sid),
+        syncCursorIso: nextIso,
+        updatedAt: new Date().toISOString(),
+      })
+    )
+    .catch(() => {});
+}
+
+export function touchStoreSyncBaselineNow(storeId?: string): void {
+  const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const safeNowIso = new Date(Math.max(0, Date.now() - 2_000)).toISOString();
+  setStoreSyncBaselineIso(sid, safeNowIso);
+}
+
+export async function hydrateSyncBaselineFromIDB(storeId?: string): Promise<string | null> {
+  const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const existing = getStoreSyncBaselineIso(sid);
+  if (existing) return existing;
+  try {
+    const idb = await getIDB();
+    const rec = (await idb.get(IDB_STORE_NAME, getSyncMetaIdbKey(sid))) as
+      | { syncCursorIso?: string }
+      | undefined;
+    if (rec?.syncCursorIso && parseTimeMs(rec.syncCursorIso) > 0) {
+      try {
+        localStorage.setItem(`${SYNC_BASELINE_PREFIX}${sid}`, rec.syncCursorIso);
+      } catch {
+        // ignore
+      }
+      return rec.syncCursorIso;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function deriveCursorFromLocalData(data?: Partial<AppData> | null): string | null {
+  if (!data) return null;
+  let maxMs = parseTimeMs(data.lastModified);
+  const scanArr = (arr: any[] | undefined, fn: (x: any) => string | undefined) => {
+    if (!Array.isArray(arr)) return;
+    for (let i = 0; i < arr.length; i++) {
+      const ms = parseTimeMs(fn(arr[i]));
+      if (ms > maxMs) maxMs = ms;
+    }
+  };
+  scanArr(data.sales, s => s?.updatedAt || s?.date);
+  scanArr(data.inventory, it => it?.updatedAt || it?.createdAt);
+  scanArr(data.khata, k => k?.updatedAt || k?.lastUpdated);
+  scanArr(data.expenses, e => e?.updatedAt || e?.date);
+  scanArr(data.supplierPurchases, p => p?.updatedAt || p?.date);
+  scanArr(data.dailyClosings, d => d?.updatedAt || d?.createdAt);
+  scanArr(data.salesReturns, r => r?.updatedAt || r?.returnDate);
+  scanArr(data.stockAdjustments, a => a?.updatedAt || a?.adjustedAt);
+  scanArr(data.purchasesLedger, l => l?.updatedAt || l?.date);
+  scanArr(data.imeiRecords, r => r?.updatedAt || r?.createdAt);
+
+  if (maxMs > 0) {
+    return new Date(maxMs).toISOString();
+  }
+  return null;
 }
 
 export function clearStoreSyncBaseline(storeId?: string): void {
@@ -144,14 +231,17 @@ export function clearStoreSyncBaseline(storeId?: string): void {
   } catch {
     // ignore
   }
+  getIDB()
+    .then(idb => idb.delete(IDB_STORE_NAME, getSyncMetaIdbKey(sid)))
+    .catch(() => {});
 }
 
-function getDeltaCursorIso(storeId: string): string | null {
+function getDeltaCursorIso(storeId: string, overlapMs = SYNC_CURSOR_OVERLAP_MS): string | null {
   const baseline = getStoreSyncBaselineIso(storeId);
   if (!baseline) return null;
   const ms = parseTimeMs(baseline);
   if (ms <= 0) return null;
-  return new Date(Math.max(0, ms - SYNC_CURSOR_OVERLAP_MS)).toISOString();
+  return new Date(Math.max(0, ms - overlapMs)).toISOString();
 }
 
 export const SESSION_STORAGE_KEY = 'MOBILE_POS_ACTIVE_USER_SESSION';
@@ -633,6 +723,8 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
       imeis: Array.isArray(item.imeis) ? (item.imeis.filter(i => typeof i === 'string') as string[]) : undefined,
       status: item.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE',
       image: typeof item.image === 'string' ? item.image : undefined,
+      imageMediaId: typeof item.imageMediaId === 'string' ? item.imageMediaId : undefined,
+      imageHash: typeof item.imageHash === 'string' ? item.imageHash : undefined,
       ram: typeof item.ram === 'string' ? item.ram : undefined,
       storage: typeof item.storage === 'string' ? item.storage : undefined,
       color: typeof item.color === 'string' ? item.color : undefined,
@@ -641,6 +733,8 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
       purchasedFrom: typeof item.purchasedFrom === 'string' ? item.purchasedFrom : undefined,
       purchasedPhone: typeof item.purchasedPhone === 'string' ? item.purchasedPhone : undefined,
       purchasedCustomerImage: typeof item.purchasedCustomerImage === 'string' ? item.purchasedCustomerImage : undefined,
+      purchasedCustomerImageMediaId: typeof item.purchasedCustomerImageMediaId === 'string' ? item.purchasedCustomerImageMediaId : undefined,
+      purchasedCustomerImageHash: typeof item.purchasedCustomerImageHash === 'string' ? item.purchasedCustomerImageHash : undefined,
       purchasedCnic: typeof item.purchasedCnic === 'string' ? item.purchasedCnic : undefined,
       variants: Array.isArray(item.variants) ? (item.variants as any) : undefined,
     })),
@@ -655,6 +749,8 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
       placeId: typeof cust.placeId === 'string' ? cust.placeId : undefined,
       mapUrl: typeof cust.mapUrl === 'string' ? cust.mapUrl : undefined,
       image: typeof cust.image === 'string' ? cust.image : undefined,
+      imageMediaId: typeof cust.imageMediaId === 'string' ? cust.imageMediaId : undefined,
+      imageHash: typeof cust.imageHash === 'string' ? cust.imageHash : undefined,
       customerType: cust.customerType as KhataCustomer['customerType'],
       shopName: typeof cust.shopName === 'string' ? cust.shopName : undefined,
       city: typeof cust.city === 'string' ? cust.city : undefined,
@@ -678,6 +774,8 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
       date: typeof exp.date === 'string' ? exp.date : new Date().toISOString(),
       paymentMethod: typeof exp.paymentMethod === 'string' ? exp.paymentMethod : 'Cash',
       image: typeof exp.image === 'string' ? exp.image : undefined,
+      imageMediaId: typeof exp.imageMediaId === 'string' ? exp.imageMediaId : undefined,
+      imageHash: typeof exp.imageHash === 'string' ? exp.imageHash : undefined,
       accountId: typeof exp.accountId === 'string' ? exp.accountId : undefined,
       updatedAt: typeof exp.updatedAt === 'string' ? exp.updatedAt : undefined,
     })),
@@ -1305,6 +1403,63 @@ async function withReadTimeout<T>(promise: Promise<T>, ms = 5000): Promise<T> {
   }
 }
 
+export function computeMediaHash(dataUrl?: string | null): string {
+  if (!dataUrl || typeof dataUrl !== 'string') return '';
+  if (!dataUrl.startsWith('data:') && dataUrl.length <= 2048) return '';
+  return `m_${dataUrl.length}_${dataUrl.slice(20, 44)}_${dataUrl.slice(-24)}`;
+}
+
+function getUploadedMediaHashesMap(storeId: string): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(`${MEDIA_HASH_CACHE_PREFIX}${storeId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, string>;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function saveUploadedMediaHashesMap(storeId: string, map: Record<string, string>): void {
+  try {
+    localStorage.setItem(`${MEDIA_HASH_CACHE_PREFIX}${storeId}`, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function applyFirestoreDeleteFields(payload: Record<string, unknown>): Record<string, unknown> {
+  const deleteList = Array.isArray(payload._deleteFields)
+    ? (payload._deleteFields as string[])
+    : [];
+  const deleteNestedSettings = Array.isArray(payload._deleteNestedSettingsFields)
+    ? (payload._deleteNestedSettingsFields as string[])
+    : [];
+  if (deleteList.length === 0 && deleteNestedSettings.length === 0) {
+    return payload;
+  }
+  const copy: Record<string, unknown> = { ...payload };
+  delete copy._deleteFields;
+  delete copy._deleteNestedSettingsFields;
+  for (const field of deleteList) {
+    if (field) {
+      copy[field] = deleteField();
+    }
+  }
+  if (deleteNestedSettings.length > 0 && copy.settings && typeof copy.settings === 'object') {
+    const nextSettings: Record<string, unknown> = { ...(copy.settings as Record<string, unknown>) };
+    for (const sf of deleteNestedSettings) {
+      if (sf) {
+        nextSettings[sf] = deleteField();
+      }
+    }
+    copy.settings = nextSettings;
+  }
+  return copy;
+}
+
 async function executeDocWriteOrQueue(params: {
   op: 'set' | 'delete';
   path: string;
@@ -1338,8 +1493,15 @@ async function executeDocWriteOrQueue(params: {
     if (params.op === 'delete') {
       await awaitWriteWithQuotaAndTimeout(deleteDoc(ref));
     } else {
-      const sanitized = sanitizeForFirestore(params.data || {}) as Record<string, unknown>;
-      const payload = fitFirestorePayloadUnder1MiB(sanitized);
+      const rawCopy = { ...(params.data || {}) };
+      const deleteFields = rawCopy._deleteFields;
+      const deleteNestedSettings = rawCopy._deleteNestedSettingsFields;
+      delete rawCopy._deleteFields;
+      delete rawCopy._deleteNestedSettingsFields;
+      const sanitized = sanitizeForFirestore(rawCopy) as Record<string, unknown>;
+      if (deleteFields !== undefined) sanitized._deleteFields = deleteFields;
+      if (deleteNestedSettings !== undefined) sanitized._deleteNestedSettingsFields = deleteNestedSettings;
+      const payload = applyFirestoreDeleteFields(fitFirestorePayloadUnder1MiB(sanitized));
       const writeOp =
         params.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
       await awaitWriteWithQuotaAndTimeout(writeOp);
@@ -1457,8 +1619,14 @@ export async function processPendingWritesQueue(
         rawData.history = pendingKhataTxs;
         rawData.lastUpdated = uploadNow;
       }
+      const deleteFields = rawData._deleteFields;
+      const deleteNestedSettings = rawData._deleteNestedSettingsFields;
+      delete rawData._deleteFields;
+      delete rawData._deleteNestedSettingsFields;
       const sanitized = sanitizeForFirestore(rawData) as Record<string, unknown>;
-      return fitFirestorePayloadUnder1MiB(sanitized);
+      if (deleteFields !== undefined) sanitized._deleteFields = deleteFields;
+      if (deleteNestedSettings !== undefined) sanitized._deleteNestedSettingsFields = deleteNestedSettings;
+      return applyFirestoreDeleteFields(fitFirestorePayloadUnder1MiB(sanitized));
     };
 
     const commitSingleOpDirect = async (op: PendingWriteOp): Promise<boolean> => {
@@ -1722,8 +1890,14 @@ export async function processPendingWritesQueue(
 
         if (extraReads > 0) recordCloudRead(extraReads);
 
+        const deleteFields = finalPayload._deleteFields;
+        const deleteNestedSettings = finalPayload._deleteNestedSettingsFields;
+        delete finalPayload._deleteFields;
+        delete finalPayload._deleteNestedSettingsFields;
         const sanitized = sanitizeForFirestore(finalPayload) as Record<string, unknown>;
-        const payload = fitFirestorePayloadUnder1MiB(sanitized);
+        if (deleteFields !== undefined) sanitized._deleteFields = deleteFields;
+        if (deleteNestedSettings !== undefined) sanitized._deleteNestedSettingsFields = deleteNestedSettings;
+        const payload = applyFirestoreDeleteFields(fitFirestorePayloadUnder1MiB(sanitized));
         const writeOp =
           op.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
         await awaitWriteWithQuotaAndTimeout(writeOp, 18000);
@@ -2086,14 +2260,176 @@ export async function updateSaleInFirestore(sale: SaleRecord, targetStoreId?: st
   });
 }
 
+async function offloadInlineFieldsToMedia(
+  storeId: string,
+  payload: Record<string, unknown>,
+  fieldSpecs: Array<{
+    field: string;
+    mediaIdField: string;
+    hashField: string;
+    mediaDocId: string;
+  }>
+): Promise<Record<string, unknown>> {
+  const next: Record<string, unknown> = { ...payload };
+  const deleteList: string[] = Array.isArray(next._deleteFields)
+    ? [...(next._deleteFields as string[])]
+    : [];
+  const uploadedHashes = getUploadedMediaHashesMap(storeId);
+  let hashMapChanged = false;
+
+  for (const spec of fieldSpecs) {
+    const val = next[spec.field];
+    if (typeof val === 'string' && val.startsWith('data:') && val.length > 2048) {
+      const hash = computeMediaHash(val);
+      next[spec.mediaIdField] = spec.mediaDocId;
+      next[spec.hashField] = hash;
+      delete next[spec.field];
+      if (!deleteList.includes(spec.field)) {
+        deleteList.push(spec.field);
+      }
+      if (uploadedHashes[spec.mediaDocId] !== hash) {
+        uploadedHashes[spec.mediaDocId] = hash;
+        hashMapChanged = true;
+        await executeDocWriteOrQueue({
+          op: 'set',
+          path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.MEDIA}/${spec.mediaDocId}`,
+          data: {
+            dataUrl: val,
+            hash,
+            updatedAt: new Date().toISOString(),
+          },
+          merge: true,
+        });
+      }
+    } else if (val === '' || val === null) {
+      if (!deleteList.includes(spec.field)) deleteList.push(spec.field);
+      if (!deleteList.includes(spec.mediaIdField)) deleteList.push(spec.mediaIdField);
+      if (!deleteList.includes(spec.hashField)) deleteList.push(spec.hashField);
+      delete next[spec.field];
+      delete next[spec.mediaIdField];
+      delete next[spec.hashField];
+    }
+  }
+
+  if (hashMapChanged) {
+    saveUploadedMediaHashesMap(storeId, uploadedHashes);
+  }
+  if (deleteList.length > 0) {
+    next._deleteFields = deleteList;
+  }
+  return next;
+}
+
+export async function fetchMediaDocIfMissing(
+  storeId: string,
+  mediaDocId: string,
+  expectedHash?: string
+): Promise<string | null> {
+  if (!mediaDocId || getQuotaExceededFlag()) return null;
+  const safeStoreId = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const cacheKey = `${safeStoreId}/${mediaDocId}/${expectedHash || ''}`;
+  const existing = inFlightMediaFetchMap.get(cacheKey);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    try {
+      const authUser = await ensureAnonymousAuth();
+      if (!authUser) return null;
+      const ref = doc(db, STORES_COLLECTION, safeStoreId, SUB_COLLECTIONS.MEDIA, mediaDocId);
+      const snap = await getDoc(ref);
+      if (!snap.metadata?.fromCache) recordCloudRead(estimateReadUnits(snap.exists() ? snap.data() : {}));
+      if (!snap.exists()) return null;
+      const dataUrl = snap.data()?.dataUrl;
+      if (typeof dataUrl === 'string' && dataUrl.length > 0) {
+        const uploadedHashes = getUploadedMediaHashesMap(safeStoreId);
+        const h = snap.data()?.hash || computeMediaHash(dataUrl);
+        if (h) {
+          uploadedHashes[mediaDocId] = String(h);
+          saveUploadedMediaHashesMap(safeStoreId, uploadedHashes);
+        }
+        return dataUrl;
+      }
+      return null;
+    } catch (err) {
+      if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'read');
+      return null;
+    } finally {
+      setTimeout(() => {
+        if (inFlightMediaFetchMap.get(cacheKey) === promise) {
+          inFlightMediaFetchMap.delete(cacheKey);
+        }
+      }, 30_000);
+    }
+  })();
+
+  inFlightMediaFetchMap.set(cacheKey, promise);
+  return promise;
+}
+
+export async function fetchBrandLogosIfMissing(
+  storeId?: string
+): Promise<{
+  logo?: string;
+  shopLogo?: string;
+  invoiceLogo?: string;
+  loginPageLogo?: string;
+  brandLogosHash?: string;
+} | null> {
+  if (getQuotaExceededFlag()) return null;
+  if (inFlightBrandLogosFetch) return inFlightBrandLogosFetch;
+  const safeStoreId = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+
+  inFlightBrandLogosFetch = (async () => {
+    try {
+      const authUser = await ensureAnonymousAuth();
+      if (!authUser) return null;
+      const ref = doc(db, STORES_COLLECTION, safeStoreId, SUB_COLLECTIONS.MEDIA, 'BRAND_LOGOS');
+      const snap = await getDoc(ref);
+      if (!snap.metadata?.fromCache) recordCloudRead(estimateReadUnits(snap.exists() ? snap.data() : {}));
+      if (!snap.exists()) return null;
+      const d = snap.data() as Record<string, unknown>;
+      return {
+        logo: typeof d.logo === 'string' ? d.logo : undefined,
+        shopLogo: typeof d.shopLogo === 'string' ? d.shopLogo : undefined,
+        invoiceLogo: typeof d.invoiceLogo === 'string' ? d.invoiceLogo : undefined,
+        loginPageLogo: typeof d.loginPageLogo === 'string' ? d.loginPageLogo : undefined,
+        brandLogosHash: typeof d.brandLogosHash === 'string' ? d.brandLogosHash : undefined,
+      };
+    } catch (err) {
+      if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'read');
+      return null;
+    } finally {
+      setTimeout(() => {
+        inFlightBrandLogosFetch = null;
+      }, 30_000);
+    }
+  })();
+
+  return inFlightBrandLogosFetch;
+}
+
 export async function saveInventoryItemToFirestore(item: InventoryItem, targetStoreId?: string): Promise<void> {
   const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
   const docId = toValidFirestoreDocId(item.id, 'STK');
-  const payload = { ...item, updatedAt: item.updatedAt || new Date().toISOString() };
+  const basePayload = { ...item, updatedAt: item.updatedAt || new Date().toISOString() } as Record<string, unknown>;
+  const payload = await offloadInlineFieldsToMedia(storeId, basePayload, [
+    {
+      field: 'image',
+      mediaIdField: 'imageMediaId',
+      hashField: 'imageHash',
+      mediaDocId: `${docId}_img`,
+    },
+    {
+      field: 'purchasedCustomerImage',
+      mediaIdField: 'purchasedCustomerImageMediaId',
+      hashField: 'purchasedCustomerImageHash',
+      mediaDocId: `${docId}_cust`,
+    },
+  ]);
   await executeDocWriteOrQueue({
     op: 'set',
     path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.INVENTORY}/${docId}`,
-    data: payload as unknown as Record<string, unknown>,
+    data: payload,
     merge: true,
   });
 }
@@ -2110,11 +2446,22 @@ export async function deleteInventoryItemFromFirestore(id: string, targetStoreId
 export async function saveKhataCustomerToFirestore(customer: KhataCustomer, targetStoreId?: string): Promise<void> {
   const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
   const docId = toValidFirestoreDocId(customer.id, 'KHT');
-  const payload = { ...customer, updatedAt: customer.updatedAt || customer.lastUpdated || new Date().toISOString() };
+  const basePayload = {
+    ...customer,
+    updatedAt: customer.updatedAt || customer.lastUpdated || new Date().toISOString(),
+  } as Record<string, unknown>;
+  const payload = await offloadInlineFieldsToMedia(storeId, basePayload, [
+    {
+      field: 'image',
+      mediaIdField: 'imageMediaId',
+      hashField: 'imageHash',
+      mediaDocId: `${docId}_img`,
+    },
+  ]);
   await executeDocWriteOrQueue({
     op: 'set',
     path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.KHATA}/${docId}`,
-    data: payload as unknown as Record<string, unknown>,
+    data: payload,
     merge: true,
   });
 }
@@ -2131,11 +2478,19 @@ export async function deleteKhataCustomerFromFirestore(id: string, targetStoreId
 export async function saveExpenseItemToFirestore(expense: ExpenseItem, targetStoreId?: string): Promise<void> {
   const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
   const docId = toValidFirestoreDocId(expense.id, 'EXP');
-  const payload = { ...expense, updatedAt: expense.updatedAt || new Date().toISOString() };
+  const basePayload = { ...expense, updatedAt: expense.updatedAt || new Date().toISOString() } as Record<string, unknown>;
+  const payload = await offloadInlineFieldsToMedia(storeId, basePayload, [
+    {
+      field: 'image',
+      mediaIdField: 'imageMediaId',
+      hashField: 'imageHash',
+      mediaDocId: `${docId}_img`,
+    },
+  ]);
   await executeDocWriteOrQueue({
     op: 'set',
     path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.EXPENSES}/${docId}`,
-    data: payload as unknown as Record<string, unknown>,
+    data: payload,
     merge: true,
   });
 }
@@ -2218,11 +2573,19 @@ export async function clearActivitiesFromFirestore(activityIds: string[], target
 export async function savePurchaseToFirestore(purchase: SupplierPurchase, targetStoreId?: string): Promise<void> {
   const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
   const docId = toValidFirestoreDocId(purchase.id || purchase.billNo, 'PUR');
-  const payload = { ...purchase, updatedAt: purchase.updatedAt || new Date().toISOString() };
+  const basePayload = { ...purchase, updatedAt: purchase.updatedAt || new Date().toISOString() } as Record<string, unknown>;
+  const payload = await offloadInlineFieldsToMedia(storeId, basePayload, [
+    {
+      field: 'invoiceImage',
+      mediaIdField: 'invoiceImageMediaId',
+      hashField: 'invoiceImageHash',
+      mediaDocId: `${docId}_inv`,
+    },
+  ]);
   await executeDocWriteOrQueue({
     op: 'set',
     path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.PURCHASES}/${docId}`,
-    data: payload as unknown as Record<string, unknown>,
+    data: payload,
     merge: true,
   });
 }
@@ -2406,7 +2769,44 @@ export async function saveRootConfigToFirestore(data: Partial<AppData>, targetSt
 
   if (data.migrationDone !== undefined) configToSave.migrationDone = data.migrationDone;
   if (data.settings !== undefined) {
-    configToSave.settings = data.settings;
+    const cleanSettings: Record<string, unknown> = { ...(data.settings as unknown as Record<string, unknown>) };
+    const logoKeys = ['logo', 'shopLogo', 'invoiceLogo', 'loginPageLogo'] as const;
+    const inlineLogos: Record<string, string> = {};
+    const deletedLogoFields: string[] = [];
+    for (const lk of logoKeys) {
+      const val = cleanSettings[lk];
+      if (typeof val === 'string' && val.startsWith('data:') && val.length > 2048) {
+        inlineLogos[lk] = val;
+        delete cleanSettings[lk];
+        deletedLogoFields.push(lk);
+      }
+    }
+    if (Object.keys(inlineLogos).length > 0) {
+      const brandHash = computeMediaHash(
+        Object.entries(inlineLogos)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k}:${v}`)
+          .join('|')
+      );
+      cleanSettings.brandLogosHash = brandHash;
+      const uploadedHashes = getUploadedMediaHashesMap(storeId);
+      if (uploadedHashes['BRAND_LOGOS'] !== brandHash) {
+        uploadedHashes['BRAND_LOGOS'] = brandHash;
+        saveUploadedMediaHashesMap(storeId, uploadedHashes);
+        await executeDocWriteOrQueue({
+          op: 'set',
+          path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.MEDIA}/BRAND_LOGOS`,
+          data: {
+            ...inlineLogos,
+            brandLogosHash: brandHash,
+            updatedAt: now,
+          },
+          merge: true,
+        });
+      }
+      configToSave._deleteNestedSettingsFields = deletedLogoFields;
+    }
+    configToSave.settings = cleanSettings;
     configToSave.settingsUpdatedAt = data.settingsUpdatedAt || now;
   } else if (data.settingsUpdatedAt !== undefined) {
     configToSave.settingsUpdatedAt = data.settingsUpdatedAt;
@@ -2575,7 +2975,8 @@ export function subscribeToStoreFullData(
   // 1. Root Config & Tombstones Listener
   unsubs.push(subscribeToStoreRootConfig(storeId, callbacks.onRootConfig));
 
-  // 2. Sub-collections incremental listeners using delta cursor when baseline exists
+  // 2. Sub-collections incremental listeners using monotonic delta cursor (NEVER unbounded colRef!)
+  // Note: Audit activity logs are intentionally excluded from real-time listeners to avoid unnecessary daily reads.
   const subCollectionSpecs: Array<{ subCol: string; key: SyncCollectionKey }> = [
     { subCol: SUB_COLLECTIONS.INVENTORY, key: 'inventory' },
     { subCol: SUB_COLLECTIONS.SALES, key: 'sales' },
@@ -2587,7 +2988,6 @@ export function subscribeToStoreFullData(
     { subCol: SUB_COLLECTIONS.STOCK_ADJUSTMENTS, key: 'stockAdjustments' },
     { subCol: SUB_COLLECTIONS.PURCHASES_LEDGER, key: 'purchasesLedger' },
     { subCol: SUB_COLLECTIONS.IMEI_RECORDS, key: 'imeiRecords' },
-    { subCol: SUB_COLLECTIONS.ACTIVITIES, key: 'activities' },
   ];
 
   let subListenersAttached = false;
@@ -2600,44 +3000,42 @@ export function subscribeToStoreFullData(
     const waitForPendingInit = inFlightCloudSyncByStore.get(storeId) || Promise.resolve();
     waitForPendingInit
       .catch(() => {})
+      .then(() => hydrateSyncBaselineFromIDB(storeId))
       .then(() => ensureAnonymousAuth())
       .then((user) => {
         attachInFlight = false;
         if (!active || !user || subListenersAttached || getQuotaExceededFlag()) return;
         subListenersAttached = true;
 
-        const deltaCursor = getDeltaCursorIso(storeId);
+        // Guarantee a bounded incremental cursor so re-attaching listeners NEVER reads the entire collection
+        let deltaCursor = getDeltaCursorIso(storeId, 0);
+        if (!deltaCursor) {
+          deltaCursor = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
+          setStoreSyncBaselineIso(storeId, deltaCursor);
+        }
 
         for (const { subCol, key } of subCollectionSpecs) {
           try {
             const colRef = collection(db, STORES_COLLECTION, storeId, subCol);
-            const qRef = deltaCursor
-              ? query(colRef, where('updatedAt', '>=', deltaCursor))
-              : key === 'activities'
-              ? query(colRef, orderBy('timestamp', 'desc'), limit(60))
-              : colRef;
+            const qRef = query(colRef, where('updatedAt', '>', deltaCursor));
 
             const unsub = onSnapshot(
               qRef,
               (snapshot) => {
                 if (snapshot.metadata.hasPendingWrites) return;
 
-                if (!snapshot.metadata.fromCache && (typeof navigator === 'undefined' || navigator.onLine) && !getQuotaExceededFlag()) {
-                  const nowMs = Date.now();
-                  if (nowMs - lastBaselineTouchMs > 30_000) {
-                    lastBaselineTouchMs = nowMs;
-                    // Keep a 30s lag buffer (+ 2m overlap = 2.5m window) so reloads/logins never re-read old photos
-                    setStoreSyncBaselineIso(storeId, new Date(Math.max(0, nowMs - 30_000)).toISOString());
-                  }
-                }
-
                 const upserts: Array<{ docId: string; item: Record<string, unknown> }> = [];
                 const removals: string[] = [];
                 let serverReadUnits = 0;
+                let highestDocUpdatedAtMs = 0;
 
                 snapshot.docChanges().forEach((change) => {
                   if (change.doc.metadata.hasPendingWrites) return;
                   const docData = change.doc.data() as Record<string, unknown>;
+                  const docUpdMs = parseTimeMs(typeof docData.updatedAt === 'string' ? docData.updatedAt : undefined);
+                  if (docUpdMs > highestDocUpdatedAtMs) {
+                    highestDocUpdatedAtMs = docUpdMs;
+                  }
                   if (!change.doc.metadata.fromCache && (change.type === 'added' || change.type === 'modified')) {
                     serverReadUnits += estimateReadUnits(docData);
                   }
@@ -2650,6 +3048,17 @@ export function subscribeToStoreFullData(
                     removals.push(change.doc.id);
                   }
                 });
+
+                if (!snapshot.metadata.fromCache && (typeof navigator === 'undefined' || navigator.onLine) && !getQuotaExceededFlag()) {
+                  const nowMs = Date.now();
+                  if (highestDocUpdatedAtMs > 0) {
+                    lastBaselineTouchMs = nowMs;
+                    setStoreSyncBaselineIso(storeId, new Date(highestDocUpdatedAtMs).toISOString());
+                  } else if (nowMs - lastBaselineTouchMs > 20_000) {
+                    lastBaselineTouchMs = nowMs;
+                    setStoreSyncBaselineIso(storeId, new Date(Math.max(0, nowMs - 5_000)).toISOString());
+                  }
+                }
 
                 if (serverReadUnits > 0) {
                   recordCloudRead(serverReadUnits);
@@ -3145,12 +3554,13 @@ export async function loadAppDataFromFirestoreWithMeta(
     const activitiesQuery = lightCursor
       ? query(
           collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES),
-          where('updatedAt', '>=', lightCursor)
+          where('updatedAt', '>=', lightCursor),
+          limit(30)
         )
       : query(
           collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES),
           orderBy('timestamp', 'desc'),
-          limit(60)
+          limit(30)
         );
 
     const [
@@ -4806,17 +5216,22 @@ export async function migrateAndInitializeData(
       currentBestData = localData;
       onDataLoaded(localData);
 
-      // 2. Load IndexedDB -> merge with tombstones -> show UI immediately
+      // 2. Load IndexedDB -> hydrate sync cursor -> merge with tombstones -> show UI immediately
       try {
+        await hydrateSyncBaselineFromIDB(storeId);
         const idbData = await loadFromIndexedDB(storeId);
         if (idbData) {
-          if (
-            !getStoreSyncBaselineIso(storeId) &&
-            idbData.lastModified &&
-            parseTimeMs(idbData.lastModified) > 0 &&
-            (idbData.migrationDone || (idbData.inventory?.length || 0) > 0 || (idbData.sales?.length || 0) > 0)
-          ) {
-            setStoreSyncBaselineIso(storeId, idbData.lastModified);
+          if (!getStoreSyncBaselineIso(storeId)) {
+            const derivedCursor = deriveCursorFromLocalData(idbData);
+            if (derivedCursor) {
+              setStoreSyncBaselineIso(storeId, derivedCursor);
+            } else if (
+              idbData.migrationDone ||
+              (idbData.inventory?.length || 0) > 0 ||
+              (idbData.sales?.length || 0) > 0
+            ) {
+              setStoreSyncBaselineIso(storeId, new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString());
+            }
           }
           currentBestData = applyOfflineJournalToData(mergeAppData(localData, idbData), storeId);
           onDataLoaded(currentBestData);
@@ -4833,20 +5248,28 @@ export async function migrateAndInitializeData(
     await processPendingWritesQueue().catch(() => {});
     const remainingPendingOps = await getPendingWrites();
 
-    // Wait for login before fetching all 12 store collections unless a session is already active
+    // Wait for login before fetching all store collections unless a session is already active
     if (options?.skipCloudIfUnauthenticated && !getSavedSessionUser()) {
       onDataLoaded(currentBestData);
       return;
     }
 
-    // When a sync baseline already exists on startup, real-time delta listeners handle incremental syncs
-    // unless a catch-up window or manual refresh was requested
+    // When a sync baseline already exists on startup (or local store already has records),
+    // real-time incremental delta listeners handle updates cleanly without full re-downloads.
+    const hasLocalStoreRecords =
+      (currentBestData.inventory?.length || 0) > 0 ||
+      (currentBestData.sales?.length || 0) > 0 ||
+      (currentBestData.khata?.length || 0) > 0;
     if (
       options?.skipCloudIfBaselineExists &&
       !options?.catchUpSinceIso &&
       !options?.lightCatchUpSinceIso &&
-      getStoreSyncBaselineIso(storeId)
+      (getStoreSyncBaselineIso(storeId) || hasLocalStoreRecords)
     ) {
+      if (!getStoreSyncBaselineIso(storeId)) {
+        const derived = deriveCursorFromLocalData(currentBestData) || new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
+        setStoreSyncBaselineIso(storeId, derived);
+      }
       onDataLoaded(currentBestData);
       return;
     }
@@ -5094,4 +5517,262 @@ export function calculateStorageUsageStats(appData?: AppData | null): StorageUsa
     avgPhotoBytes,
   };
 }
+
+const inFlightMediaOffloadByStore = new Map<string, Promise<void>>();
+
+/**
+ * One-time, 0-read background migration that moves existing inline base64 photos
+ * from operational documents (`inventory`, `khata`, `expenses`, `purchases`, `stores/main_store`)
+ * into `stores/{storeId}/media/{mediaId}` without bumping `updatedAt`.
+ * Preserves every existing photo and keeps future live-sync payloads tiny (<1 KB/doc).
+ */
+export async function offloadExistingInlinePhotosOnce(
+  currentData: AppData,
+  targetStoreId?: string
+): Promise<void> {
+  const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  try {
+    if (localStorage.getItem(`${MEDIA_OFFLOAD_DONE_PREFIX}${storeId}`) === '1') {
+      return;
+    }
+  } catch {
+    // ignore storage read error
+  }
+
+  if ((typeof navigator !== 'undefined' && !navigator.onLine) || getQuotaExceededFlag()) {
+    return;
+  }
+
+  const existingPromise = inFlightMediaOffloadByStore.get(storeId);
+  if (existingPromise) return existingPromise;
+
+  const task = (async () => {
+    try {
+      const authUser = await ensureAnonymousAuth();
+      if (!authUser || getQuotaExceededFlag()) return;
+
+      const uploadedHashes = getUploadedMediaHashesMap(storeId);
+      const ops: Array<{
+        pathSegments: [string, ...string[]];
+        payload: Record<string, unknown>;
+        hashMark?: { mediaId: string; hash: string };
+      }> = [];
+      const nowIso = new Date().toISOString();
+
+      // 1. Brand logos on stores/{storeId}
+      if (currentData.settings) {
+        const logoKeys = ['logo', 'shopLogo', 'invoiceLogo', 'loginPageLogo'] as const;
+        const inlineLogos: Record<string, string> = {};
+        const settingsPatch: Record<string, unknown> = {};
+        for (const lk of logoKeys) {
+          const val = currentData.settings[lk];
+          if (typeof val === 'string' && val.startsWith('data:') && val.length > 2048) {
+            inlineLogos[lk] = val;
+            settingsPatch[lk] = deleteField();
+          }
+        }
+        if (Object.keys(inlineLogos).length > 0) {
+          const brandHash = computeMediaHash(
+            Object.entries(inlineLogos)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, v]) => `${k}:${v}`)
+              .join('|')
+          );
+          settingsPatch.brandLogosHash = brandHash;
+          if (uploadedHashes['BRAND_LOGOS'] !== brandHash) {
+            ops.push({
+              pathSegments: [STORES_COLLECTION, storeId, SUB_COLLECTIONS.MEDIA, 'BRAND_LOGOS'],
+              payload: {
+                ...inlineLogos,
+                brandLogosHash: brandHash,
+                updatedAt: nowIso,
+              },
+              hashMark: { mediaId: 'BRAND_LOGOS', hash: brandHash },
+            });
+          }
+          if (currentData.settings.brandLogosHash !== brandHash || uploadedHashes['BRAND_LOGOS'] !== brandHash) {
+            ops.push({
+              pathSegments: [STORES_COLLECTION, storeId],
+              payload: {
+                settings: settingsPatch,
+              },
+            });
+          }
+        }
+      }
+
+      const queueDocMedia = (
+        subCol: string,
+        docId: string,
+        fallbackTimestamp: string,
+        fields: Array<{
+          value?: string;
+          existingMediaId?: string;
+          existingHash?: string;
+          field: string;
+          mediaIdField: string;
+          hashField: string;
+          mediaDocId: string;
+        }>
+      ) => {
+        const parentPatch: Record<string, unknown> = {};
+        let needsParentPatch = false;
+
+        for (const f of fields) {
+          if (typeof f.value === 'string' && f.value.startsWith('data:') && f.value.length > 2048) {
+            const hash = computeMediaHash(f.value);
+            if (uploadedHashes[f.mediaDocId] !== hash) {
+              ops.push({
+                pathSegments: [STORES_COLLECTION, storeId, SUB_COLLECTIONS.MEDIA, f.mediaDocId],
+                payload: {
+                  dataUrl: f.value,
+                  hash,
+                  updatedAt: fallbackTimestamp,
+                },
+                hashMark: { mediaId: f.mediaDocId, hash },
+              });
+            }
+            if (
+              f.existingMediaId !== f.mediaDocId ||
+              f.existingHash !== hash ||
+              uploadedHashes[f.mediaDocId] !== hash
+            ) {
+              parentPatch[f.mediaIdField] = f.mediaDocId;
+              parentPatch[f.hashField] = hash;
+              parentPatch[f.field] = deleteField();
+              needsParentPatch = true;
+            }
+          }
+        }
+
+        if (needsParentPatch) {
+          ops.push({
+            pathSegments: [STORES_COLLECTION, storeId, subCol, docId],
+            payload: parentPatch,
+          });
+        }
+      };
+
+      // 2. Inventory photos & used mobile customer photos
+      for (const item of currentData.inventory || []) {
+        if (!item?.id) continue;
+        const docId = toValidFirestoreDocId(item.id, 'STK');
+        queueDocMedia(SUB_COLLECTIONS.INVENTORY, docId, item.updatedAt || item.createdAt || nowIso, [
+          {
+            value: item.image,
+            existingMediaId: item.imageMediaId,
+            existingHash: item.imageHash,
+            field: 'image',
+            mediaIdField: 'imageMediaId',
+            hashField: 'imageHash',
+            mediaDocId: `${docId}_img`,
+          },
+          {
+            value: item.purchasedCustomerImage,
+            existingMediaId: item.purchasedCustomerImageMediaId,
+            existingHash: item.purchasedCustomerImageHash,
+            field: 'purchasedCustomerImage',
+            mediaIdField: 'purchasedCustomerImageMediaId',
+            hashField: 'purchasedCustomerImageHash',
+            mediaDocId: `${docId}_cust`,
+          },
+        ]);
+      }
+
+      // 3. Khata customer photos
+      for (const cust of currentData.khata || []) {
+        if (!cust?.id) continue;
+        const docId = toValidFirestoreDocId(cust.id, 'KHT');
+        queueDocMedia(SUB_COLLECTIONS.KHATA, docId, cust.updatedAt || cust.lastUpdated || nowIso, [
+          {
+            value: cust.image,
+            existingMediaId: cust.imageMediaId,
+            existingHash: cust.imageHash,
+            field: 'image',
+            mediaIdField: 'imageMediaId',
+            hashField: 'imageHash',
+            mediaDocId: `${docId}_img`,
+          },
+        ]);
+      }
+
+      // 4. Expense receipt photos
+      for (const exp of currentData.expenses || []) {
+        if (!exp?.id) continue;
+        const docId = toValidFirestoreDocId(exp.id, 'EXP');
+        queueDocMedia(SUB_COLLECTIONS.EXPENSES, docId, exp.updatedAt || exp.date || nowIso, [
+          {
+            value: exp.image,
+            existingMediaId: exp.imageMediaId,
+            existingHash: exp.imageHash,
+            field: 'image',
+            mediaIdField: 'imageMediaId',
+            hashField: 'imageHash',
+            mediaDocId: `${docId}_img`,
+          },
+        ]);
+      }
+
+      // 5. Supplier purchase invoice photos
+      for (const pur of currentData.supplierPurchases || []) {
+        const rawId = pur?.id || pur?.billNo;
+        if (!rawId) continue;
+        const docId = toValidFirestoreDocId(rawId, 'PUR');
+        queueDocMedia(SUB_COLLECTIONS.PURCHASES, docId, pur.updatedAt || pur.date || nowIso, [
+          {
+            value: pur.invoiceImage,
+            existingMediaId: pur.invoiceImageMediaId,
+            existingHash: pur.invoiceImageHash,
+            field: 'invoiceImage',
+            mediaIdField: 'invoiceImageMediaId',
+            hashField: 'invoiceImageHash',
+            mediaDocId: `${docId}_inv`,
+          },
+        ]);
+      }
+
+      if (ops.length > 0) {
+        const chunks = chunkArray(ops, 8);
+        for (const chunk of chunks) {
+          if ((typeof navigator !== 'undefined' && !navigator.onLine) || getQuotaExceededFlag()) {
+            return;
+          }
+          const batch = writeBatch(db);
+          for (const op of chunk) {
+            const ref = doc(db, ...op.pathSegments);
+            batch.set(ref, op.payload, { merge: true });
+          }
+          await awaitWriteWithQuotaAndTimeout(batch.commit(), 25000);
+          recordCloudWrite(chunk.length);
+
+          let hashDirty = false;
+          for (const op of chunk) {
+            if (op.hashMark) {
+              uploadedHashes[op.hashMark.mediaId] = op.hashMark.hash;
+              hashDirty = true;
+            }
+          }
+          if (hashDirty) {
+            saveUploadedMediaHashesMap(storeId, uploadedHashes);
+          }
+        }
+      }
+
+      try {
+        localStorage.setItem(`${MEDIA_OFFLOAD_DONE_PREFIX}${storeId}`, '1');
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'write');
+      console.warn('Background media offload notice:', err);
+    } finally {
+      inFlightMediaOffloadByStore.delete(storeId);
+    }
+  })();
+
+  inFlightMediaOffloadByStore.set(storeId, task);
+  return task;
+}
+
 

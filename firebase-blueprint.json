@@ -114,6 +114,22 @@
         "purchasedCnic": {
           "type": "string",
           "description": "Optional seller CNIC / ID number for used mobile purchases"
+        },
+        "imageMediaId": {
+          "type": "string",
+          "description": "Reference ID in /stores/{storeId}/media for offloaded product photo"
+        },
+        "imageHash": {
+          "type": "string",
+          "description": "Content hash of offloaded product photo"
+        },
+        "purchasedCustomerImageMediaId": {
+          "type": "string",
+          "description": "Reference ID in /stores/{storeId}/media for offloaded customer photo"
+        },
+        "purchasedCustomerImageHash": {
+          "type": "string",
+          "description": "Content hash of offloaded customer photo"
         }
       }
     },
@@ -306,6 +322,17 @@
         "imei": { "type": "string", "description": "Device IMEI number" },
         "status": { "type": "string", "description": "Current status (AVAILABLE, SOLD, RETURNED)" }
       }
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Offloaded compressed photo or brand logo asset stored separately from live-sync records",
+      "type": "object",
+      "properties": {
+        "dataUrl": { "type": "string", "description": "Compressed base64 image data URL" },
+        "hash": { "type": "string", "description": "Content fingerprint hash for deduplication" },
+        "brandLogosHash": { "type": "string", "description": "Combined hash for BRAND_LOGOS document" },
+        "updatedAt": { "type": "string", "description": "ISO timestamp of last update" }
+      }
     }
   },
   "firestore": {
@@ -364,6 +391,10 @@
     "/stores/{storeId}/imei_records/{recordId}": {
       "schema": "ImeiRecord",
       "description": "Permanent IMEI lifecycle tracking records isolated per store"
+    },
+    "/stores/{storeId}/media/{mediaId}": {
+      "schema": "MediaAsset",
+      "description": "Offloaded compressed photos and brand logos fetched lazily only when missing locally"
     },
     "/pos_data/{storeId}": {
       "schema": "StoreConfig",

@@ -554,11 +554,22 @@ onLog(
   { level: 'warn' }
 );
 
-// Sign in silently and test connection once per browser session (avoids wasting server reads on reloads)
+// Sign in silently and test connection once on brand-new devices (avoids wasting server reads on every reopen)
 async function testConnection() {
   if (getQuotaExceededFlag()) return;
   try {
     if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('MOBILE_POS_BOOT_CONN_TESTED') === '1') {
+      return;
+    }
+    if (
+      typeof localStorage !== 'undefined' &&
+      (localStorage.getItem('MOBILE_POS_CLOUD_SYNC_CURSOR_main_store') ||
+        localStorage.getItem('MOBILE_POS_STORE_main_store_V10'))
+    ) {
+      await ensureAnonymousAuth();
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('MOBILE_POS_BOOT_CONN_TESTED', '1');
+      }
       return;
     }
   } catch {

@@ -25,6 +25,10 @@ export interface InventoryItem {
   purchasedPhone?: string;
   purchasedCustomerImage?: string;
   purchasedCnic?: string;
+  imageMediaId?: string;
+  imageHash?: string;
+  purchasedCustomerImageMediaId?: string;
+  purchasedCustomerImageHash?: string;
   variants?: MobileVariant[];
   updatedAt?: string;
 }
@@ -136,6 +140,8 @@ export interface KhataCustomer {
   placeId?: string;
   mapUrl?: string;
   image?: string;
+  imageMediaId?: string;
+  imageHash?: string;
   customerType?: 'retail' | 'retailer' | 'wholesaler';
   shopName?: string;
   city?: string;
@@ -177,6 +183,8 @@ export interface ExpenseItem {
   amount: number;
   date: string;
   image?: string;
+  imageMediaId?: string;
+  imageHash?: string;
   paymentMethod?: string;
   accountId?: string;
   updatedAt?: string;
@@ -392,6 +400,8 @@ export interface SupplierPurchase {
   paymentMethod: string;
   notes?: string;
   invoiceImage?: string;
+  invoiceImageMediaId?: string;
+  invoiceImageHash?: string;
   status?: PurchaseStatus;
   reversedAt?: string;
   reversedBy?: string;
@@ -444,6 +454,7 @@ export interface ShopSettings {
   lowStockThreshold?: number;
   loginPageName?: string;
   loginPageLogo?: string;
+  brandLogosHash?: string;
   showDashboardGraph?: boolean;
   salesmanPermissions?: Partial<RolePermissions>;
 }
