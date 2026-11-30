@@ -1066,23 +1066,21 @@ body,
 /* Dashboard Animations & Theme Surface Polish */
 @keyframes fadeInUp {
   from {
-    opacity: 0;
-    transform: translateY(14px) scale(0.985);
+    opacity: 0.96;
+    transform: translate3d(0, 0, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes tabEnter {
   from {
-    opacity: 0.92;
-    transform: translate3d(0, 4px, 0);
+    opacity: 0.95;
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -1107,12 +1105,11 @@ body,
 }
 
 .animate-tab-enter {
-  animation: tabEnter 0.14s cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform, opacity;
+  animation: tabEnter 0.12s ease-out;
 }
 
 .animate-card-in {
-  animation: fadeInUp 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: fadeInUp 0.12s ease-out both;
 }
 
 .animate-stagger-1,
@@ -1418,18 +1415,15 @@ button:not(:disabled):active {
 
 @keyframes modalPopIn {
   0% {
-    opacity: 0.88;
-    transform: translate3d(0, 6px, 0) scale(0.985);
+    opacity: 0.94;
   }
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 .animate-modal-pop {
-  animation: modalPopIn 0.15s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  will-change: transform, opacity;
+  animation: modalPopIn 0.12s ease-out forwards;
 }
 
 .glass-modal-backdrop {
@@ -1534,12 +1528,10 @@ button:not(:disabled):active {
    ======================================================== */
 @keyframes liquidEnter {
   from {
-    opacity: 0.94;
-    transform: translate3d(0, 4px, 0);
+    opacity: 0.95;
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -1550,7 +1542,7 @@ button:not(:disabled):active {
 }
 
 .animate-liquid-in {
-  animation: liquidEnter 0.14s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: liquidEnter 0.12s ease-out both;
 }
 
 /* Global Ambient Mesh Background (Zero-cost GPU radial gradient canvas) */
@@ -1668,6 +1660,17 @@ button:not(:disabled):active {
     -webkit-backdrop-filter: none;
     transform: translateZ(0);
     backface-visibility: hidden;
+  }
+
+  .glass-modal-backdrop {
+    background-color: rgba(15, 23, 42, 0.42);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .glass-modal-panel {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 }
 

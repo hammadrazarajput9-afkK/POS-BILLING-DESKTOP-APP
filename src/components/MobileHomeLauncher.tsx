@@ -287,7 +287,7 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
       </div>
 
       {/* Used Mobile Box (Opens full screen inventory view of used mobiles + Add shortcut) */}
-      {effectivePerms.canViewInventory && (
+      {effectivePerms.canViewUsedMobiles !== false && (
         <div className="relative z-10 space-y-1.5 shrink-0">
           <div className="flex items-center justify-between px-1.5">
             <span className="text-[11px] font-extrabold tracking-wider uppercase text-slate-500/90 dark:text-neutral-400">

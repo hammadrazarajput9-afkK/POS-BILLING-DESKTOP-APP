@@ -376,7 +376,7 @@ function AppContent() {
     });
   }, [getRootTab]);
 
-  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     if (mainScrollRef.current && mainScrollRef.current.scrollTop !== 0) {
       mainScrollRef.current.scrollTop = 0;
@@ -495,7 +495,11 @@ function AppContent() {
     if (!isAuthenticated || typeof window === 'undefined') return;
 
     allowNativeExitRef.current = false;
+    let sentinelTimerId: number | null = null;
     try {
+      if ('scrollRestoration' in window.history) {
+        window.history.scrollRestoration = 'manual';
+      }
       const currentState = window.history.state;
       if (!currentState?.posGuard && !currentState?.posGuardRoot) {
         window.history.replaceState({ posGuardRoot: true }, '');
@@ -508,7 +512,11 @@ function AppContent() {
     }
 
     const pushGuardSentinel = () => {
-      window.requestAnimationFrame(() => {
+      if (sentinelTimerId !== null) {
+        window.clearTimeout(sentinelTimerId);
+      }
+      sentinelTimerId = window.setTimeout(() => {
+        sentinelTimerId = null;
         if (allowNativeExitRef.current) return;
         try {
           if (!window.history.state?.posGuard) {
@@ -517,7 +525,7 @@ function AppContent() {
         } catch {
           // Ignore
         }
-      });
+      }, 80);
     };
 
     const handlePopState = () => {
@@ -637,7 +645,12 @@ function AppContent() {
     };
 
     window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    return () => {
+      if (sentinelTimerId !== null) {
+        window.clearTimeout(sentinelTimerId);
+      }
+      window.removeEventListener('popstate', handlePopState);
+    };
   }, [
     isAuthenticated,
     getRootTab,
@@ -2721,6 +2734,8 @@ function AppContent() {
         isOpen={isMenuOpen}
         onClose={() => setIsMenuOpen(false)}
         onOpenSettings={() => handleSelectTab('settings')}
+        onOpenUsedMobiles={() => setUsedMobilesModalOpen(true)}
+        isUsedMobilesOpen={usedMobilesModalOpen}
         settings={data.settings}
         activityCount={(data.activities || []).length}
         currentRole={data.currentRole || 'admin'}
@@ -2764,62 +2779,62 @@ function AppContent() {
           permissions={effectivePermissions}
         />
 
-        {/* Scrollable Tab Content - Keeps Mobile Home Launcher cached for instant smooth back */}
-        <main
-          ref={mainScrollRef}
-          className={`flex-1 ${
-            activeTab === 'home'
-              ? 'overflow-hidden p-2.5 pb-[calc(0.65rem+env(safe-area-inset-bottom,0px))] lg:hidden flex flex-col'
-              : activeTab === 'pos'
-              ? 'overflow-y-auto touch-pan-y p-2 sm:p-3 lg:p-3 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] lg:pb-4'
-              : 'overflow-y-auto touch-pan-y p-2.5 sm:p-5 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] lg:pb-6'
-          }`}
-        >
+        {/* Main Content Viewport - Keeps Mobile Home Launcher pre-laid-out & GPU-cached for 0ms smooth back */}
+        <main className="relative flex-1 overflow-hidden flex flex-col">
           <div
-            className={
+            aria-hidden={activeTab !== 'home'}
+            className={`lg:hidden absolute inset-0 overflow-hidden p-2.5 pb-[calc(0.65rem+env(safe-area-inset-bottom,0px))] flex flex-col transition-opacity duration-150 ease-out ${
               activeTab === 'home'
-                ? 'w-full h-full flex-1 min-h-0 flex flex-col overflow-hidden'
-                : activeTab === 'pos'
-                ? 'w-full flex flex-col lg:min-h-0'
-                : 'max-w-7xl mx-auto'
-            }
+                ? 'opacity-100 pointer-events-auto z-10'
+                : 'opacity-0 pointer-events-none z-0'
+            }`}
           >
-            <div className={activeTab === 'home' ? 'w-full h-full flex-1 min-h-0 flex flex-col overflow-hidden lg:hidden' : 'hidden'}>
-              <MobileHomeLauncher
-                currentRole={data.currentRole || 'admin'}
-                permissions={effectivePermissions}
-                shopName={data.settings.shopName}
-                currency={data.settings.currency}
-                cashInHand={homeCashSummary.cashInHand}
-                todaySales={homeCashSummary.totalSales}
-                pendingKhataTotal={homePendingKhataTotal}
-                inventoryCount={(data.inventory || []).length}
-                activityCount={(data.activities || []).length}
-                inventory={data.inventory}
-                categories={data.categories}
-                onSelectTab={handleSelectTab}
-                onOpenSettings={() => handleSelectTab('settings')}
-                onOpenAddUsedStock={() => {
-                  if (!effectivePermissions.canEditInventory) {
-                    showToast('Permission Denied: Adding stock is disabled for your role', 'error');
-                    return;
-                  }
-                  setEditStockItem(null);
-                  setStockInitialCategory(resolveUsedCategoryName(data.categories || []));
-                  setStockModalOpen(true);
-                }}
-                onEditStockItem={
-                  effectivePermissions.canEditInventory
-                    ? item => {
-                        setStockInitialCategory(undefined);
-                        setEditStockItem(item);
-                        setStockModalOpen(true);
-                      }
-                    : undefined
+            <MobileHomeLauncher
+              currentRole={data.currentRole || 'admin'}
+              permissions={effectivePermissions}
+              shopName={data.settings.shopName}
+              currency={data.settings.currency}
+              cashInHand={homeCashSummary.cashInHand}
+              todaySales={homeCashSummary.totalSales}
+              pendingKhataTotal={homePendingKhataTotal}
+              inventoryCount={(data.inventory || []).length}
+              activityCount={(data.activities || []).length}
+              inventory={data.inventory}
+              categories={data.categories}
+              onSelectTab={handleSelectTab}
+              onOpenSettings={() => handleSelectTab('settings')}
+              onOpenAddUsedStock={() => {
+                if (!effectivePermissions.canEditInventory) {
+                  showToast('Permission Denied: Adding stock is disabled for your role', 'error');
+                  return;
                 }
-                onOpenUsedMobiles={() => setUsedMobilesModalOpen(true)}
-              />
-            </div>
+                setEditStockItem(null);
+                setStockInitialCategory(resolveUsedCategoryName(data.categories || []));
+                setStockModalOpen(true);
+              }}
+              onEditStockItem={
+                effectivePermissions.canEditInventory
+                  ? item => {
+                      setStockInitialCategory(undefined);
+                      setEditStockItem(item);
+                      setStockModalOpen(true);
+                    }
+                  : undefined
+              }
+              onOpenUsedMobiles={() => setUsedMobilesModalOpen(true)}
+            />
+          </div>
+
+          {activeTab !== 'home' && (
+            <div
+              ref={mainScrollRef}
+              className={`relative z-20 flex-1 w-full overflow-y-auto touch-pan-y ${
+                activeTab === 'pos'
+                  ? 'p-2 sm:p-3 lg:p-3 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] lg:pb-4'
+                  : 'p-2.5 sm:p-5 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] lg:pb-6'
+              }`}
+            >
+              <div className={activeTab === 'pos' ? 'w-full flex flex-col lg:min-h-0' : 'max-w-7xl mx-auto'}>
 
             {activeTab === 'dashboard' && effectivePermissions.canViewDashboard && (
               <DashboardTab
@@ -3124,7 +3139,9 @@ function AppContent() {
                 }}
               />
             )}
-          </div>
+              </div>
+            </div>
+          )}
         </main>
       </div>
 

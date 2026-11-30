@@ -453,6 +453,7 @@ export interface RolePermissions {
   canProcessReturns: boolean;
   canDeleteSale: boolean;
   canViewInventory: boolean;
+  canViewUsedMobiles: boolean;
   canEditInventory: boolean;
   canDeleteInventory: boolean;
   canManagePurchases: boolean;

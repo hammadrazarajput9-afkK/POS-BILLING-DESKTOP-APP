@@ -8,6 +8,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canProcessReturns: true,
     canDeleteSale: true,
     canViewInventory: true,
+    canViewUsedMobiles: true,
     canEditInventory: true,
     canDeleteInventory: true,
     canManagePurchases: true,
@@ -35,6 +36,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canProcessReturns: false,
     canDeleteSale: false,
     canViewInventory: true,
+    canViewUsedMobiles: true,
     canEditInventory: true,
     canDeleteInventory: false,
     canManagePurchases: true,
@@ -131,6 +133,11 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
         key: 'canViewInventory',
         label: 'View Inventory Master',
         description: 'Browse stock quantities, IMEIs, and product catalog',
+      },
+      {
+        key: 'canViewUsedMobiles',
+        label: 'View Used Android / Mobiles Tab',
+        description: 'Access Used Mobiles stock, cost/sale price & seller purchase slips',
       },
       {
         key: 'canEditInventory',

@@ -1667,7 +1667,7 @@ export const StockModal: React.FC<StockModalProps> = ({
 
       const singleMissing: string[] = [];
       if (!image) singleMissing.push('Picture');
-      if (canSeeCostAndWholesale && costPrice === '') singleMissing.push('Cost Price');
+      if (canSeeCostInput && costPrice === '') singleMissing.push('Cost Price');
       if (salePrice === '') singleMissing.push('Sale Price');
       if (canSeeCostAndWholesale && wholesalePrice === '') singleMissing.push('Wholesale Price');
       if (isMobile) {

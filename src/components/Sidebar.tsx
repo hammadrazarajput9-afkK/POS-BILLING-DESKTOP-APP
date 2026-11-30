@@ -24,6 +24,8 @@ interface SidebarProps {
   isOpen: boolean;
   onClose: () => void;
   onOpenSettings: () => void;
+  onOpenUsedMobiles?: () => void;
+  isUsedMobilesOpen?: boolean;
   settings: ShopSettings;
   activityCount?: number;
   currentRole?: UserRole;
@@ -36,6 +38,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isOpen,
   onClose,
   onOpenSettings,
+  onOpenUsedMobiles,
+  isUsedMobilesOpen = false,
   settings,
   activityCount = 0,
   currentRole = 'admin',
@@ -55,6 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, visible: effectivePerms.canViewDashboard },
     { id: 'pos', label: 'POS & Billing', icon: ShoppingCart, visible: effectivePerms.canCreateSale },
     { id: 'inventory', label: 'Inventory Master', icon: Boxes, visible: effectivePerms.canViewInventory },
+    { id: 'usedMobiles', label: 'Used Mobiles', icon: Smartphone, visible: effectivePerms.canViewUsedMobiles !== false && Boolean(onOpenUsedMobiles) },
     {
       id: 'purchases',
       label: effectivePerms.canViewSupplierFinancials ? 'Purchases (Stock Inward)' : 'Stock Inward',
@@ -75,6 +80,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const handleNavClick = (id: string) => {
     if (id === 'settings') {
       onOpenSettings();
+    } else if (id === 'usedMobiles') {
+      onOpenUsedMobiles?.();
     } else {
       onSelectTab(id);
     }
@@ -145,7 +152,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <nav className="p-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] lg:pb-3 space-y-1">
             {visibleNavItems.map(item => {
               const Icon = item.icon;
-              const isActive = activeTab === item.id;
+              const isActive = item.id === 'usedMobiles' ? isUsedMobilesOpen : (!isUsedMobilesOpen && activeTab === item.id);
               return (
                 <button
                   key={item.id}

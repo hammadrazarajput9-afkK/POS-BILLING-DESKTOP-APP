@@ -99,7 +99,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="app-header ios-liquid-header min-h-[3.65rem] sm:h-16 px-2.5 pt-[calc(env(safe-area-inset-top,0px)+0.8rem)] pb-2 sm:py-0 sm:px-5 flex items-center justify-between gap-2 sm:gap-4 z-20 shrink-0 max-w-full transition-colors duration-200">
+    <header className="app-header ios-liquid-header h-[calc(3.65rem+env(safe-area-inset-top,0px))] sm:h-16 px-2.5 pt-[calc(env(safe-area-inset-top,0px)+0.55rem)] pb-2 sm:py-0 sm:px-5 flex items-center justify-between gap-2 sm:gap-4 z-20 shrink-0 max-w-full transition-colors duration-200">
       {/* Left Zone: Menu Toggle + Home + Pure Circle Logo + Full Shop Name & Active Page */}
       <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
         <button
@@ -154,9 +154,9 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Shop Name + Active Section Title */}
         <div className="min-w-0 flex-1">
-          {/* Mobile: Show FULL Shop Name cleanly without truncation + active section pill */}
+          {/* Mobile: Show Shop Name cleanly in single line without header height jump on Back */}
           <div className="sm:hidden min-w-0">
-            <h2 className="text-[12.5px] font-black text-slate-900 tracking-tight leading-[1.15] break-words">
+            <h2 className="text-[12.5px] font-black text-slate-900 tracking-tight leading-[1.15] truncate">
               {shopDisplayName}
             </h2>
             <p className="text-[10px] font-bold text-blue-600 leading-tight flex items-center gap-1 mt-0.5">

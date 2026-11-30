@@ -397,6 +397,7 @@ export const Settings: React.FC<SettingsProps> = ({
       const allowedSet = new Set<keyof RolePermissions>([
         'canCreateSale',
         'canViewInventory',
+        'canViewUsedMobiles',
         'canEditInventory',
         'canManagePurchases',
         'canManageKhata',
