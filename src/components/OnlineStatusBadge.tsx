@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Cloud,
   CloudOff,
@@ -231,9 +232,9 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
         )}
       </button>
 
-      {detailsOpen && (
+      {detailsOpen && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 glass-modal-backdrop"
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-2.5 sm:p-4 glass-modal-backdrop"
           onClick={() => setDetailsOpen(false)}
         >
           <div
@@ -627,7 +628,8 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

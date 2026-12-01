@@ -464,10 +464,12 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
       // Remove any trailing parentheses from older legacy items (e.g. "Model (Black)" -> "Model")
       const baseName = item.name.replace(/\s*\([^)]*\)\s*$/, '').trim();
       const catKey = (item.category || '').trim().toLowerCase();
+      const statusBucket = item.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE';
       // NEVER merge separate Used Mobile entries by model name — each piece has its own Cost, Sale, Condition & Seller
+      // Also NEVER merge ARCHIVED items with ACTIVE items so old archived duplicates cannot hide newly inwarded stock
       const groupKey = isUsedCategory(item.category)
-        ? `${catKey}:::${item.id}`
-        : `${catKey}:::${(baseName || item.name).toLowerCase()}`;
+        ? `${statusBucket}:::${catKey}:::${item.id}`
+        : `${statusBucket}:::${catKey}:::${(baseName || item.name).toLowerCase()}`;
 
       if (!map.has(groupKey)) {
         const initialVariants: MobileVariant[] = item.variants && item.variants.length > 0
