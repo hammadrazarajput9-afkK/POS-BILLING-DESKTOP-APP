@@ -2,6 +2,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { AppData, SaleRecord, InventoryItem, KhataCustomer, ExpenseItem, ActivityLog, SupplierPurchase } from '../types';
 import { getEffectiveSaleFigures } from './profitCalculator';
+import { getActiveSoldImeiMap } from './imeiManager';
 
 export type DateFilterType = 'today' | 'weekly' | 'monthly' | 'sixMonths' | 'yearly' | 'custom';
 
@@ -399,12 +400,16 @@ export async function generatePdfReport({
       targetInventory = targetInventory.filter(i => (i.qty || 0) <= 0);
     }
 
+    const activeSoldMap = getActiveSoldImeiMap({
+      imeiRecords: data.imeiRecords || [],
+      sales: data.sales || [],
+      salesReturns: data.salesReturns || [],
+    });
     const soldImeiSet = new Set<string>();
-    (data.imeiRecords || []).forEach(rec => {
-      if (rec?.status === 'SOLD' && rec.imei) {
-        const normKey = rec.imei.replace(/[^0-9a-zA-Z]/g, '').toLowerCase() || rec.imei.trim().toLowerCase();
-        soldImeiSet.add(normKey);
-      }
+    activeSoldMap.forEach((_val, rawLow) => {
+      const normKey = rawLow.replace(/[^0-9a-zA-Z]/g, '').toLowerCase() || rawLow;
+      soldImeiSet.add(normKey);
+      soldImeiSet.add(rawLow);
     });
 
     const getItemTotalCost = (i: InventoryItem): number => {
@@ -1127,14 +1132,31 @@ export async function generatePdfReport({
 
     yCursor += 28;
 
+    const activeSoldPurchaseImeis = getActiveSoldImeiMap({
+      imeiRecords: data.imeiRecords || [],
+      sales: data.sales || [],
+      salesReturns: data.salesReturns || [],
+    });
+
     const tableRows = filteredPurchases.map((p, idx) => {
       const isReversed = p.status === 'REVERSED';
       const itemSummaries = (p.items || [])
         .map(i => {
           const specs = [i.ram, i.storage, i.color].filter(Boolean).join('/');
-          const imeiStr = i.imeis && i.imeis.length > 0 ? i.imeis.filter(Boolean).join(', ') : i.imei;
-          let line = `${i.name}${specs ? ` [${specs}]` : ''} (x${i.qty} @ ${currency} ${i.costPrice.toLocaleString()})`;
-          if (imeiStr) line += `\nIMEI: ${imeiStr}`;
+          const itemImeis = (i.imeis && i.imeis.length > 0 ? i.imeis : i.imei ? i.imei.split(',') : [])
+            .map(s => s.trim())
+            .filter(Boolean);
+          let soldInLine = 0;
+          const annotatedImeis = itemImeis.map(im => {
+            if (activeSoldPurchaseImeis.has(im.toLowerCase())) {
+              soldInLine++;
+              return `${im} [SOLD]`;
+            }
+            return im;
+          });
+          const qtyLabel = soldInLine > 0 ? `x${i.qty}, ${soldInLine} Sold` : `x${i.qty}`;
+          let line = `${i.name}${specs ? ` [${specs}]` : ''} (${qtyLabel} @ ${currency} ${i.costPrice.toLocaleString()})`;
+          if (annotatedImeis.length > 0) line += `\nIMEI: ${annotatedImeis.join(', ')}`;
           return line;
         })
         .join('\n');
@@ -1438,19 +1460,38 @@ export async function generateSinglePurchasePdf(purchase: SupplierPurchase, data
 
   yCursor += 34;
 
+  const activeSoldSingleImeis = getActiveSoldImeiMap({
+    imeiRecords: data.imeiRecords || [],
+    sales: data.sales || [],
+    salesReturns: data.salesReturns || [],
+  });
+
   const itemRows = (purchase.items || []).map((item, idx) => {
     const specs = [item.ram, item.storage, item.color].filter(Boolean).join(' / ');
-    const imeiStr = item.imeis && item.imeis.length > 0 ? item.imeis.filter(Boolean).join(', ') : item.imei;
+    const itemImeis = (item.imeis && item.imeis.length > 0 ? item.imeis : item.imei ? item.imei.split(',') : [])
+      .map(s => s.trim())
+      .filter(Boolean);
+    let soldCount = 0;
+    const annotatedImeis = itemImeis.map(im => {
+      const soldInfo = activeSoldSingleImeis.get(im.toLowerCase());
+      if (soldInfo) {
+        soldCount++;
+        return `${im} [SOLD${soldInfo.invoiceNo ? ` #${soldInfo.invoiceNo}` : ''}]`;
+      }
+      return im;
+    });
     let desc = item.name;
     if (item.category) desc += `\nCategory: ${item.category}`;
     if (specs) desc += `  •  Specs: ${specs}`;
-    if (imeiStr) desc += `\nIMEI: ${imeiStr}`;
+    if (annotatedImeis.length > 0) desc += `\nIMEI: ${annotatedImeis.join(', ')}`;
     if (item.barcode) desc += `\nBarcode: ${item.barcode}`;
+
+    const qtyDisplay = soldCount > 0 ? `${item.qty || 0}\n(${soldCount} Sold)` : String(item.qty || 0);
 
     return [
       (idx + 1).toString(),
       desc,
-      String(item.qty || 0),
+      qtyDisplay,
       `${currency} ${(item.costPrice || 0).toLocaleString()}`,
       `${currency} ${((item.costPrice || 0) * (item.qty || 0)).toLocaleString()}`,
     ];

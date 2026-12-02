@@ -75,6 +75,8 @@ import {
   isUsedCategory,
   resolveUsedCategoryName,
   extractItemImeis,
+  getActiveSoldImeiMap,
+  repairSoldImeiConsistency,
 } from './utils/imeiManager';
 import { generateEntityId } from './utils/id';
 import { ToastProvider, useToast } from './components/Toast';
@@ -604,11 +606,16 @@ function AppContent() {
               deletedInventoryIds: recon.nextData.deletedInventoryIds,
             }, activeSid).catch(() => {});
           }
-          if (recon.recoveredUnits > 0 || recon.activatedCount > 0) {
+          if (
+            recon.recoveredUnits > 0 ||
+            recon.activatedCount > 0 ||
+            recon.cleanedSoldUnits > 0
+          ) {
             const parts: string[] = [];
             if (recon.recoveredUnits > 0) parts.push(`${recon.recoveredUnits} unit(s) synced`);
             if (recon.activatedCount > 0) parts.push(`${recon.activatedCount} archived product(s) restored`);
-            showToast(`Stock Inward auto-sync: ${parts.join(', ')} to Inventory!`, 'success');
+            if (recon.cleanedSoldUnits > 0) parts.push(`${recon.cleanedSoldUnits} sold item(s) removed from inventory`);
+            showToast(`Inventory sync: ${parts.join(', ')}!`, 'success');
           }
         }
       } finally {
@@ -616,7 +623,7 @@ function AppContent() {
       }
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [isAuthenticated, data.supplierPurchases, data.inventory, showToast]);
+  }, [isAuthenticated, data.supplierPurchases, data.inventory, data.sales, data.salesReturns, showToast]);
 
   // Quota-safe bi-directional Cloud parity check (10 count reads normally; one-time V2 full verification)
   useEffect(() => {
@@ -1552,16 +1559,22 @@ function AppContent() {
           }, activeSid).catch(() => {});
         }
       }
-      if (recoveredPurchasesCount > 0 || recon.recoveredUnits > 0 || recon.activatedCount > 0) {
+      if (
+        recoveredPurchasesCount > 0 ||
+        recon.recoveredUnits > 0 ||
+        recon.activatedCount > 0 ||
+        recon.cleanedSoldUnits > 0
+      ) {
         const parts: string[] = [];
         if (recoveredPurchasesCount > 0) parts.push(`${recoveredPurchasesCount} bill(s)`);
         if (recon.recoveredUnits > 0) parts.push(`${recon.recoveredUnits} stock unit(s) synced to Inventory`);
         if (recon.activatedCount > 0) parts.push(`${recon.activatedCount} archived product(s) restored`);
-        showToast(`Recovered: ${parts.join(', ')}!`, 'success');
+        if (recon.cleanedSoldUnits > 0) parts.push(`${recon.cleanedSoldUnits} sold item(s) cleaned from Inventory`);
+        showToast(`Recovered & synced: ${parts.join(', ')}!`, 'success');
       } else {
         showToast('Deep scan complete — all available Stock Inward records are already loaded.', 'info');
       }
-      return recoveredPurchasesCount + recon.recoveredUnits + recon.activatedCount;
+      return recoveredPurchasesCount + recon.recoveredUnits + recon.activatedCount + recon.cleanedSoldUnits;
     } catch (err) {
       console.warn('Recovery scan warning:', err);
       showToast('Could not complete cloud recovery scan', 'warning');
@@ -2331,21 +2344,9 @@ function AppContent() {
     changedImeis: import('./types').ImeiRecord[];
     recoveredUnits: number;
     activatedCount: number;
+    cleanedSoldUnits: number;
     tombstonesChanged: boolean;
   } => {
-    const purchases = sourceData.supplierPurchases || [];
-    if (purchases.length === 0) {
-      return {
-        changed: false,
-        nextData: sourceData,
-        changedItems: [],
-        changedImeis: [],
-        recoveredUnits: 0,
-        activatedCount: 0,
-        tombstonesChanged: false,
-      };
-    }
-
     const parseMsLocal = (val?: string): number => {
       if (!val) return 0;
       const t = Date.parse(val);
@@ -2356,49 +2357,67 @@ function AppContent() {
     const now = new Date().toISOString();
     const defaultCat = sourceData.categories?.[0] || 'Android Mobile';
 
-    // 1. Build sold IMEIs + reversed IMEI records lookup (never resurrect sold or explicitly reversed units)
-    const soldImeiSet = new Set<string>();
-    const imeiRecordByLower = new Map<string, import('./types').ImeiRecord>();
-    (sourceData.imeiRecords || []).forEach(r => {
-      if (!r.imei) return;
-      const low = r.imei.trim().toLowerCase();
-      imeiRecordByLower.set(low, r);
-      if (r.status === 'SOLD') soldImeiSet.add(low);
+    // Step 0: Purge any actively SOLD IMEIs still lingering in inventory and repair stale imeiRecords FIRST
+    const repairRes = repairSoldImeiConsistency({
+      inventory: sourceData.inventory || [],
+      imeiRecords: sourceData.imeiRecords || [],
+      sales: sourceData.sales || [],
+      salesReturns: sourceData.salesReturns || [],
+      now,
     });
 
-    const returnedImeisSet = new Set<string>();
+    let workingInventory = [...repairRes.inventory];
+    let nextImeiRecords = [...repairRes.imeiRecords];
+    const changedItemsMap = new Map<string, InventoryItem>();
+    repairRes.changedItems.forEach(item => changedItemsMap.set(item.id, item));
+    const cleanedSoldUnits = Math.max(repairRes.cleanedQtyCount, repairRes.cleanedImeisCount);
+
+    const soldImeiSet = new Set<string>(repairRes.activeSoldMap.keys());
+    const purchases = sourceData.supplierPurchases || [];
+
+    if (purchases.length === 0) {
+      const changedImeis = diffChangedImeiRecords(sourceData.imeiRecords || [], nextImeiRecords);
+      const changedItems = Array.from(changedItemsMap.values());
+      if (changedItems.length === 0 && changedImeis.length === 0) {
+        return {
+          changed: false,
+          nextData: sourceData,
+          changedItems: [],
+          changedImeis: [],
+          recoveredUnits: 0,
+          activatedCount: 0,
+          cleanedSoldUnits: 0,
+          tombstonesChanged: false,
+        };
+      }
+      return {
+        changed: true,
+        nextData: {
+          ...sourceData,
+          lastModified: now,
+          inventory: workingInventory,
+          imeiRecords: nextImeiRecords,
+        },
+        changedItems,
+        changedImeis,
+        recoveredUnits: 0,
+        activatedCount: 0,
+        cleanedSoldUnits,
+        tombstonesChanged: false,
+      };
+    }
+
     const soldProductNames = new Set<string>();
     (sourceData.salesReturns || []).forEach(ret => {
       (ret.items || []).forEach(ri => {
         if (ri.name) soldProductNames.add(normStr(ri.name));
-        extractItemImeis(ri).forEach(im => returnedImeisSet.add(im.toLowerCase()));
       });
     });
-
-    const latestSaleMsByProductId = new Map<string, number>();
     (sourceData.sales || []).forEach(s => {
       if (s.status === 'CANCELLED') return;
-      const sMs = parseMsLocal(s.updatedAt || s.date);
       (s.items || []).forEach(si => {
         if (si.name) soldProductNames.add(normStr(si.name));
-        if (si.id) {
-          const prev = latestSaleMsByProductId.get(si.id) || 0;
-          if (sMs > prev) latestSaleMsByProductId.set(si.id, sMs);
-        }
-        extractItemImeis(si).forEach(im => {
-          const low = im.toLowerCase();
-          if (!imeiRecordByLower.has(low) && !returnedImeisSet.has(low)) {
-            soldImeiSet.add(low);
-          }
-        });
       });
-    });
-    (sourceData.stockAdjustments || []).forEach(adj => {
-      if (adj.productId) {
-        const aMs = parseMsLocal(adj.updatedAt || adj.adjustedAt);
-        const prev = latestSaleMsByProductId.get(adj.productId) || 0;
-        if (aMs > prev) latestSaleMsByProductId.set(adj.productId, aMs);
-      }
     });
 
     // 2. Map active purchases & IMEIs
@@ -2418,15 +2437,13 @@ function AppContent() {
       });
     });
 
-    let workingInventory = [...(sourceData.inventory || [])];
-    const changedItemsMap = new Map<string, InventoryItem>();
     let nextDeletedIds = sourceData.deletedIds;
     let nextDeletedInventoryIds = sourceData.deletedInventoryIds;
     let tombstonesChanged = false;
     let activatedCount = 0;
     let recoveredUnits = 0;
 
-    // Pass 1: Reactivate any ARCHIVED item whose stock came from an active purchase (archived BEFORE/AT purchase time)
+    // Pass 1: Reactivate any ARCHIVED item whose UNSOLD stock came from an active purchase
     workingInventory = workingInventory.map(inv => {
       if (inv.status !== 'ARCHIVED' || (Number(inv.qty) || 0) <= 0) return inv;
       const invImeis = extractItemImeis(inv);
@@ -2469,9 +2486,8 @@ function AppContent() {
       }
     >();
 
-    // Pass 2: Recover missing Stock Inward units cleanly
+    // Pass 2: Recover missing unsold Stock Inward units cleanly (never resurrecting sold items/IMEIs)
     for (const p of activePurchases) {
-      const pMs = parseMsLocal(p.updatedAt || p.date);
       const billKey = p.id || p.billNo;
       for (let idx = 0; idx < (p.items || []).length; idx++) {
         const purchaseItem = p.items[idx];
@@ -2550,66 +2566,39 @@ function AppContent() {
             imeiRegGroups.set(gKey, group);
           }
         } else if (billKey) {
-          const lineKey = `${billKey}::${idx}`;
-          if (reconciledNonImeiSet.has(lineKey)) continue;
+          const lineKey = purchaseItem.id ? `${billKey}::id:${purchaseItem.id}` : `${billKey}::${idx}`;
+          const legacyKey = `${billKey}::${idx}`;
+          if (reconciledNonImeiSet.has(lineKey) || reconciledNonImeiSet.has(legacyKey)) continue;
 
           const matchIdx = findPurchaseInventoryMatchIndex(workingInventory, purchaseItem);
-          if (matchIdx < 0) {
-            if (!soldProductNames.has(normStr(purchaseItem.name))) {
-              const res = applyPurchaseItemToInventory(
-                workingInventory,
-                { ...purchaseItem, qty: qtyNum },
-                now,
-                defaultCat
-              );
-              workingInventory = res.nextList;
-              changedItemsMap.set(res.changedItem.id, res.changedItem);
-              recoveredUnits += qtyNum;
+          if (matchIdx < 0 && !soldProductNames.has(normStr(purchaseItem.name))) {
+            const res = applyPurchaseItemToInventory(
+              workingInventory,
+              { ...purchaseItem, qty: qtyNum },
+              now,
+              defaultCat
+            );
+            workingInventory = res.nextList;
+            changedItemsMap.set(res.changedItem.id, res.changedItem);
+            recoveredUnits += qtyNum;
 
-              const tombRes = removeTombstoneFromMap(
-                nextDeletedIds,
-                'inventory',
-                res.changedItem.id,
-                nextDeletedInventoryIds
-              );
-              if (tombRes.deletedIds !== nextDeletedIds || tombRes.deletedInventoryIds !== nextDeletedInventoryIds) {
-                nextDeletedIds = tombRes.deletedIds;
-                nextDeletedInventoryIds = tombRes.deletedInventoryIds;
-                tombstonesChanged = true;
-              }
+            const tombRes = removeTombstoneFromMap(
+              nextDeletedIds,
+              'inventory',
+              res.changedItem.id,
+              nextDeletedInventoryIds
+            );
+            if (tombRes.deletedIds !== nextDeletedIds || tombRes.deletedInventoryIds !== nextDeletedInventoryIds) {
+              nextDeletedIds = tombRes.deletedIds;
+              nextDeletedInventoryIds = tombRes.deletedInventoryIds;
+              tombstonesChanged = true;
             }
-            reconciledNonImeiSet.add(lineKey);
-            nonImeiSetMutated = true;
-          } else {
-            const matchedInv = workingInventory[matchIdx];
-            const invMs = parseMsLocal(matchedInv.updatedAt || matchedInv.createdAt);
-            const lastOutMs = latestSaleMsByProductId.get(matchedInv.id) || 0;
-            if (p.updatedAt && matchedInv.updatedAt && invMs > 0 && pMs > 0 && invMs + 2000 < pMs && lastOutMs < pMs) {
-              const res = applyPurchaseItemToInventory(
-                workingInventory,
-                { ...purchaseItem, qty: qtyNum },
-                now,
-                defaultCat
-              );
-              workingInventory = res.nextList;
-              changedItemsMap.set(res.changedItem.id, res.changedItem);
-              recoveredUnits += qtyNum;
-
-              const tombRes = removeTombstoneFromMap(
-                nextDeletedIds,
-                'inventory',
-                res.changedItem.id,
-                nextDeletedInventoryIds
-              );
-              if (tombRes.deletedIds !== nextDeletedIds || tombRes.deletedInventoryIds !== nextDeletedInventoryIds) {
-                nextDeletedIds = tombRes.deletedIds;
-                nextDeletedInventoryIds = tombRes.deletedInventoryIds;
-                tombstonesChanged = true;
-              }
-            }
-            reconciledNonImeiSet.add(lineKey);
-            nonImeiSetMutated = true;
           }
+          // Mark as reconciled whenever inventory already exists OR product has sales history
+          // so editing a bill or multi-device sync never double-adds non-IMEI sold stock
+          reconciledNonImeiSet.add(lineKey);
+          reconciledNonImeiSet.add(legacyKey);
+          nonImeiSetMutated = true;
         }
       }
     }
@@ -2618,7 +2607,6 @@ function AppContent() {
       writeReconciledNonImeiSet(storeId, reconciledNonImeiSet);
     }
 
-    let nextImeiRecords = sourceData.imeiRecords || [];
     imeiRegGroups.forEach(group => {
       nextImeiRecords = recordImeisAvailable({
         items: group.entries,
@@ -2640,6 +2628,7 @@ function AppContent() {
         changedImeis: [],
         recoveredUnits: 0,
         activatedCount: 0,
+        cleanedSoldUnits: 0,
         tombstonesChanged: false,
       };
     }
@@ -2658,6 +2647,7 @@ function AppContent() {
       changedImeis,
       recoveredUnits,
       activatedCount,
+      cleanedSoldUnits,
       tombstonesChanged,
     };
   };
@@ -2960,56 +2950,127 @@ function AppContent() {
     };
 
     const changedInventoryMap = new Map<string, InventoryItem>();
-    let updatedInventory = [...(baseData.inventory || [])];
+    const preRepair = repairSoldImeiConsistency({
+      inventory: baseData.inventory || [],
+      imeiRecords: baseData.imeiRecords || [],
+      sales: baseData.sales || [],
+      salesReturns: baseData.salesReturns || [],
+      now,
+    });
+    preRepair.changedItems.forEach(ci => changedInventoryMap.set(ci.id, ci));
+    let updatedInventory = [...preRepair.inventory];
     const unsoldOldImeisAll: string[] = [];
+    const soldImeiSet = new Set<string>(preRepair.activeSoldMap.keys());
 
-    // Identify IMEIs from this bill that have ALREADY been sold (so editing prices NEVER resurrects sold units/IMEIs)
-    const soldImeiSet = new Set<string>();
-    const imeiRecordStatusMap = new Map<string, string>();
-    (baseData.imeiRecords || []).forEach(r => {
-      if (r.imei) {
-        const lower = r.imei.trim().toLowerCase();
-        imeiRecordStatusMap.set(lower, r.status);
-        if (r.status === 'SOLD') soldImeiSet.add(lower);
+    // Match new items 1-to-1 with old items by ID -> shared IMEI -> normalized specs/name (not fragile array index)
+    const normMatch = (s?: string) => (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const matchedOldIdxForNewIdx = new Map<number, number>();
+    const usedOldIndices = new Set<number>();
+
+    // Pass A: Match by preserved PurchaseItem.id
+    updatedPurchase.items.forEach((newItem, newIdx) => {
+      if (!newItem.id) return;
+      const oldIdx = oldPurchase.items.findIndex((o, oi) => !usedOldIndices.has(oi) && o.id === newItem.id);
+      if (oldIdx >= 0) {
+        matchedOldIdxForNewIdx.set(newIdx, oldIdx);
+        usedOldIndices.add(oldIdx);
       }
     });
-    const returnedImeisSet = new Set<string>();
-    (baseData.salesReturns || []).forEach(ret => {
-      (ret.items || []).forEach(ri => {
-        extractItemImeis(ri).forEach(im => returnedImeisSet.add(im.toLowerCase()));
-      });
+    // Pass B: Match by shared IMEI
+    updatedPurchase.items.forEach((newItem, newIdx) => {
+      if (matchedOldIdxForNewIdx.has(newIdx)) return;
+      const nSet = new Set(extractItemImeis(newItem).map(i => i.toLowerCase()));
+      if (nSet.size === 0) return;
+      const oldIdx = oldPurchase.items.findIndex(
+        (o, oi) => !usedOldIndices.has(oi) && extractItemImeis(o).some(im => nSet.has(im.toLowerCase()))
+      );
+      if (oldIdx >= 0) {
+        matchedOldIdxForNewIdx.set(newIdx, oldIdx);
+        usedOldIndices.add(oldIdx);
+      }
     });
-    (baseData.sales || []).forEach(s => {
-      if (s.status === 'CANCELLED') return;
-      (s.items || []).forEach(si => {
-        extractItemImeis(si).forEach(im => {
-          const lower = im.toLowerCase();
-          if (!imeiRecordStatusMap.has(lower) && !returnedImeisSet.has(lower)) {
-            soldImeiSet.add(lower);
-          }
-        });
-      });
+    // Pass C: Match by normalized exact name + category + specs + barcode
+    updatedPurchase.items.forEach((newItem, newIdx) => {
+      if (matchedOldIdxForNewIdx.has(newIdx)) return;
+      const oldIdx = oldPurchase.items.findIndex(
+        (o, oi) =>
+          !usedOldIndices.has(oi) &&
+          normMatch(o.name) === normMatch(newItem.name) &&
+          normMatch(o.category) === normMatch(newItem.category) &&
+          normMatch(o.barcode) === normMatch(newItem.barcode) &&
+          normMatch(o.ram) === normMatch(newItem.ram) &&
+          normMatch(o.storage) === normMatch(newItem.storage) &&
+          normMatch(o.color) === normMatch(newItem.color)
+      );
+      if (oldIdx >= 0) {
+        matchedOldIdxForNewIdx.set(newIdx, oldIdx);
+        usedOldIndices.add(oldIdx);
+      }
+    });
+    // Pass D: Loose match by normalized name + category
+    updatedPurchase.items.forEach((newItem, newIdx) => {
+      if (matchedOldIdxForNewIdx.has(newIdx)) return;
+      const oldIdx = oldPurchase.items.findIndex(
+        (o, oi) =>
+          !usedOldIndices.has(oi) &&
+          normMatch(o.name) === normMatch(newItem.name) &&
+          normMatch(o.category) === normMatch(newItem.category)
+      );
+      if (oldIdx >= 0) {
+        matchedOldIdxForNewIdx.set(newIdx, oldIdx);
+        usedOldIndices.add(oldIdx);
+      }
     });
 
-    const soldDeductionByLineIdx = new Map<number, number>();
+    const soldDeductionByOldIdx = new Map<number, number>();
+    const matchedUsedInvIdByOldIdx = new Map<number, string>();
+
+    const findOldItemInventoryIdx = (list: InventoryItem[], targetItem: PurchaseItem): number => {
+      const targetImeis = extractItemImeis(targetItem);
+      if (targetImeis.length > 0) {
+        const imSet = new Set(targetImeis.map(i => i.toLowerCase()));
+        const byIm = list.findIndex(inv => extractItemImeis(inv).some(im => imSet.has(im.toLowerCase())));
+        if (byIm >= 0) return byIm;
+      }
+      const standardIdx = findPurchaseInventoryMatchIndex(list, targetItem);
+      if (standardIdx >= 0) return standardIdx;
+      if (isUsedCategory(targetItem.category)) {
+        return list.findIndex(
+          inv =>
+            normMatch(inv.name) === normMatch(targetItem.name) &&
+            normMatch(inv.category) === normMatch(targetItem.category) &&
+            Number(inv.costPrice || 0) === Number(targetItem.costPrice || 0) &&
+            Number(inv.salePrice || 0) === Number(targetItem.salePrice || 0)
+        );
+      }
+      return -1;
+    };
 
     // 1. Roll back ONLY unsold purchase units & IMEIs from inventory (variant-aware)
-    oldPurchase.items.forEach((oldItem, idx) => {
+    oldPurchase.items.forEach((oldItem, oldIdx) => {
       const oldImeis = extractItemImeis(oldItem);
+      const preMatchIdx = findOldItemInventoryIdx(updatedInventory, oldItem);
+      if (preMatchIdx >= 0 && isUsedCategory(oldItem.category)) {
+        matchedUsedInvIdByOldIdx.set(oldIdx, updatedInventory[preMatchIdx].id);
+      }
+      const availInInv = preMatchIdx >= 0 ? Math.max(0, Number(updatedInventory[preMatchIdx].qty) || 0) : 0;
+
       if (oldImeis.length > 0) {
         const soldOld = oldImeis.filter(im => soldImeiSet.has(im.toLowerCase()));
         const unsoldOld = oldImeis.filter(im => !soldImeiSet.has(im.toLowerCase()));
-        const soldCount = soldOld.length;
-        soldDeductionByLineIdx.set(idx, soldCount);
-        const unsoldQty = Math.max(0, oldItem.qty - soldCount);
+        const soldByImeiCount = soldOld.length;
+        const theoreticalUnsoldQty = Math.max(0, (Number(oldItem.qty) || 0) - soldByImeiCount);
+        const actualRollbackQty = Math.min(theoreticalUnsoldQty, availInInv);
+        const extraMissingNonImeiUnits = Math.max(0, theoreticalUnsoldQty - actualRollbackQty);
+        soldDeductionByOldIdx.set(oldIdx, soldByImeiCount + extraMissingNonImeiUnits);
         unsoldOldImeisAll.push(...unsoldOld);
 
-        if (unsoldQty > 0 || unsoldOld.length > 0) {
+        if (actualRollbackQty > 0 || unsoldOld.length > 0) {
           const rb = rollbackPurchaseItemFromInventory(
             updatedInventory,
             {
               ...oldItem,
-              qty: unsoldQty,
+              qty: actualRollbackQty,
               imeis: unsoldOld.length > 0 ? unsoldOld : undefined,
               imei: unsoldOld.length > 0 ? unsoldOld.join(', ') : undefined,
             },
@@ -3021,11 +3082,9 @@ function AppContent() {
           }
         }
       } else {
-        const matchIdx = findPurchaseInventoryMatchIndex(updatedInventory, oldItem);
-        const availInInv = matchIdx >= 0 ? Math.max(0, Number(updatedInventory[matchIdx].qty) || 0) : 0;
-        const actualRollbackQty = Math.min(oldItem.qty, availInInv);
-        const missingSoldQty = Math.max(0, oldItem.qty - actualRollbackQty);
-        soldDeductionByLineIdx.set(idx, missingSoldQty);
+        const actualRollbackQty = Math.min(Number(oldItem.qty) || 0, availInInv);
+        const missingSoldQty = Math.max(0, (Number(oldItem.qty) || 0) - actualRollbackQty);
+        soldDeductionByOldIdx.set(oldIdx, missingSoldQty);
 
         if (actualRollbackQty > 0) {
           const rb = rollbackPurchaseItemFromInventory(
@@ -3044,8 +3103,9 @@ function AppContent() {
     const nextImeiRecords = recordImeisReversed({
       purchaseBillNo: oldPurchase.billNo,
       reversedImeis: unsoldOldImeisAll,
-      existingImeiRecords: baseData.imeiRecords || [],
+      existingImeiRecords: preRepair.imeiRecords,
       preserveSoldRecords: true,
+      activeSoldImeiSet: soldImeiSet,
     });
 
     const itemsToRegisterImeis: { id: string; name: string; category?: string; imei?: string; imeis?: string[] }[] = [];
@@ -3055,30 +3115,94 @@ function AppContent() {
       const reconciledNonImeiSet = readReconciledNonImeiSet(DEFAULT_STORE_ID);
       let nonImeiMutated = false;
       updatedPurchase.items.forEach((purchaseItem, idx) => {
+        const matchedOldIdx = matchedOldIdxForNewIdx.get(idx);
         const pImeis = extractItemImeis(purchaseItem);
         const unsoldNewImeis = pImeis.filter(im => !soldImeiSet.has(im.toLowerCase()));
+        const soldImeisInNewCount = pImeis.length - unsoldNewImeis.length;
+        const soldFromMatchedOld = matchedOldIdx !== undefined ? soldDeductionByOldIdx.get(matchedOldIdx) || 0 : 0;
         const soldCountInLine =
           pImeis.length > 0
-            ? pImeis.length - unsoldNewImeis.length
-            : soldDeductionByLineIdx.get(idx) || 0;
-        const reapplyQty = Math.max(0, purchaseItem.qty - soldCountInLine);
+            ? Math.max(soldImeisInNewCount, soldFromMatchedOld)
+            : soldFromMatchedOld;
+        const reapplyQty = Math.max(0, (Number(purchaseItem.qty) || 0) - soldCountInLine);
 
         if (reapplyQty > 0 || unsoldNewImeis.length > 0) {
-          const res = applyPurchaseItemToInventory(
-            updatedInventory,
-            {
-              ...purchaseItem,
-              qty: reapplyQty,
+          // For Used Mobiles edited in-place: update the existing matched Used Mobile card rather than spawning a duplicate
+          const existingUsedId = matchedOldIdx !== undefined ? matchedUsedInvIdByOldIdx.get(matchedOldIdx) : undefined;
+          const existingUsedIdx =
+            existingUsedId && isUsedCategory(purchaseItem.category)
+              ? updatedInventory.findIndex(inv => inv.id === existingUsedId)
+              : -1;
+
+          if (existingUsedIdx >= 0) {
+            const prevUsed = updatedInventory[existingUsedIdx];
+            const pSale = purchaseItem.salePrice && Number(purchaseItem.salePrice) > 0 ? Number(purchaseItem.salePrice) : prevUsed.salePrice;
+            const pWhs = purchaseItem.wholesalePrice !== undefined && Number(purchaseItem.wholesalePrice) > 0 ? Number(purchaseItem.wholesalePrice) : prevUsed.wholesalePrice;
+            const pCost = Number(purchaseItem.costPrice) || prevUsed.costPrice;
+            const pNote = (purchaseItem.note || '').trim() || prevUsed.note;
+            const mergedQty = Math.max(0, Number(prevUsed.qty) || 0) + reapplyQty;
+            const updatedUsedItem: InventoryItem = {
+              ...prevUsed,
+              name: purchaseItem.name,
+              category: purchaseItem.category || prevUsed.category,
+              costPrice: pCost,
+              salePrice: pSale,
+              wholesalePrice: pWhs,
+              qty: mergedQty,
+              ram: purchaseItem.ram || prevUsed.ram,
+              storage: purchaseItem.storage || prevUsed.storage,
+              color: purchaseItem.color || prevUsed.color,
+              note: pNote,
+              barcode: purchaseItem.barcode || prevUsed.barcode,
+              imei: unsoldNewImeis[0] || undefined,
               imeis: unsoldNewImeis.length > 0 ? unsoldNewImeis : undefined,
-              imei: unsoldNewImeis.length > 0 ? unsoldNewImeis.join(', ') : undefined,
-            },
-            now,
-            defaultCat
-          );
-          updatedInventory = res.nextList;
-          changedInventoryMap.set(res.changedItem.id, res.changedItem);
-          itemsToRegisterImeis.push(res.imeiEntry);
+              variants:
+                purchaseItem.ram || purchaseItem.storage || purchaseItem.color || unsoldNewImeis.length > 0
+                  ? [
+                      {
+                        id: prevUsed.variants?.[0]?.id || generateEntityId('VAR'),
+                        ram: purchaseItem.ram || '',
+                        storage: purchaseItem.storage || '',
+                        color: purchaseItem.color || '',
+                        costPrice: pCost,
+                        salePrice: pSale,
+                        wholesalePrice: pWhs,
+                        qty: mergedQty,
+                        imeis: unsoldNewImeis,
+                        note: pNote,
+                      },
+                    ]
+                  : undefined,
+              status: mergedQty > 0 ? 'ACTIVE' : prevUsed.status || 'ACTIVE',
+              updatedAt: now,
+            };
+            updatedInventory = updatedInventory.map((inv, invI) => (invI === existingUsedIdx ? updatedUsedItem : inv));
+            changedInventoryMap.set(updatedUsedItem.id, updatedUsedItem);
+            itemsToRegisterImeis.push({
+              id: updatedUsedItem.id,
+              name: updatedUsedItem.name,
+              category: updatedUsedItem.category,
+              imeis: unsoldNewImeis,
+            });
+          } else {
+            const res = applyPurchaseItemToInventory(
+              updatedInventory,
+              {
+                ...purchaseItem,
+                qty: reapplyQty,
+                imeis: unsoldNewImeis.length > 0 ? unsoldNewImeis : undefined,
+                imei: unsoldNewImeis.length > 0 ? unsoldNewImeis.join(', ') : undefined,
+              },
+              now,
+              defaultCat
+            );
+            updatedInventory = res.nextList;
+            changedInventoryMap.set(res.changedItem.id, res.changedItem);
+            itemsToRegisterImeis.push(res.imeiEntry);
+          }
+
           if (pImeis.length === 0) {
+            if (purchaseItem.id) reconciledNonImeiSet.add(`${updatedPurchase.id}::id:${purchaseItem.id}`);
             reconciledNonImeiSet.add(`${updatedPurchase.id}::${idx}`);
             nonImeiMutated = true;
           }
@@ -3204,25 +3328,50 @@ function AppContent() {
       return;
     }
 
-    const changedInventory: InventoryItem[] = [];
-    let updatedInventory = [...(baseData.inventory || [])];
-    const allPurchaseImeis: string[] = [];
     const revInvNow = new Date().toISOString();
+    const activeSoldMap = getActiveSoldImeiMap({
+      imeiRecords: baseData.imeiRecords || [],
+      sales: baseData.sales || [],
+      salesReturns: baseData.salesReturns || [],
+    });
+    const soldImeiSet = new Set<string>(activeSoldMap.keys());
+    const changedInventoryMap = new Map<string, InventoryItem>();
+    let updatedInventory = [...(baseData.inventory || [])];
+    const unsoldPurchaseImeis: string[] = [];
 
     purchase.items.forEach(purchaseItem => {
-      const rb = rollbackPurchaseItemFromInventory(updatedInventory, purchaseItem, revInvNow);
-      updatedInventory = rb.nextList;
-      allPurchaseImeis.push(...rb.oldItemImeis);
-      if (rb.changedItem) {
-        changedInventory.push(rb.changedItem);
+      const pImeis = extractItemImeis(purchaseItem);
+      const soldImeis = pImeis.filter(im => soldImeiSet.has(im.toLowerCase()));
+      const unsoldImeis = pImeis.filter(im => !soldImeiSet.has(im.toLowerCase()));
+      const unsoldQty = pImeis.length > 0 ? Math.max(0, purchaseItem.qty - soldImeis.length) : purchaseItem.qty;
+      unsoldPurchaseImeis.push(...unsoldImeis);
+
+      if (unsoldQty > 0 || unsoldImeis.length > 0) {
+        const rb = rollbackPurchaseItemFromInventory(
+          updatedInventory,
+          {
+            ...purchaseItem,
+            qty: unsoldQty,
+            imeis: unsoldImeis.length > 0 ? unsoldImeis : undefined,
+            imei: unsoldImeis.length > 0 ? unsoldImeis.join(', ') : undefined,
+          },
+          revInvNow
+        );
+        updatedInventory = rb.nextList;
+        if (rb.changedItem) {
+          changedInventoryMap.set(rb.changedItem.id, rb.changedItem);
+        }
       }
     });
+    const changedInventory = Array.from(changedInventoryMap.values());
 
     const revNow = new Date().toISOString();
     const syncedImeis = recordImeisReversed({
       purchaseBillNo: purchase.billNo,
-      reversedImeis: allPurchaseImeis,
+      reversedImeis: unsoldPurchaseImeis,
       existingImeiRecords: baseData.imeiRecords || [],
+      preserveSoldRecords: true,
+      activeSoldImeiSet: soldImeiSet,
     });
 
     const syncedLedger = (baseData.purchasesLedger || []).map(entry => {

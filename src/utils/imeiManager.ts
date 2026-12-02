@@ -292,7 +292,7 @@ export function getActiveSoldImeiMap({
   };
 
   for (const ret of salesReturns) {
-    const retTime = parseTime(ret.returnDate || ret.updatedAt);
+    const retTime = Math.max(parseTime(ret.returnDate), parseTime(ret.updatedAt));
     const origInvLower = (ret.originalInvNo || '').trim().toLowerCase();
     for (const retItem of ret.items || []) {
       const retItemImeis = extractItemImeis(retItem);
@@ -400,12 +400,18 @@ export function getActiveSoldImeiMap({
       }
     } else {
       // rec.status is AVAILABLE / RETURNED
-      // Clear stale sale match unless an active un-returned sale happened strictly AFTER this record was restored
-      if (activeSale && activeSale.time > recTime) {
-        soldImeis.set(lower, {
-          invoiceNo: activeSale.invoiceNo,
-          soldDate: activeSale.soldDate,
-        });
+      // Note: An AVAILABLE record (e.g. from Stock Inward edit, sync, or backdated sale) must NEVER
+      // erase a verified un-returned active sale in `sales`. Only an explicit RETURNED record strictly
+      // newer than `activeSale.time` (or absence of any active sale) clears the sold flag.
+      if (activeSale) {
+        if (rec.status === 'RETURNED' && recTime > activeSale.time) {
+          soldImeis.delete(lower);
+        } else {
+          soldImeis.set(lower, {
+            invoiceNo: activeSale.invoiceNo,
+            soldDate: activeSale.soldDate,
+          });
+        }
       } else {
         soldImeis.delete(lower);
       }
@@ -820,6 +826,167 @@ export function recordImeisReturned({
 }
 
 /**
+ * Removes any actively SOLD IMEIs that are still lingering inside `inventory` items/variants
+ * (e.g., from past bill edits or reconciliation) and ensures their `imeiRecords` are marked SOLD.
+ * Only mutates items/records that actually need repair so Firestore writes remain minimal.
+ */
+export function repairSoldImeiConsistency({
+  inventory = [],
+  imeiRecords = [],
+  sales = [],
+  salesReturns = [],
+  now = new Date().toISOString(),
+}: {
+  inventory?: InventoryItem[];
+  imeiRecords?: ImeiRecord[];
+  sales?: SaleRecord[];
+  salesReturns?: SalesReturnRecord[];
+  now?: string;
+}): {
+  inventory: InventoryItem[];
+  imeiRecords: ImeiRecord[];
+  changedItems: InventoryItem[];
+  cleanedImeisCount: number;
+  cleanedQtyCount: number;
+  activeSoldMap: Map<string, { invoiceNo?: string; soldDate?: string }>;
+} {
+  const activeSoldMap = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+  const splitTokens = (val?: string | string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const arr = Array.isArray(val) ? val : val ? [val] : [];
+    for (const entry of arr) {
+      for (const part of String(entry || '').split(/[,;\r\n]+/)) {
+        const clean = part.trim();
+        if (!clean) continue;
+        const low = clean.toLowerCase();
+        if (!seen.has(low)) {
+          seen.add(low);
+          out.push(clean);
+        }
+      }
+    }
+    return out;
+  };
+
+  // 1. Repair stale imeiRecords that are actively sold in `sales` but still marked AVAILABLE/RETURNED
+  const nextImeiRecords = imeiRecords.map(rec => {
+    const low = (rec.imei || '').trim().toLowerCase();
+    if (!low) return rec;
+    const soldInfo = activeSoldMap.get(low);
+    if (soldInfo && rec.status !== 'SOLD') {
+      return {
+        ...rec,
+        status: 'SOLD' as const,
+        invoiceNo: rec.invoiceNo || soldInfo.invoiceNo,
+        soldDate: rec.soldDate || soldInfo.soldDate || now,
+        updatedAt: now,
+      };
+    }
+    return rec;
+  });
+
+  // 2. Strip any sold IMEIs sitting inside inventory items / variants and deduct erroneously added qty
+  const changedItems: InventoryItem[] = [];
+  let cleanedImeisCount = 0;
+  let cleanedQtyCount = 0;
+
+  const nextInventory = inventory.map(item => {
+    const allItemImeis = extractItemImeis(item);
+    const soldFoundInItem = new Set<string>();
+    for (const im of allItemImeis) {
+      const low = im.toLowerCase();
+      if (activeSoldMap.has(low)) {
+        soldFoundInItem.add(low);
+      }
+    }
+    if (soldFoundInItem.size === 0) return item;
+
+    const curQty = Math.max(0, Number(item.qty) || 0);
+    const beforeVariants = Array.isArray(item.variants) ? item.variants : [];
+    const beforeVariantQtySum = beforeVariants.reduce((sum, v) => sum + Math.max(0, Number(v.qty) || 0), 0);
+    const hadVariantSumMatchingItem = beforeVariants.length > 0 && beforeVariantQtySum === curQty;
+
+    let cleanedVariants: InventoryItem['variants'] = item.variants;
+    if (beforeVariants.length > 0) {
+      const nextVars = beforeVariants
+        .map(v => {
+          const vImeis = splitTokens(v.imeis);
+          const remainingVImeis = vImeis.filter(im => !activeSoldMap.has(im.toLowerCase()));
+          const removedFromV = vImeis.length - remainingVImeis.length;
+          const curVQty = v.qty === '' || v.qty === undefined ? vImeis.length : Math.max(0, Number(v.qty) || 0);
+          const nextVQty =
+            removedFromV > 0
+              ? Math.max(remainingVImeis.length, curVQty - removedFromV)
+              : curVQty;
+          return {
+            ...v,
+            qty: nextVQty,
+            imeis: remainingVImeis,
+          };
+        })
+        .filter(v => (Number(v.qty) || 0) > 0 || (Array.isArray(v.imeis) && v.imeis.length > 0));
+
+      cleanedVariants = nextVars.length > 0 ? nextVars : undefined;
+    }
+
+    const topImeisRaw = splitTokens([...(item.imeis || []), ...(item.imei ? [item.imei] : [])]);
+    const remainingTopImeis = topImeisRaw.filter(im => !activeSoldMap.has(im.toLowerCase()));
+    const variantRemainingSet = new Set<string>();
+    const remainingFromVariants: string[] = [];
+    for (const v of cleanedVariants || []) {
+      for (const im of v.imeis || []) {
+        const low = im.toLowerCase();
+        if (!variantRemainingSet.has(low)) {
+          variantRemainingSet.add(low);
+          remainingFromVariants.push(im);
+        }
+      }
+    }
+    // Keep union of remaining top-level IMEIs and remaining variant IMEIs
+    const finalRemainingImeis: string[] = [];
+    const seenFinal = new Set<string>();
+    for (const im of [...remainingTopImeis, ...remainingFromVariants]) {
+      const low = im.toLowerCase();
+      if (!seenFinal.has(low) && !activeSoldMap.has(low)) {
+        seenFinal.add(low);
+        finalRemainingImeis.push(im);
+      }
+    }
+
+    const afterVariantQtySum = (cleanedVariants || []).reduce((sum, v) => sum + Math.max(0, Number(v.qty) || 0), 0);
+    const nextQty = hadVariantSumMatchingItem
+      ? afterVariantQtySum
+      : Math.max(finalRemainingImeis.length, curQty - soldFoundInItem.size);
+
+    cleanedImeisCount += soldFoundInItem.size;
+    if (curQty > nextQty) {
+      cleanedQtyCount += curQty - nextQty;
+    }
+
+    const cleanedItem: InventoryItem = {
+      ...item,
+      qty: nextQty,
+      imeis: finalRemainingImeis.length > 0 ? finalRemainingImeis : undefined,
+      imei: finalRemainingImeis.length > 0 ? finalRemainingImeis.join(', ') : undefined,
+      variants: cleanedVariants,
+      updatedAt: now,
+    };
+    changedItems.push(cleanedItem);
+    return cleanedItem;
+  });
+
+  return {
+    inventory: nextInventory,
+    imeiRecords: nextImeiRecords,
+    changedItems,
+    cleanedImeisCount,
+    cleanedQtyCount,
+    activeSoldMap,
+  };
+}
+
+/**
  * Removes or unregisters IMEIs when a purchase is cancelled / reversed.
  */
 export function recordImeisReversed({
@@ -827,18 +994,21 @@ export function recordImeisReversed({
   reversedImeis,
   existingImeiRecords = [],
   preserveSoldRecords = false,
+  activeSoldImeiSet,
 }: {
   purchaseBillNo: string;
   reversedImeis: string[];
   existingImeiRecords?: ImeiRecord[];
   preserveSoldRecords?: boolean;
+  activeSoldImeiSet?: Set<string>;
 }): ImeiRecord[] {
   const cleanReversed = new Set(reversedImeis.map(i => i.toLowerCase().trim()).filter(Boolean));
   return existingImeiRecords.filter(rec => {
-    if (preserveSoldRecords && rec.status === 'SOLD') {
+    const low = (rec.imei || '').trim().toLowerCase();
+    if (preserveSoldRecords && (rec.status === 'SOLD' || (low && activeSoldImeiSet?.has(low)))) {
       return true;
     }
-    if (cleanReversed.has(rec.imei.toLowerCase())) {
+    if (cleanReversed.has(low)) {
       return false;
     }
     if (rec.purchaseBillNo === purchaseBillNo && rec.status === 'AVAILABLE') {

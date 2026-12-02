@@ -46,7 +46,15 @@ import { useToast } from './Toast';
 import { ConfirmModal } from './ConfirmModal';
 import { StockModal, isMobileCategory, isAndroidCategory, isKeypadCategory } from './StockModal';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
-import { validateImeis, distributeImeiInput, MAX_SINGLE_IMEI_LENGTH, sanitizeSingleImei, extractScannedImeiTokens } from '../utils/imeiManager';
+import {
+  validateImeis,
+  distributeImeiInput,
+  MAX_SINGLE_IMEI_LENGTH,
+  sanitizeSingleImei,
+  extractScannedImeiTokens,
+  getActiveSoldImeiMap,
+  extractItemImeis,
+} from '../utils/imeiManager';
 import { generateSinglePurchasePdf } from '../utils/pdfGenerator';
 import { sharePurchaseOnWhatsApp } from '../utils/whatsappInvoice';
 import { compressImage } from '../utils/imageCompressor';
@@ -100,6 +108,7 @@ interface PurchasesTabProps {
 }
 
 export interface InwardDraftItem {
+  id?: string;
   name: string;
   category: string;
   qty: number | '';
@@ -188,6 +197,16 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 }) => {
   const { showToast } = useToast();
   const [isRecovering, setIsRecovering] = useState(false);
+
+  const activeSoldImeiMap = useMemo(
+    () =>
+      getActiveSoldImeiMap({
+        imeiRecords,
+        sales,
+        salesReturns,
+      }),
+    [imeiRecords, sales, salesReturns]
+  );
 
   const canViewSupplierMoney = permissions?.canViewSupplierFinancials ?? isAdmin;
   const canSettleSupplier = permissions?.canSettleSupplierPayments ?? isAdmin;
@@ -315,6 +334,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         purchasesLedger: [],
         supplierPurchases: purchases,
         imeiRecords,
+        salesReturns,
         settings: {
           shopName: 'FMZ Friends Mobile Zone',
           tagline: 'Mobile POS & Stock Management',
@@ -327,7 +347,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           theme: 'blue-white',
         },
       },
-    [appData, inventory, sales, categories, purchases, imeiRecords, currency]
+    [appData, inventory, sales, salesReturns, categories, purchases, imeiRecords, currency]
   );
 
   const handleDownloadSinglePdf = async (p: SupplierPurchase) => {
@@ -633,6 +653,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         while (nextImeis.length < Math.min(100, q)) nextImeis.push('');
       }
       return {
+        id: it.id,
         name: it.name,
         category: resolvedCat,
         qty: q,
@@ -699,6 +720,18 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       showToast('At least one item is required', 'warning');
       return;
     }
+    const targetRow = items[index];
+    if (editingPurchaseId && targetRow) {
+      const rowImeis = extractItemImeis(targetRow);
+      const soldCount = rowImeis.filter(im => activeSoldImeiMap.has(im.toLowerCase())).length;
+      if (soldCount > 0) {
+        showToast(
+          `Cannot delete this item: ${soldCount} IMEI(s) from this row have already been sold.`,
+          'warning'
+        );
+        return;
+      }
+    }
     setItems(prev => prev.filter((_, i) => i !== index));
   };
 
@@ -748,16 +781,41 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   };
 
   const handleItemQtyChange = (index: number, rawVal: string) => {
-    const val = rawVal === '' ? '' : Math.max(0, parseInt(rawVal, 10) || 0);
+    let val: number | '' = rawVal === '' ? '' : Math.max(0, parseInt(rawVal, 10) || 0);
+    const currentRow = items[index];
+    const rowImeis = currentRow ? extractItemImeis(currentRow) : [];
+    const soldImeisInRow = editingPurchaseId
+      ? rowImeis.filter(im => activeSoldImeiMap.has(im.toLowerCase()))
+      : [];
+    const minSoldCount = soldImeisInRow.length;
+
+    if (editingPurchaseId && minSoldCount > 0 && val !== '' && val < minSoldCount) {
+      val = minSoldCount;
+      showToast(
+        `Qty cannot be lower than ${minSoldCount} because ${minSoldCount} IMEI(s) are already sold.`,
+        'warning'
+      );
+    }
+
     setItems(prev => {
       const copy = [...prev];
       const item = { ...copy[index] };
       item.qty = val;
-      const targetCount = val === '' || val === 0 ? 0 : Math.max(1, Math.min(100, val));
+      const effectiveQty =
+        val === '' ? (minSoldCount > 0 ? minSoldCount : 0) : Math.max(minSoldCount, val);
+      const targetCount = effectiveQty === 0 ? 0 : Math.max(1, Math.min(100, effectiveQty));
       const curImeis = item.imeis || (item.imei ? item.imei.split(',').map(s => s.trim()) : []);
-      const nextImeis = [...curImeis];
-      while (nextImeis.length < targetCount) nextImeis.push('');
-      item.imeis = nextImeis.slice(0, targetCount);
+      let nextImeis = [...curImeis];
+      if (targetCount < nextImeis.length && minSoldCount > 0) {
+        // Keep all sold IMEIs first so shrinking Qty never deletes a sold IMEI
+        const soldOnes = nextImeis.filter(im => im && activeSoldImeiMap.has(im.trim().toLowerCase()));
+        const unsoldOnes = nextImeis.filter(im => !im || !activeSoldImeiMap.has(im.trim().toLowerCase()));
+        nextImeis = [...soldOnes, ...unsoldOnes].slice(0, targetCount);
+      } else {
+        while (nextImeis.length < targetCount) nextImeis.push('');
+        nextImeis = nextImeis.slice(0, targetCount);
+      }
+      item.imeis = nextImeis;
       item.imei = item.imeis.filter(Boolean).join(', ');
       copy[index] = item;
       return copy;
@@ -1191,6 +1249,20 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       }
     }
 
+    if (editingPurchaseId && originalPurchase) {
+      const submittedImeiSet = new Set(allInwardImeis.map(i => i.toLowerCase()));
+      const missingSoldOrigImei = ownedImeis.find(
+        im => activeSoldImeiMap.has(im.toLowerCase()) && !submittedImeiSet.has(im.toLowerCase())
+      );
+      if (missingSoldOrigImei) {
+        showToast(
+          `Sold IMEI (${missingSoldOrigImei}) cannot be removed while updating a bill.`,
+          'error'
+        );
+        return;
+      }
+    }
+
     const purchaseItems: PurchaseItem[] = indexedValidItems.map(
       ({ item, effCost, effWholesale, effSale }, idx) => {
         const cleanImeis = isMobileCategory(item.category)
@@ -1200,7 +1272,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           : [];
 
         return {
-          id: 'PITM-' + Date.now() + '-' + idx,
+          id: item.id || 'PITM-' + Date.now() + '-' + idx,
           name: item.name.trim(),
           category: item.category,
           qty: Number(item.qty) || 1,
@@ -1209,14 +1281,15 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           wholesalePrice: effWholesale !== undefined && effWholesale > 0 ? effWholesale : undefined,
           total: (Number(item.qty) || 1) * effCost,
           ram: isAndroidCategory(item.category) ? item.ram?.trim() || undefined : undefined,
-        storage: isAndroidCategory(item.category) ? item.storage?.trim() || undefined : undefined,
-        color: isMobileCategory(item.category) ? item.color?.trim() || undefined : undefined,
-        barcode: !isMobileCategory(item.category) ? item.barcode?.trim() || undefined : undefined,
-        imei: cleanImeis.length > 0 ? cleanImeis.join(', ') : undefined,
-        imeis: cleanImeis.length > 0 ? cleanImeis : undefined,
-        note: item.note?.trim() || undefined,
-      };
-    });
+          storage: isAndroidCategory(item.category) ? item.storage?.trim() || undefined : undefined,
+          color: isMobileCategory(item.category) ? item.color?.trim() || undefined : undefined,
+          barcode: !isMobileCategory(item.category) ? item.barcode?.trim() || undefined : undefined,
+          imei: cleanImeis.length > 0 ? cleanImeis.join(', ') : undefined,
+          imeis: cleanImeis.length > 0 ? cleanImeis : undefined,
+          note: item.note?.trim() || undefined,
+        };
+      }
+    );
 
     const effectivePaymentMethod = canSettleSupplier
       ? 'Cash'
@@ -2763,13 +2836,11 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1.5 max-h-28 overflow-y-auto pr-0.5">
                                   {itemImeis.map((imVal, imIdx) => {
                                     const cleanImLower = (imVal || '').trim().toLowerCase();
-                                    const soldRec =
+                                    const soldInfo =
                                       editingPurchaseId && cleanImLower
-                                        ? imeiRecords.find(
-                                            r => r.imei?.trim().toLowerCase() === cleanImLower && r.status === 'SOLD'
-                                          )
+                                        ? activeSoldImeiMap.get(cleanImLower)
                                         : undefined;
-                                    const isSoldInThisEdit = Boolean(soldRec);
+                                    const isSoldInThisEdit = Boolean(soldInfo);
                                     return (
                                       <div
                                         key={imIdx}
@@ -2799,9 +2870,10 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                         />
                                         {isSoldInThisEdit ? (
                                           <span
-                                            className="text-[9px] font-extrabold text-amber-800 shrink-0"
-                                            title={`Sold on ${soldRec?.invoiceNo || 'Invoice'}`}
+                                            className="inline-flex items-center gap-0.5 text-[9px] font-extrabold text-amber-800 shrink-0"
+                                            title={`Sold on ${soldInfo?.invoiceNo || 'Invoice'}`}
                                           >
+                                            <Lock className="w-2.5 h-2.5" />
                                             Sold
                                           </span>
                                         ) : (
@@ -2824,14 +2896,18 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                               )}
 
                               {editingPurchaseId &&
-                                itemImeis.some(im => {
-                                  const low = (im || '').trim().toLowerCase();
-                                  return low && imeiRecords.some(r => r.imei?.trim().toLowerCase() === low && r.status === 'SOLD');
-                                }) && (
-                                  <p className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-0.5">
-                                    Sold IMEIs are locked; remaining units &amp; prices can be updated freely.
-                                  </p>
-                                )}
+                                (() => {
+                                  const soldCount = itemImeis.filter(im => {
+                                    const low = (im || '').trim().toLowerCase();
+                                    return low && activeSoldImeiMap.has(low);
+                                  }).length;
+                                  if (soldCount === 0) return null;
+                                  return (
+                                    <p className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-0.5">
+                                      {soldCount} Sold IMEI{soldCount > 1 ? 's are' : ' is'} locked (will NEVER be re-added to inventory); remaining units &amp; prices can be updated freely.
+                                    </p>
+                                  );
+                                })()}
 
                               {canSeeCost && (
                                 <div className="flex items-center justify-end text-[11px] font-extrabold text-slate-800 tabular-nums">
@@ -3200,9 +3276,23 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                         </div>
 
                         <div className="text-right shrink-0 tabular-nums">
-                          <span className="inline-block px-2 py-0.5 rounded-lg bg-slate-100 text-slate-800 text-[11px] font-black">
-                            {item.qty} {item.qty > 1 ? 'Pcs' : 'Pc'}
-                          </span>
+                          {(() => {
+                            const soldCountInItem = itemImeis.filter(im =>
+                              activeSoldImeiMap.has(im.trim().toLowerCase())
+                            ).length;
+                            return (
+                              <div className="flex items-center justify-end gap-1">
+                                {soldCountInItem > 0 && (
+                                  <span className="inline-block px-1.5 py-0.5 rounded-lg bg-amber-100 text-amber-800 text-[10px] font-extrabold">
+                                    {soldCountInItem} Sold
+                                  </span>
+                                )}
+                                <span className="inline-block px-2 py-0.5 rounded-lg bg-slate-100 text-slate-800 text-[11px] font-black">
+                                  {item.qty} {item.qty > 1 ? 'Pcs' : 'Pc'}
+                                </span>
+                              </div>
+                            );
+                          })()}
                           {canSeeCost && (
                             <div className="text-xs font-black text-blue-700 mt-0.5">
                               {currency} {(item.costPrice * item.qty).toLocaleString()}
@@ -3214,23 +3304,42 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                       {/* Compact Tap-to-Copy IMEI Chips */}
                       {itemImeis.length > 0 && (
                         <div className="flex flex-wrap gap-1 pt-0.5">
-                          {itemImeis.map((im, imIdx) => (
-                            <button
-                              key={imIdx}
-                              type="button"
-                              onClick={() => handleCopyImei(im)}
-                              className="tabular-nums text-[10.5px] bg-slate-50 hover:bg-blue-50 text-slate-800 hover:text-blue-700 border border-slate-200 hover:border-blue-300 px-2 py-0.5 rounded-lg flex items-center gap-1 cursor-pointer transition font-semibold"
-                              title="Click to copy IMEI"
-                            >
-                              <span className="text-[9.5px] text-slate-400">#{imIdx + 1}</span>
-                              <span>{im}</span>
-                              {copiedImei === im ? (
-                                <Check className="w-3 h-3 text-emerald-600" />
-                              ) : (
-                                <Copy className="w-3 h-3 text-slate-400" />
-                              )}
-                            </button>
-                          ))}
+                          {itemImeis.map((im, imIdx) => {
+                            const soldInfo = activeSoldImeiMap.get(im.trim().toLowerCase());
+                            const isSoldChip = Boolean(soldInfo);
+                            return (
+                              <button
+                                key={imIdx}
+                                type="button"
+                                onClick={() => handleCopyImei(im)}
+                                className={`tabular-nums text-[10.5px] px-2 py-0.5 rounded-lg flex items-center gap-1 cursor-pointer transition font-semibold border ${
+                                  isSoldChip
+                                    ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+                                    : 'bg-slate-50 hover:bg-blue-50 text-slate-800 hover:text-blue-700 border-slate-200 hover:border-blue-300'
+                                }`}
+                                title={
+                                  isSoldChip
+                                    ? `Sold${soldInfo?.invoiceNo ? ` (${soldInfo.invoiceNo})` : ''} — Click to copy`
+                                    : 'Click to copy IMEI'
+                                }
+                              >
+                                <span className={`text-[9.5px] ${isSoldChip ? 'text-amber-600' : 'text-slate-400'}`}>
+                                  #{imIdx + 1}
+                                </span>
+                                <span>{im}</span>
+                                {isSoldChip && (
+                                  <span className="text-[8.5px] font-black uppercase bg-amber-200/80 text-amber-900 px-1 rounded">
+                                    Sold
+                                  </span>
+                                )}
+                                {copiedImei === im ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3 text-slate-400" />
+                                )}
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
 
