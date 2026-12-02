@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Cloud,
@@ -12,7 +12,7 @@ import {
   HardDrive,
   Gauge,
 } from 'lucide-react';
-import { AppData } from '../types';
+import { AppData, PendingWriteOp } from '../types';
 import {
   subscribeSyncStatus,
   getSyncStatusSnapshot,
@@ -21,6 +21,9 @@ import {
   loadStoredData,
   calculateStorageUsageStats,
   isNeutralQueueNote,
+  readOfflineSaleJournal,
+  toValidFirestoreDocId,
+  SUB_COLLECTIONS,
   SyncStatusSnapshot,
 } from '../utils/storage';
 import {
@@ -36,6 +39,24 @@ export interface OnlineStatusBadgeProps {
   appData?: AppData;
 }
 
+type SyncQueueFilter = 'all' | 'local' | 'stuck';
+
+interface DescribedSyncEntry {
+  key: string;
+  title: string;
+  subtitle: string;
+  typeLabel: string;
+  opVerb: 'save' | 'delete';
+  statusKind: 'local' | 'stuck';
+  reasonText?: string;
+  friendlyHint?: string;
+  path: string;
+  retryCount: number;
+  createdAt?: string;
+  byteSize: number;
+  isActivity: boolean;
+}
+
 function formatShortTime(iso?: string | null): string {
   if (!iso) return 'Just now';
   try {
@@ -45,6 +66,227 @@ function formatShortTime(iso?: string | null): string {
   }
 }
 
+function formatByteSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function estimatePayloadBytes(data?: Record<string, unknown>): number {
+  if (!data) return 0;
+  try {
+    return JSON.stringify(data).length;
+  } catch {
+    return 0;
+  }
+}
+
+function formatFriendlyErrorHint(err?: string, byteSize?: number): string | undefined {
+  if (!err) return undefined;
+  const lower = err.toLowerCase();
+  if (lower.includes('exceeds the maximum allowed size')) {
+    return `Photo size (${formatByteSize(byteSize || 0)}) 1 MB limit se barri thi. "Retry now" dabane par auto-compress ho kar upload ho jayegi.`;
+  }
+  if (lower.includes('quota') || lower.includes('resource-exhausted')) {
+    return 'Firebase daily quota limit ki wajah se temporarily ruki hai — quota reset par auto-sync hogi.';
+  }
+  if (lower.includes('timed out')) {
+    return 'Internet slow hone ki wajah se server reply time out hua — dobara koshish hogi.';
+  }
+  if (lower.includes('permission') || lower.includes('unauthenticated')) {
+    return 'Cloud permission ya login session verify nahi ho saka.';
+  }
+  return undefined;
+}
+
+function describePendingOp(op: PendingWriteOp, storeData: AppData | null): DescribedSyncEntry {
+  const segments = op.path.split('/').filter(Boolean);
+  const subCol = segments.length >= 4 ? segments[2] : '';
+  const docId = segments.length >= 4 ? segments[3] : segments[1] || op.path;
+  const d = (op.data || {}) as Record<string, unknown>;
+  const byteSize = op.op === 'delete' ? 0 : estimatePayloadBytes(op.data);
+  const neutral = isNeutralQueueNote(op.lastError);
+  const statusKind: 'local' | 'stuck' = op.lastError && !neutral ? 'stuck' : 'local';
+  const isActivity = subCol === SUB_COLLECTIONS.ACTIVITIES;
+
+  let title = docId;
+  let subtitle = op.op === 'delete' ? 'Delete pending sync' : 'Saved locally';
+  let typeLabel = 'SYNC';
+
+  if (segments.length <= 2) {
+    typeLabel = 'SETTINGS';
+    title = 'Shop Settings & Store Config';
+    subtitle = 'Store configuration / delete sync update';
+  } else if (subCol === SUB_COLLECTIONS.MEDIA) {
+    typeLabel = 'PHOTO';
+    if (docId === 'BRAND_LOGOS') {
+      title = 'Shop Logos / Brand Photos';
+      subtitle = 'Settings header & invoice logos';
+    } else {
+      const isCustPhoto = docId.endsWith('_cust');
+      const isInvPhoto = docId.endsWith('_inv');
+      const baseId = docId.replace(/(_img|_cust|_inv)$/i, '');
+
+      const matchedInv = storeData?.inventory?.find(
+        it => toValidFirestoreDocId(it.id, 'STK') === baseId
+      );
+      const matchedKhata = !matchedInv
+        ? storeData?.khata?.find(k => toValidFirestoreDocId(k.id, 'KHT') === baseId)
+        : undefined;
+      const matchedExp =
+        !matchedInv && !matchedKhata
+          ? storeData?.expenses?.find(e => toValidFirestoreDocId(e.id, 'EXP') === baseId)
+          : undefined;
+      const matchedPur =
+        !matchedInv && !matchedKhata && !matchedExp
+          ? storeData?.supplierPurchases?.find(
+              p => toValidFirestoreDocId(p.id || p.billNo, 'PUR') === baseId
+            )
+          : undefined;
+
+      if (matchedInv) {
+        title = isCustPhoto
+          ? `Customer ID Photo: ${matchedInv.name}`
+          : `Product Photo: ${matchedInv.name}`;
+        subtitle = [
+          matchedInv.category,
+          matchedInv.condition === 'Used' ? 'Used Mobile' : null,
+          byteSize > 0 ? formatByteSize(byteSize) : null,
+        ]
+          .filter(Boolean)
+          .join(' • ');
+      } else if (matchedKhata) {
+        title = `Party Photo: ${matchedKhata.name}`;
+        subtitle = [matchedKhata.phone, byteSize > 0 ? formatByteSize(byteSize) : null]
+          .filter(Boolean)
+          .join(' • ');
+      } else if (matchedExp) {
+        title = `Expense Receipt Photo: ${matchedExp.description}`;
+        subtitle = [
+          `Rs. ${Number(matchedExp.amount || 0).toLocaleString()}`,
+          byteSize > 0 ? formatByteSize(byteSize) : null,
+        ]
+          .filter(Boolean)
+          .join(' • ');
+      } else if (matchedPur) {
+        title = `Purchase Invoice Photo: #${matchedPur.billNo}`;
+        subtitle = [
+          matchedPur.partyName,
+          byteSize > 0 ? formatByteSize(byteSize) : null,
+        ]
+          .filter(Boolean)
+          .join(' • ');
+      } else {
+        title = isInvPhoto
+          ? `Invoice Photo (${baseId})`
+          : isCustPhoto
+          ? `Customer Photo (${baseId})`
+          : `Media Photo (${baseId})`;
+        subtitle = byteSize > 0 ? `Image size: ${formatByteSize(byteSize)}` : 'Queued photo upload';
+      }
+    }
+  } else if (subCol === SUB_COLLECTIONS.SALES) {
+    typeLabel = 'SALE';
+    const invNo = String(d.invNo || docId);
+    const matched = storeData?.sales?.find(
+      s => s.invNo === invNo || toValidFirestoreDocId(s.invNo, 'INV') === docId
+    );
+    const custName = String(d.custName || matched?.custName || 'Walk-in Customer');
+    const grandTotal = Number(d.grandTotal ?? matched?.grandTotal ?? 0);
+    title = `Sale Bill #${invNo}`;
+    subtitle = `${custName} • Rs. ${grandTotal.toLocaleString()}`;
+  } else if (subCol === SUB_COLLECTIONS.INVENTORY) {
+    typeLabel = 'STOCK';
+    const matched = storeData?.inventory?.find(
+      it => it.id === d.id || toValidFirestoreDocId(it.id, 'STK') === docId
+    );
+    const name = String(d.name || matched?.name || docId);
+    const qty = d.qty !== undefined ? Number(d.qty) : matched?.qty;
+    const cat = String(d.category || matched?.category || '');
+    const isSaleDelta = Boolean(d._saleInvDelta);
+    title = op.op === 'delete' ? `Delete Stock: ${name}` : isSaleDelta ? `Stock Qty Update: ${name}` : `Inventory: ${name}`;
+    subtitle = [
+      cat || null,
+      qty !== undefined ? `Qty: ${qty}` : null,
+    ]
+      .filter(Boolean)
+      .join(' • ') || 'Product record';
+  } else if (subCol === SUB_COLLECTIONS.KHATA) {
+    typeLabel = 'KHATA';
+    const matched = storeData?.khata?.find(
+      k => k.id === d.id || toValidFirestoreDocId(k.id, 'KHT') === docId
+    );
+    const name = String(d.name || matched?.name || docId);
+    const balance = d.balance !== undefined ? Number(d.balance) : matched?.balance;
+    title = op.op === 'delete' ? `Delete Party: ${name}` : `Khata: ${name}`;
+    subtitle =
+      balance !== undefined ? `Balance: Rs. ${balance.toLocaleString()}` : 'Customer ledger update';
+  } else if (subCol === SUB_COLLECTIONS.PURCHASES) {
+    typeLabel = 'INWARD';
+    const matched = storeData?.supplierPurchases?.find(
+      p => toValidFirestoreDocId(p.id || p.billNo, 'PUR') === docId
+    );
+    const billNo = String(d.billNo || matched?.billNo || docId);
+    const party = String(d.partyName || matched?.partyName || 'Supplier');
+    const total = Number(d.totalAmount ?? matched?.totalAmount ?? 0);
+    title = `Stock Inward #${billNo}`;
+    subtitle = `${party}${total ? ` • Rs. ${total.toLocaleString()}` : ''}`;
+  } else if (subCol === SUB_COLLECTIONS.EXPENSES) {
+    typeLabel = 'EXPENSE';
+    const matched = storeData?.expenses?.find(
+      e => toValidFirestoreDocId(e.id, 'EXP') === docId
+    );
+    const desc = String(d.description || matched?.description || docId);
+    const amt = Number(d.amount ?? matched?.amount ?? 0);
+    title = `Expense: ${desc}`;
+    subtitle = amt ? `Rs. ${amt.toLocaleString()}` : 'Expense entry';
+  } else if (subCol === SUB_COLLECTIONS.DAILY_CLOSINGS) {
+    typeLabel = 'CLOSING';
+    const dt = String(d.date || docId);
+    title = `Daily Closing (${dt})`;
+    subtitle = 'Cash register closing record';
+  } else if (subCol === SUB_COLLECTIONS.SALES_RETURNS) {
+    typeLabel = 'RETURN';
+    const retNo = String(d.returnNo || docId);
+    const cust = String(d.custName || '');
+    title = `Sales Return #${retNo}`;
+    subtitle = cust || 'Return invoice';
+  } else if (subCol === SUB_COLLECTIONS.STOCK_ADJUSTMENTS) {
+    typeLabel = 'ADJUST';
+    title = `Stock Adjustment: ${String(d.productName || d.reason || docId)}`;
+    subtitle = d.qtyDelta !== undefined ? `Qty change: ${d.qtyDelta}` : 'Stock adjustment';
+  } else if (subCol === SUB_COLLECTIONS.PURCHASES_LEDGER) {
+    typeLabel = 'LEDGER';
+    title = `Purchase Ledger: ${String(d.partyName || d.description || docId)}`;
+    subtitle = d.amount !== undefined ? `Rs. ${Number(d.amount).toLocaleString()}` : 'Supplier ledger';
+  } else if (subCol === SUB_COLLECTIONS.IMEI_RECORDS) {
+    typeLabel = 'IMEI';
+    title = `IMEI: ${String(d.imei || docId)}`;
+    subtitle = String(d.productName || d.status || 'IMEI record');
+  } else if (subCol === SUB_COLLECTIONS.ACTIVITIES) {
+    typeLabel = 'LOG';
+    title = String(d.action || d.details || `Activity (${docId})`);
+    subtitle = String(d.category || 'Activity log');
+  }
+
+  return {
+    key: op.id,
+    title,
+    subtitle,
+    typeLabel,
+    opVerb: op.op === 'delete' ? 'delete' : 'save',
+    statusKind,
+    reasonText: op.lastError || (statusKind === 'local' ? 'Local device par save hai — cloud sync ka intezar' : undefined),
+    friendlyHint: statusKind === 'stuck' ? formatFriendlyErrorHint(op.lastError, byteSize) : undefined,
+    path: op.path,
+    retryCount: op.retryCount || 0,
+    createdAt: op.createdAt,
+    byteSize,
+    isActivity,
+  };
+}
+
 export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
   onRefreshData,
   appData,
@@ -52,6 +294,7 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
   const [status, setStatus] = useState<SyncStatusSnapshot>(() => getSyncStatusSnapshot());
   const [detailsOpen, setDetailsOpen] = useState<boolean>(false);
   const [retrying, setRetrying] = useState<boolean>(false);
+  const [queueFilter, setQueueFilter] = useState<SyncQueueFilter>('all');
   const [deviceQuotaEstimate, setDeviceQuotaEstimate] = useState<{ usedMb: number; quotaMb: number } | null>(null);
 
   useEffect(() => {
@@ -88,14 +331,73 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
   }, [detailsOpen]);
 
+  const resolvedStoreData = useMemo(() => {
+    if (!detailsOpen) return appData || null;
+    return appData || loadStoredData();
+  }, [detailsOpen, appData]);
+
+  const syncEntries = useMemo<DescribedSyncEntry[]>(() => {
+    if (!detailsOpen) return [];
+    const entries = status.pendingOps.map(op => describePendingOp(op, resolvedStoreData));
+
+    // Include any offline journal sales not already represented in pendingOps
+    try {
+      const journal = readOfflineSaleJournal();
+      if (journal.sales.length > 0) {
+        const pendingSalePaths = new Set(
+          status.pendingOps
+            .filter(op => op.path.includes(`/${SUB_COLLECTIONS.SALES}/`))
+            .map(op => op.path)
+        );
+        for (const s of journal.sales) {
+          const docId = toValidFirestoreDocId(s.invNo, 'INV');
+          const alreadyQueued = Array.from(pendingSalePaths).some(p => p.endsWith(`/${docId}`));
+          if (!alreadyQueued) {
+            entries.push({
+              key: `journal_${s.invNo}`,
+              title: `Sale Bill #${s.invNo} (Offline Backup)`,
+              subtitle: `${s.custName || 'Walk-in Customer'} • Rs. ${Number(s.grandTotal || 0).toLocaleString()}`,
+              typeLabel: 'SALE',
+              opVerb: 'save',
+              statusKind: 'local',
+              reasonText: 'Offline sale journal mein safe hai — cloud sync par upload hogi',
+              path: `offline_journal/sales/${docId}`,
+              retryCount: 0,
+              createdAt: s.updatedAt || s.date,
+              byteSize: 0,
+              isActivity: false,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore offline journal read error
+    }
+
+    // Order: stuck errors first, then business records, then activity logs
+    return entries.sort((a, b) => {
+      if (a.statusKind !== b.statusKind) return a.statusKind === 'stuck' ? -1 : 1;
+      if (a.isActivity !== b.isActivity) return a.isActivity ? 1 : -1;
+      return (b.createdAt || '').localeCompare(a.createdAt || '');
+    });
+  }, [detailsOpen, status.pendingOps, resolvedStoreData]);
+
   const handleRetryNow = async () => {
     if (retrying) return;
     setRetrying(true);
     try {
+      const hadPendingBefore = status.pendingCount > 0;
       setQuotaExceededFlag(false);
       setLastCloudError(null);
-      await processPendingWritesQueue({ manualRetry: true });
-      if (onRefreshData) {
+      const flushRes = await processPendingWritesQueue({ manualRetry: true });
+      const snapAfter = getSyncStatusSnapshot();
+      // Only pull server data when queue flushed cleanly & quota is healthy so retries don't burn reads
+      if (
+        onRefreshData &&
+        !snapAfter.isQuotaExceeded &&
+        flushRes.failed === 0 &&
+        (snapAfter.pendingCount === 0 || !hadPendingBefore)
+      ) {
         await Promise.resolve(onRefreshData());
       }
     } finally {
@@ -196,6 +498,14 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
   }
 
   const isCloudLive = !isOffline && !hasCloudError && status.pendingCount === 0;
+  const stuckEntriesCount = syncEntries.filter(e => e.statusKind === 'stuck').length;
+  const localSavedCount = syncEntries.filter(e => e.statusKind === 'local').length;
+  const filteredEntries = syncEntries.filter(e => {
+    if (queueFilter === 'stuck') return e.statusKind === 'stuck';
+    if (queueFilter === 'local') return e.statusKind === 'local';
+    return true;
+  });
+  const visibleEntries = filteredEntries.slice(0, 80);
 
   return (
     <>
@@ -322,12 +632,12 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
                     )}
                   </span>
                   <span className="text-[10px] text-slate-600 block mt-0.5">
-                    Internet: {status.isOnline ? 'Connected' : 'Disconnected'} • {status.pendingCount} pending
+                    Internet: {status.isOnline ? 'Connected' : 'Disconnected'} • {syncEntries.length} pending
                   </span>
                 </div>
               </div>
 
-              {/* Exact Why-Offline / Pause Reason (shown right at the top when active) */}
+              {/* Exact Why-Offline / Pause Reason */}
               {(status.offlineReason !== 'online' || hasCloudError) && (
                 <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
@@ -368,6 +678,147 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
                   )}
                 </div>
               )}
+
+              {/* Local Save vs Atki Hui (Stuck) Entries List */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-[11px] font-black uppercase tracking-wider text-slate-700">
+                      Local Save &amp; Atki Hui Entries ({syncEntries.length})
+                    </h4>
+                    {syncEntries.length > 0 && (
+                      <p className="text-[10px] text-slate-500">
+                        {localSavedCount} local save (waiting sync) • {stuckEntriesCount} atki hui (error)
+                      </p>
+                    )}
+                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    Auto-retries every 30s
+                  </span>
+                </div>
+
+                {syncEntries.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setQueueFilter('all')}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
+                        queueFilter === 'all'
+                          ? 'bg-slate-800 text-white border-slate-800'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      Sab ({syncEntries.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueFilter('local')}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
+                        queueFilter === 'local'
+                          ? 'bg-amber-600 text-white border-amber-600'
+                          : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      Local Save ({localSavedCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueFilter('stuck')}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
+                        queueFilter === 'stuck'
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                      }`}
+                    >
+                      Atki Hui / Stuck ({stuckEntriesCount})
+                    </button>
+                  </div>
+                )}
+
+                {syncEntries.length === 0 ? (
+                  <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2 font-semibold">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Koi entry local pending ya atki hui nahi hai — sab Cloud par sync hai.</span>
+                  </div>
+                ) : visibleEntries.length === 0 ? (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-500 text-center">
+                    Is filter mein koi entry nahi hai.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                    {visibleEntries.map((entry) => {
+                      const isStuck = entry.statusKind === 'stuck';
+                      return (
+                        <div
+                          key={entry.key}
+                          className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
+                            isStuck
+                              ? 'bg-rose-50/80 border-rose-200'
+                              : 'bg-amber-50/60 border-amber-200/80'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0 ${
+                                  isStuck
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-amber-500 text-white'
+                                }`}
+                              >
+                                {isStuck ? 'Atki Hui' : 'Local Save'}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-white/90 border border-slate-200 text-slate-700 text-[9px] font-black uppercase shrink-0">
+                                {entry.typeLabel}
+                              </span>
+                              <span className="font-extrabold text-slate-900 truncate" title={entry.title}>
+                                {entry.title}
+                              </span>
+                            </div>
+                            <span className="text-[10px] text-slate-500 tabular-nums shrink-0">
+                              {formatShortTime(entry.createdAt)}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 text-[10px] text-slate-600">
+                            <span className="truncate">{entry.subtitle}</span>
+                            {entry.retryCount > 0 && (
+                              <span className="tabular-nums text-slate-500 shrink-0">
+                                Retries: {entry.retryCount}
+                              </span>
+                            )}
+                          </div>
+
+                          {entry.friendlyHint && (
+                            <p className="text-[10px] font-bold text-rose-800 bg-white/80 border border-rose-200 rounded-lg px-2 py-1 leading-snug">
+                              {entry.friendlyHint}
+                            </p>
+                          )}
+
+                          {entry.reasonText && (
+                            <p
+                              className={`text-[10px] break-words leading-snug ${
+                                isStuck ? 'text-rose-700' : 'text-amber-800'
+                              }`}
+                            >
+                              {entry.reasonText}
+                            </p>
+                          )}
+
+                          <p className="font-mono text-[9px] text-slate-400 truncate" title={entry.path}>
+                            {entry.path}
+                          </p>
+                        </div>
+                      );
+                    })}
+                    {filteredEntries.length > visibleEntries.length && (
+                      <p className="text-[10px] text-slate-400 text-center py-1">
+                        Showing {visibleEntries.length} of {filteredEntries.length} items
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* Daily Quota & Usage Meter */}
               <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
@@ -508,90 +959,6 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
                           : `${deviceQuotaEstimate.quotaMb.toFixed(0)} MB`}{' '}
                         browser space
                       </p>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {(() => {
-                const activityOpsCount = status.pendingOps.filter(op =>
-                  op.path.includes('/activities/')
-                ).length;
-                const businessOpsCount = status.pendingOps.length - activityOpsCount;
-                const sortedOps = [...status.pendingOps].sort((a, b) => {
-                  const aAct = a.path.includes('/activities/') ? 1 : 0;
-                  const bAct = b.path.includes('/activities/') ? 1 : 0;
-                  return aAct - bAct;
-                });
-                const visibleOps = sortedOps.slice(0, 80);
-
-                return (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <h4 className="text-[11px] font-black uppercase tracking-wider text-slate-600">
-                          Pending Writes Queue ({status.pendingCount})
-                        </h4>
-                        {status.pendingCount > 0 && activityOpsCount > 0 && (
-                          <p className="text-[10px] text-slate-500">
-                            {businessOpsCount} business record{businessOpsCount === 1 ? '' : 's'} • {activityOpsCount} activity log{activityOpsCount === 1 ? '' : 's'}
-                          </p>
-                        )}
-                      </div>
-                      <span className="text-[10px] text-slate-400">
-                        Auto-retries every 30s & when online
-                      </span>
-                    </div>
-
-                    {status.pendingOps.length === 0 ? (
-                      <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-800 flex items-center gap-2 font-semibold">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span>All local changes are synchronized to Cloud Firestore.</span>
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                        {visibleOps.map((op) => {
-                          const neutralNote = isNeutralQueueNote(op.lastError);
-                          return (
-                            <div
-                              key={op.id}
-                              className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] space-y-0.5"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
-                                    op.op === 'delete'
-                                      ? 'bg-rose-100 text-rose-700'
-                                      : 'bg-blue-100 text-blue-700'
-                                  }`}
-                                >
-                                  {op.op}
-                                </span>
-                                <span className="text-[10px] text-slate-400 tabular-nums">
-                                  Retries: {op.retryCount || 0}
-                                </span>
-                              </div>
-                              <p className="font-mono text-[10px] text-slate-700 truncate" title={op.path}>
-                                {op.path}
-                              </p>
-                              {op.lastError && (
-                                <p
-                                  className={`text-[10px] break-words leading-snug ${
-                                    neutralNote ? 'text-amber-700' : 'text-rose-600'
-                                  }`}
-                                >
-                                  {op.lastError}
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })}
-                        {sortedOps.length > visibleOps.length && (
-                          <p className="text-[10px] text-slate-400 text-center py-1">
-                            Showing {visibleOps.length} of {sortedOps.length} queued items (batch sync will clear all)
-                          </p>
-                        )}
-                      </div>
                     )}
                   </div>
                 );

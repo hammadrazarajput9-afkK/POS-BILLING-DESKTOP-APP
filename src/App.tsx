@@ -1116,23 +1116,7 @@ function AppContent() {
         if (resumeFlushTimer) clearTimeout(resumeFlushTimer);
         resumeFlushTimer = setTimeout(() => {
           resumeFlushTimer = null;
-          processPendingWritesQueue()
-            .then(() => {
-              if (!isInitialSyncDoneRef.current || !dataRef.current.currentUser) return;
-              return reconcileStoreWithCloudParity(dataRef.current, DEFAULT_STORE_ID).then(res => {
-                if (!res.changed) return;
-                setData(prev => {
-                  const merged = mergeAppData(prev, res.data);
-                  return {
-                    ...merged,
-                    currentUser: prev.currentUser,
-                    currentRole: prev.currentRole || prev.currentUser?.role || 'admin',
-                  };
-                });
-                hydrateMissingMediaInBackground(res.data, DEFAULT_STORE_ID);
-              });
-            })
-            .catch(() => {});
+          processPendingWritesQueue().catch(() => {});
         }, 450);
       }
     };
@@ -1485,9 +1469,16 @@ function AppContent() {
     const activeSid = DEFAULT_STORE_ID;
     try {
       showToast('Syncing pending writes & checking cloud parity...', 'info');
-      await processPendingWritesQueue({ manualRetry: true });
+      const flushRes = await processPendingWritesQueue({ manualRetry: true });
       if (getQuotaExceededFlag()) {
         showToast('Cloud sync paused due to Firebase quota limit — local data is safe.', 'warning');
+        return;
+      }
+      if (flushRes.failed > 0) {
+        showToast(
+          `Queued writes updated (${flushRes.processed} synced, ${flushRes.failed} still waiting).`,
+          'warning'
+        );
         return;
       }
       const parityRes = await reconcileStoreWithCloudParity(dataRef.current, activeSid, { force: true });
@@ -1514,7 +1505,7 @@ function AppContent() {
         activeSid,
         {
           currentState: latestState,
-          forceServer: true,
+          forceServer: false,
           forceFullSync: false,
           lightCatchUpSinceIso: lightCatchUp12hIso,
         }

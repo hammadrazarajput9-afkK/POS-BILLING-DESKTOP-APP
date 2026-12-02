@@ -62,6 +62,7 @@ import {
   getCountFromServer,
 } from 'firebase/firestore';
 import { generateEntityId } from './id';
+import { compressDataUrlUnderLimit } from './imageCompressor';
 import { openDB, IDBPDatabase } from 'idb';
 
 export const STORES_COLLECTION = 'stores';
@@ -955,7 +956,8 @@ export function isNeutralQueueNote(msg?: string | null): boolean {
     lower.startsWith('queued for cloud sync') ||
     lower.startsWith('recovered offline') ||
     lower.startsWith('daily cloud write quota exceeded') ||
-    lower.startsWith('daily firestore free write quota exceeded')
+    lower.startsWith('daily firestore free write quota exceeded') ||
+    lower.startsWith('cloud parity sync queued: offline')
   );
 }
 
@@ -1381,18 +1383,84 @@ function estimateReadUnits(docData: unknown): number {
   return Math.max(1, Math.ceil(estimateJsonByteSize(docData) / 4096));
 }
 
-function fitFirestorePayloadUnder1MiB(payload: Record<string, unknown>): Record<string, unknown> {
-  if (estimateJsonByteSize(payload) <= 900_000) return payload;
-  const trimmed: Record<string, unknown> = { ...payload };
-  const imageKeys = ['image', 'invoiceImage', 'purchasedCustomerImage', 'receiptImage', 'logo', 'shopLogo', 'invoiceLogo', 'loginPageLogo'];
-  for (const k of imageKeys) {
-    const val = trimmed[k];
-    if (typeof val === 'string' && val.length > 250_000) {
-      delete trimmed[k];
-      if (estimateJsonByteSize(trimmed) <= 900_000) return trimmed;
+const FIRESTORE_SAFE_IMAGE_MAX_BYTES = 680_000;
+
+async function shrinkMediaFieldsUnderLimit(
+  payload: Record<string, unknown>,
+  maxImageBytes = FIRESTORE_SAFE_IMAGE_MAX_BYTES
+): Promise<Record<string, unknown>> {
+  const imageFields = [
+    'dataUrl',
+    'image',
+    'invoiceImage',
+    'purchasedCustomerImage',
+    'receiptImage',
+    'logo',
+    'shopLogo',
+    'invoiceLogo',
+    'loginPageLogo',
+  ];
+  let next: Record<string, unknown> | null = null;
+
+  for (const field of imageFields) {
+    const val = (next || payload)[field];
+    if (typeof val === 'string' && val.startsWith('data:image/') && val.length > maxImageBytes) {
+      try {
+        const compressed = await compressDataUrlUnderLimit(val, maxImageBytes);
+        if (compressed && compressed.length < val.length) {
+          if (!next) next = { ...payload };
+          next[field] = compressed;
+        }
+      } catch {
+        // ignore compression fallback error
+      }
     }
   }
-  if (Array.isArray(trimmed.items) && estimateJsonByteSize(trimmed) > 900_000) {
+
+  const target = next || payload;
+  if (typeof target.brandLogosHash === 'string' && estimateJsonByteSize(target) > 850_000) {
+    const brandKeys = ['logo', 'shopLogo', 'invoiceLogo', 'loginPageLogo'];
+    for (const bk of brandKeys) {
+      const val = target[bk];
+      if (typeof val === 'string' && val.startsWith('data:image/') && val.length > 180_000) {
+        try {
+          const compressed = await compressDataUrlUnderLimit(val, 180_000);
+          if (compressed && compressed.length < val.length) {
+            if (!next) next = { ...payload };
+            next[bk] = compressed;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return next || payload;
+}
+
+function fitFirestorePayloadUnder1MiB(payload: Record<string, unknown>): Record<string, unknown> {
+  if (estimateJsonByteSize(payload) <= 920_000) return payload;
+  const trimmed: Record<string, unknown> = { ...payload };
+  const imageKeys = [
+    'dataUrl',
+    'image',
+    'invoiceImage',
+    'purchasedCustomerImage',
+    'receiptImage',
+    'logo',
+    'shopLogo',
+    'invoiceLogo',
+    'loginPageLogo',
+  ];
+  for (const k of imageKeys) {
+    const val = trimmed[k];
+    if (typeof val === 'string' && val.length > 880_000) {
+      delete trimmed[k];
+      if (estimateJsonByteSize(trimmed) <= 920_000) return trimmed;
+    }
+  }
+  if (Array.isArray(trimmed.items) && estimateJsonByteSize(trimmed) > 920_000) {
     trimmed.items = trimmed.items.map((it) => {
       if (it && typeof it === 'object') {
         const copy = { ...(it as Record<string, unknown>) };
@@ -1483,10 +1551,15 @@ async function executeDocWriteOrQueue(params: {
   data?: Record<string, unknown>;
   merge?: boolean;
 }): Promise<void> {
+  const safeParams =
+    params.op === 'set' && params.data
+      ? { ...params, data: await shrinkMediaFieldsUnderLimit(params.data) }
+      : params;
+
   const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
   if (isOffline || getQuotaExceededFlag()) {
     await enqueuePendingWrite({
-      ...params,
+      ...safeParams,
       lastError: isOffline
         ? 'Device offline — queued locally'
         : 'Daily cloud write quota exceeded — saved locally for auto-retry',
@@ -1498,19 +1571,19 @@ async function executeDocWriteOrQueue(params: {
     const user = await ensureAnonymousAuth();
     if (!user) {
       await enqueuePendingWrite({
-        ...params,
+        ...safeParams,
         lastError: getLastCloudError() || 'Firebase Auth unavailable — queued locally',
       });
       return;
     }
 
-    const segments = params.path.split('/').filter(Boolean);
+    const segments = safeParams.path.split('/').filter(Boolean);
     const ref = doc(db, ...(segments as [string, ...string[]]));
 
-    if (params.op === 'delete') {
+    if (safeParams.op === 'delete') {
       await awaitWriteWithQuotaAndTimeout(deleteDoc(ref));
     } else {
-      const rawCopy = { ...(params.data || {}) };
+      const rawCopy = { ...(safeParams.data || {}) };
       const deleteFields = rawCopy._deleteFields;
       const deleteNestedSettings = rawCopy._deleteNestedSettingsFields;
       delete rawCopy._deleteFields;
@@ -1520,7 +1593,7 @@ async function executeDocWriteOrQueue(params: {
       if (deleteNestedSettings !== undefined) sanitized._deleteNestedSettingsFields = deleteNestedSettings;
       const payload = applyFirestoreDeleteFields(fitFirestorePayloadUnder1MiB(sanitized));
       const writeOp =
-        params.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
+        safeParams.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
       await awaitWriteWithQuotaAndTimeout(writeOp);
     }
     recordCloudWrite(1);
@@ -1531,10 +1604,10 @@ async function executeDocWriteOrQueue(params: {
     if (isQuotaError(err)) {
       setQuotaExceededFlag(true, err, 'write');
     } else {
-      setLastCloudError(`Cloud sync error (${params.path}): ${errMsg}`);
+      setLastCloudError(`Cloud sync error (${safeParams.path}): ${errMsg}`);
     }
     await enqueuePendingWrite({
-      ...params,
+      ...safeParams,
       lastError: errMsg,
     });
   }
@@ -1588,13 +1661,16 @@ export async function processPendingWritesQueue(
     const batchableOps: PendingWriteOp[] = [];
 
     for (const op of ops) {
+      const lowerErr = (op.lastError || '').toLowerCase();
+      const canAutoHealSizeError = lowerErr.includes('exceeds the maximum allowed size');
       // On automatic 30s background retries, skip ops that failed 5+ times with non-transient errors until manual retry
       if (
         !isManual &&
+        !canAutoHealSizeError &&
         (op.retryCount || 0) >= 5 &&
         op.lastError &&
         !isNeutralQueueNote(op.lastError) &&
-        !op.lastError.toLowerCase().includes('timed out')
+        !lowerErr.includes('timed out')
       ) {
         continue;
       }
@@ -1619,16 +1695,21 @@ export async function processPendingWritesQueue(
       }
     }
 
-    const prepareBatchOpPayload = (op: PendingWriteOp): Record<string, unknown> => {
+    const prepareBatchOpPayload = async (op: PendingWriteOp): Promise<Record<string, unknown>> => {
       const uploadNow = new Date().toISOString();
-      const rawData: Record<string, unknown> = { ...(op.data || {}) };
-      const pendingKhataTxs = Array.isArray(rawData._pendingKhataTxs)
-        ? (rawData._pendingKhataTxs as KhataCustomer['history'])
+      const baseData: Record<string, unknown> = { ...(op.data || {}) };
+      const pendingKhataTxs = Array.isArray(baseData._pendingKhataTxs)
+        ? (baseData._pendingKhataTxs as KhataCustomer['history'])
         : [];
-      delete rawData._pendingKhataTxs;
-      delete rawData._saleInvDelta;
+      delete baseData._pendingKhataTxs;
+      delete baseData._saleInvDelta;
 
+      const rawData = await shrinkMediaFieldsUnderLimit(baseData);
       const segments = op.path.split('/').filter(Boolean);
+      if (segments.length >= 4 && segments[2] === SUB_COLLECTIONS.MEDIA && typeof rawData.dataUrl === 'string') {
+        const nextHash = computeMediaHash(rawData.dataUrl);
+        if (nextHash) rawData.hash = nextHash;
+      }
       if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS) {
         rawData.updatedAt = uploadNow;
       }
@@ -1646,13 +1727,20 @@ export async function processPendingWritesQueue(
       return applyFirestoreDeleteFields(fitFirestorePayloadUnder1MiB(sanitized));
     };
 
+    const preparedPayloadByOpId = new Map<string, Record<string, unknown>>();
+    for (const op of batchableOps) {
+      if (op.op !== 'delete') {
+        preparedPayloadByOpId.set(op.id, await prepareBatchOpPayload(op));
+      }
+    }
+
     const commitSingleOpDirect = async (op: PendingWriteOp): Promise<boolean> => {
       const segments = op.path.split('/').filter(Boolean);
       const ref = doc(db, ...(segments as [string, ...string[]]));
       if (op.op === 'delete') {
         await awaitWriteWithQuotaAndTimeout(deleteDoc(ref), 18000);
       } else {
-        const payload = prepareBatchOpPayload(op);
+        const payload = preparedPayloadByOpId.get(op.id) || (await prepareBatchOpPayload(op));
         const writeOp = op.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
         await awaitWriteWithQuotaAndTimeout(writeOp, 18000);
       }
@@ -1669,7 +1757,8 @@ export async function processPendingWritesQueue(
     let curChunkBytes = 0;
 
     for (const op of batchableOps) {
-      const estBytes = op.op === 'delete' ? 200 : estimateJsonByteSize(op.data || {});
+      const prePayload = preparedPayloadByOpId.get(op.id);
+      const estBytes = op.op === 'delete' ? 200 : estimateJsonByteSize(prePayload || op.data || {});
       const isActivityOp = getPendingOpPriority(op.path) >= 90;
       const chunkMaxOps = isActivityOp ? 35 : 10;
       if (curChunk.length >= chunkMaxOps || (curChunk.length > 0 && curChunkBytes + estBytes > 600_000)) {
@@ -1700,7 +1789,7 @@ export async function processPendingWritesQueue(
           if (op.op === 'delete') {
             batch.delete(ref);
           } else {
-            const payload = prepareBatchOpPayload(op);
+            const payload = preparedPayloadByOpId.get(op.id) || (await prepareBatchOpPayload(op));
             if (op.merge === false) {
               batch.set(ref, payload);
             } else {
@@ -1907,6 +1996,7 @@ export async function processPendingWritesQueue(
 
         if (extraReads > 0) recordCloudRead(extraReads);
 
+        finalPayload = await shrinkMediaFieldsUnderLimit(finalPayload);
         const deleteFields = finalPayload._deleteFields;
         const deleteNestedSettings = finalPayload._deleteNestedSettingsFields;
         delete finalPayload._deleteFields;
@@ -2297,7 +2387,11 @@ async function offloadInlineFieldsToMedia(
   for (const spec of fieldSpecs) {
     const val = next[spec.field];
     if (typeof val === 'string' && val.startsWith('data:') && val.length > 2048) {
-      const hash = computeMediaHash(val);
+      const safeVal =
+        val.startsWith('data:image/') && val.length > FIRESTORE_SAFE_IMAGE_MAX_BYTES
+          ? await compressDataUrlUnderLimit(val, FIRESTORE_SAFE_IMAGE_MAX_BYTES)
+          : val;
+      const hash = computeMediaHash(safeVal);
       next[spec.mediaIdField] = spec.mediaDocId;
       next[spec.hashField] = hash;
       delete next[spec.field];
@@ -2311,7 +2405,7 @@ async function offloadInlineFieldsToMedia(
           op: 'set',
           path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.MEDIA}/${spec.mediaDocId}`,
           data: {
-            dataUrl: val,
+            dataUrl: safeVal,
             hash,
             updatedAt: new Date().toISOString(),
           },
@@ -5598,7 +5692,11 @@ export async function offloadExistingInlinePhotosOnce(
         for (const lk of logoKeys) {
           const val = currentData.settings[lk];
           if (typeof val === 'string' && val.startsWith('data:') && val.length > 2048) {
-            inlineLogos[lk] = val;
+            const safeLogo =
+              val.startsWith('data:image/') && val.length > 180_000
+                ? await compressDataUrlUnderLimit(val, 180_000)
+                : val;
+            inlineLogos[lk] = safeLogo;
             settingsPatch[lk] = deleteField();
           }
         }
@@ -5632,7 +5730,7 @@ export async function offloadExistingInlinePhotosOnce(
         }
       }
 
-      const queueDocMedia = (
+      const queueDocMedia = async (
         subCol: string,
         docId: string,
         fallbackTimestamp: string,
@@ -5651,12 +5749,16 @@ export async function offloadExistingInlinePhotosOnce(
 
         for (const f of fields) {
           if (typeof f.value === 'string' && f.value.startsWith('data:') && f.value.length > 2048) {
-            const hash = computeMediaHash(f.value);
+            const safeValue =
+              f.value.startsWith('data:image/') && f.value.length > FIRESTORE_SAFE_IMAGE_MAX_BYTES
+                ? await compressDataUrlUnderLimit(f.value, FIRESTORE_SAFE_IMAGE_MAX_BYTES)
+                : f.value;
+            const hash = computeMediaHash(safeValue);
             if (uploadedHashes[f.mediaDocId] !== hash) {
               ops.push({
                 pathSegments: [STORES_COLLECTION, storeId, SUB_COLLECTIONS.MEDIA, f.mediaDocId],
                 payload: {
-                  dataUrl: f.value,
+                  dataUrl: safeValue,
                   hash,
                   updatedAt: fallbackTimestamp,
                 },
@@ -5688,7 +5790,7 @@ export async function offloadExistingInlinePhotosOnce(
       for (const item of currentData.inventory || []) {
         if (!item?.id) continue;
         const docId = toValidFirestoreDocId(item.id, 'STK');
-        queueDocMedia(SUB_COLLECTIONS.INVENTORY, docId, item.updatedAt || item.createdAt || nowIso, [
+        await queueDocMedia(SUB_COLLECTIONS.INVENTORY, docId, item.updatedAt || item.createdAt || nowIso, [
           {
             value: item.image,
             existingMediaId: item.imageMediaId,
@@ -5714,7 +5816,7 @@ export async function offloadExistingInlinePhotosOnce(
       for (const cust of currentData.khata || []) {
         if (!cust?.id) continue;
         const docId = toValidFirestoreDocId(cust.id, 'KHT');
-        queueDocMedia(SUB_COLLECTIONS.KHATA, docId, cust.updatedAt || cust.lastUpdated || nowIso, [
+        await queueDocMedia(SUB_COLLECTIONS.KHATA, docId, cust.updatedAt || cust.lastUpdated || nowIso, [
           {
             value: cust.image,
             existingMediaId: cust.imageMediaId,
@@ -5731,7 +5833,7 @@ export async function offloadExistingInlinePhotosOnce(
       for (const exp of currentData.expenses || []) {
         if (!exp?.id) continue;
         const docId = toValidFirestoreDocId(exp.id, 'EXP');
-        queueDocMedia(SUB_COLLECTIONS.EXPENSES, docId, exp.updatedAt || exp.date || nowIso, [
+        await queueDocMedia(SUB_COLLECTIONS.EXPENSES, docId, exp.updatedAt || exp.date || nowIso, [
           {
             value: exp.image,
             existingMediaId: exp.imageMediaId,
@@ -5749,7 +5851,7 @@ export async function offloadExistingInlinePhotosOnce(
         const rawId = pur?.id || pur?.billNo;
         if (!rawId) continue;
         const docId = toValidFirestoreDocId(rawId, 'PUR');
-        queueDocMedia(SUB_COLLECTIONS.PURCHASES, docId, pur.updatedAt || pur.date || nowIso, [
+        await queueDocMedia(SUB_COLLECTIONS.PURCHASES, docId, pur.updatedAt || pur.date || nowIso, [
           {
             value: pur.invoiceImage,
             existingMediaId: pur.invoiceImageMediaId,
@@ -5817,11 +5919,77 @@ export interface CloudParityReconcileResult {
   skippedReason?: string;
 }
 
-const PARITY_COOLDOWN_MS = 4 * 60 * 1000;
-const PARITY_SIG_COOLDOWN_MS = 30 * 60 * 1000;
+const PARITY_COOLDOWN_MS = 20 * 60 * 1000;
+const PARITY_SIG_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const PARITY_LAST_AT_PREFIX = 'MOBILE_POS_PARITY_LAST_AT_';
+const PARITY_SIG_MAP_PREFIX = 'MOBILE_POS_PARITY_SIG_';
 const inFlightParityByStore = new Map<string, Promise<CloudParityReconcileResult>>();
 const lastParityCheckAtByStore = new Map<string, number>();
 const paritySigCooldownByStore = new Map<string, Map<string, { sig: string; at: number }>>();
+
+function readPersistedLastParityAt(storeId: string): number {
+  const mem = lastParityCheckAtByStore.get(storeId) || 0;
+  if (mem > 0) return mem;
+  try {
+    const raw = localStorage.getItem(`${PARITY_LAST_AT_PREFIX}${storeId}`);
+    const parsed = raw ? Number(raw) : 0;
+    if (Number.isFinite(parsed) && parsed > 0) {
+      lastParityCheckAtByStore.set(storeId, parsed);
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+function writePersistedLastParityAt(storeId: string, ms: number): void {
+  lastParityCheckAtByStore.set(storeId, ms);
+  try {
+    localStorage.setItem(`${PARITY_LAST_AT_PREFIX}${storeId}`, String(ms));
+  } catch {
+    // ignore
+  }
+}
+
+function getPersistedParitySigMap(storeId: string): Map<string, { sig: string; at: number }> {
+  let map = paritySigCooldownByStore.get(storeId);
+  if (map) return map;
+  map = new Map();
+  try {
+    const raw = localStorage.getItem(`${PARITY_SIG_MAP_PREFIX}${storeId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, { sig: string; at: number }>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v.sig === 'string' && typeof v.at === 'number') {
+            map.set(k, v);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  paritySigCooldownByStore.set(storeId, map);
+  return map;
+}
+
+function savePersistedParitySigMap(
+  storeId: string,
+  map: Map<string, { sig: string; at: number }>
+): void {
+  paritySigCooldownByStore.set(storeId, map);
+  try {
+    const obj: Record<string, { sig: string; at: number }> = {};
+    map.forEach((v, k) => {
+      obj[k] = v;
+    });
+    localStorage.setItem(`${PARITY_SIG_MAP_PREFIX}${storeId}`, JSON.stringify(obj));
+  } catch {
+    // ignore
+  }
+}
 
 function getParityV2IdbKey(storeId: string): string {
   return `__parity_v2_${storeId}`;
@@ -5872,11 +6040,10 @@ async function markParityV2Done(storeId: string): Promise<void> {
 
 /**
  * Quota-safe bi-directional cloud parity check and repair:
- * - Uses Firestore `getCountFromServer` (1 read per collection = 10 reads total) on routine runs.
- * - On the first run after V2 rollout (`!isParityV2Done`), performs one-time verification across
- *   all 10 business collections so both missing records and missed in-place edits converge cleanly.
+ * - Uses Firestore `getCountFromServer` (1 read per collection = 10 reads total) with persisted 20-minute cooldown.
+ * - Never performs unbounded full-collection scans on routine runs, reloads, or pending-queue conflicts;
+ *   when counts differ (and the collection has no local pending writes), queries only a bounded recent window.
  * - Strictly respects `deletedIds` tombstones (deletes stale tombstoned cloud docs, never resurrects deleted items).
- * - Preserves original record dates while bumping `updatedAt` on uploaded records so online peers receive them immediately.
  */
 export async function reconcileStoreWithCloudParity(
   currentData: AppData,
@@ -5884,6 +6051,7 @@ export async function reconcileStoreWithCloudParity(
   options?: {
     force?: boolean;
     allowV2Repair?: boolean;
+    allowFullScan?: boolean;
   }
 ): Promise<CloudParityReconcileResult> {
   const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
@@ -5909,7 +6077,7 @@ export async function reconcileStoreWithCloudParity(
     return noOp('quota_exceeded');
   }
 
-  const lastRunAt = lastParityCheckAtByStore.get(storeId) || 0;
+  const lastRunAt = readPersistedLastParityAt(storeId);
   if (!options?.force && Date.now() - lastRunAt < PARITY_COOLDOWN_MS) {
     return noOp('cooldown');
   }
@@ -5919,7 +6087,7 @@ export async function reconcileStoreWithCloudParity(
     let uploadedCount = 0;
     let downloadedCount = 0;
     let checkedCollections = 0;
-    let hadCollectionError = false;
+    let hadReadError = false;
     let maxServerDocMs = 0;
 
     try {
@@ -5940,6 +6108,13 @@ export async function reconcileStoreWithCloudParity(
       }
       const remainingPendingOps = await getPendingWrites().catch(() => [] as PendingWriteOp[]);
       const remainingPendingPaths = new Set(remainingPendingOps.map(op => op.path));
+      const pendingSubCols = new Set(
+        remainingPendingOps
+          .map(op => op.path.split('/').filter(Boolean)[2])
+          .filter((sc): sc is string => Boolean(sc))
+      );
+
+      writePersistedLastParityAt(storeId, Date.now());
 
       // Step A: Fetch authoritative root config & tombstones (1 read)
       const rootDocRef = doc(db, STORES_COLLECTION, storeId);
@@ -6025,9 +6200,9 @@ export async function reconcileStoreWithCloudParity(
         }
       }
 
-      // Step B: Check one-time V2 parity repair marker
+      // Step B: Mark parity V2 cleanly using count checks (never force unbounded 10-collection downloads)
       const v2AlreadyDone = await isParityV2Done(storeId);
-      const runV2FullPass = !v2AlreadyDone && options?.allowV2Repair !== false;
+      const allowFullScan = Boolean(options?.allowFullScan);
 
       const specs: Array<{
         key: SyncCollectionKey;
@@ -6071,58 +6246,54 @@ export async function reconcileStoreWithCloudParity(
         localMapBySpec.set(spec.key, docMap);
       }
 
-      // Step C: Select collections needing reconciliation
-      let sigMap = paritySigCooldownByStore.get(storeId);
-      if (!sigMap) {
-        sigMap = new Map();
-        paritySigCooldownByStore.set(storeId, sigMap);
+      // Step C: Lightweight count check (1 read unit per collection = 10 reads total)
+      const sigMap = getPersistedParitySigMap(storeId);
+      const countResults = await Promise.all(
+        specs.map(async spec => {
+          try {
+            const colRef = collection(db, STORES_COLLECTION, storeId, spec.subCol);
+            const aggSnap = await withReadTimeout(getCountFromServer(colRef), 8000);
+            return { spec, cloudCount: aggSnap.data().count as number, ok: true };
+          } catch (err: any) {
+            if (isQuotaError(err)) {
+              setQuotaExceededFlag(true, err, 'read');
+            }
+            return { spec, cloudCount: -1, ok: false };
+          }
+        })
+      );
+      const okCount = countResults.filter(r => r.ok).length;
+      if (okCount > 0) recordCloudRead(okCount);
+      if (getQuotaExceededFlag()) {
+        return noOp('quota_exceeded_on_count');
       }
 
-      let specsToReconcile = specs;
-      if (!runV2FullPass) {
-        // Lightweight count check (1 read unit per collection = 10 reads total)
-        const countResults = await Promise.all(
-          specs.map(async spec => {
-            try {
-              const colRef = collection(db, STORES_COLLECTION, storeId, spec.subCol);
-              const aggSnap = await withReadTimeout(getCountFromServer(colRef), 8000);
-              return { spec, cloudCount: aggSnap.data().count as number, ok: true };
-            } catch (err: any) {
-              if (isQuotaError(err)) {
-                setQuotaExceededFlag(true, err, 'read');
-              }
-              return { spec, cloudCount: -1, ok: false };
-            }
-          })
-        );
-        const okCount = countResults.filter(r => r.ok).length;
-        if (okCount > 0) recordCloudRead(okCount);
-        if (getQuotaExceededFlag()) {
-          return noOp('quota_exceeded_on_count');
+      const specsToReconcile: Array<{ spec: (typeof specs)[number]; cloudCount: number }> = [];
+      const nowMs = Date.now();
+      for (const r of countResults) {
+        if (!r.ok) {
+          hadReadError = true;
+          continue;
         }
-
-        specsToReconcile = [];
-        const nowMs = Date.now();
-        for (const r of countResults) {
-          if (!r.ok) {
-            hadCollectionError = true;
+        // If this collection still has local pending writes waiting to upload, counts will naturally differ — skip until queue clears
+        if (pendingSubCols.has(r.spec.subCol)) {
+          continue;
+        }
+        const localCount = localMapBySpec.get(r.spec.key)?.size || 0;
+        if (r.cloudCount !== localCount) {
+          const sig = `${r.cloudCount}:${localCount}`;
+          const prevSig = sigMap.get(r.spec.key);
+          if (!allowFullScan && prevSig && prevSig.sig === sig && nowMs - prevSig.at < PARITY_SIG_COOLDOWN_MS) {
             continue;
           }
-          const localCount = localMapBySpec.get(r.spec.key)?.size || 0;
-          if (r.cloudCount !== localCount) {
-            const sig = `${r.cloudCount}:${localCount}`;
-            const prevSig = sigMap.get(r.spec.key);
-            if (!options?.force && prevSig && prevSig.sig === sig && nowMs - prevSig.at < PARITY_SIG_COOLDOWN_MS) {
-              continue;
-            }
-            specsToReconcile.push(r.spec);
-          }
+          specsToReconcile.push({ spec: r.spec, cloudCount: r.cloudCount });
         }
       }
 
-      lastParityCheckAtByStore.set(storeId, Date.now());
-
       if (specsToReconcile.length === 0) {
+        if (!v2AlreadyDone && !hadReadError) {
+          await markParityV2Done(storeId);
+        }
         const changedRoot = JSON.stringify(workingData) !== JSON.stringify(currentData);
         if (changedRoot) {
           await saveToIndexedDB(storeId, workingData);
@@ -6138,33 +6309,46 @@ export async function reconcileStoreWithCloudParity(
       }
 
       const nowIso = new Date().toISOString();
+      const baselineIso = getStoreSyncBaselineIso(storeId);
+      const baselineMs = baselineIso ? parseTimeMs(baselineIso) : 0;
+      const deltaWindowMs = baselineMs > 0
+        ? Math.max(Date.now() - 7 * 24 * 60 * 60 * 1000, baselineMs - 24 * 60 * 60 * 1000)
+        : Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const deltaWindowIso = new Date(Math.max(0, deltaWindowMs)).toISOString();
 
-      // Step D: Reconcile each mismatched (or V2) collection bi-directionally
-      for (const spec of specsToReconcile) {
+      // Step D: Reconcile mismatched collections using bounded queries (or zero-read upload if cloudCount === 0)
+      for (const entry of specsToReconcile) {
+        const { spec, cloudCount } = entry;
         if ((typeof navigator !== 'undefined' && !navigator.onLine) || getQuotaExceededFlag()) {
-          hadCollectionError = true;
+          hadReadError = true;
           break;
         }
         checkedCollections++;
 
         const colRef = collection(db, STORES_COLLECTION, storeId, spec.subCol);
+        const boundedMode = !allowFullScan && cloudCount > 0;
         let snap: any = null;
-        try {
-          snap = await withReadTimeout(getDocsFromServer(colRef), 15000);
-        } catch (err: any) {
-          if (isQuotaError(err)) {
-            setQuotaExceededFlag(true, err, 'read');
-            hadCollectionError = true;
-            break;
-          }
+        if (cloudCount > 0) {
+          const targetQuery = boundedMode
+            ? query(colRef, where('updatedAt', '>=', deltaWindowIso), limit(250))
+            : colRef;
           try {
-            snap = await withReadTimeout(getDocs(colRef), 12000);
-          } catch (innerErr: any) {
-            if (isQuotaError(innerErr)) {
-              setQuotaExceededFlag(true, innerErr, 'read');
+            snap = await withReadTimeout(getDocsFromServer(targetQuery), 15000);
+          } catch (err: any) {
+            if (isQuotaError(err)) {
+              setQuotaExceededFlag(true, err, 'read');
+              hadReadError = true;
+              break;
             }
-            hadCollectionError = true;
-            continue;
+            try {
+              snap = await withReadTimeout(getDocs(targetQuery), 12000);
+            } catch (innerErr: any) {
+              if (isQuotaError(innerErr)) {
+                setQuotaExceededFlag(true, innerErr, 'read');
+              }
+              hadReadError = true;
+              continue;
+            }
           }
         }
 
@@ -6214,6 +6398,7 @@ export async function reconcileStoreWithCloudParity(
         }
 
         // Determine missing or newer local items to push to Cloud
+        // In bounded mode, only upload items created/updated within the delta window (or all when cloudCount === 0 / allowFullScan)
         const toUpload: Array<{
           docId: string;
           path: string;
@@ -6224,14 +6409,17 @@ export async function reconcileStoreWithCloudParity(
         for (const [docId, localItem] of localByDocId.entries()) {
           const docPath = `${STORES_COLLECTION}/${storeId}/${spec.subCol}/${docId}`;
           const cloudItem = cloudByDocId.get(docId);
+          const localMs = parseTimeMs(spec.getTime(localItem));
 
           if (!cloudItem) {
-            toUpload.push({
-              docId,
-              path: docPath,
-              payload: { ...localItem, updatedAt: nowIso },
-              localMergedItem: { ...localItem, updatedAt: nowIso },
-            });
+            if (!boundedMode || localMs >= deltaWindowMs) {
+              toUpload.push({
+                docId,
+                path: docPath,
+                payload: { ...localItem, updatedAt: nowIso },
+                localMergedItem: { ...localItem, updatedAt: nowIso },
+              });
+            }
             continue;
           }
 
@@ -6243,7 +6431,6 @@ export async function reconcileStoreWithCloudParity(
             const cloudDelLen = Array.isArray(cloudCust.deletedTxIds) ? cloudCust.deletedTxIds.length : 0;
             const mergedHistLen = Array.isArray(mergedCust.history) ? mergedCust.history.length : 0;
             const mergedDelLen = Array.isArray(mergedCust.deletedTxIds) ? mergedCust.deletedTxIds.length : 0;
-            const localMs = parseTimeMs(spec.getTime(localCust));
             const cloudMs = parseTimeMs(spec.getTime(cloudCust));
             if (
               localMs > cloudMs + 5_000 ||
@@ -6259,7 +6446,6 @@ export async function reconcileStoreWithCloudParity(
               });
             }
           } else {
-            const localMs = parseTimeMs(spec.getTime(localItem));
             const cloudMs = parseTimeMs(spec.getTime(cloudItem));
             if (localMs > cloudMs + 5_000) {
               toUpload.push({
@@ -6322,6 +6508,7 @@ export async function reconcileStoreWithCloudParity(
             ]);
           }
 
+          processedPayload = await shrinkMediaFieldsUnderLimit(processedPayload);
           const rawCopy = { ...processedPayload };
           const deleteFields = rawCopy._deleteFields;
           delete rawCopy._deleteFields;
@@ -6373,7 +6560,6 @@ export async function reconcileStoreWithCloudParity(
             recordCloudWrite(chunk.length);
             uploadedCount += chunk.filter(b => b.kind === 'set').length;
           } catch (writeErr: any) {
-            hadCollectionError = true;
             const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
             if (isQuotaError(writeErr)) setQuotaExceededFlag(true, writeErr, 'write');
             const remainingOpsToQueue = opChunks.slice(ci).flat();
@@ -6416,16 +6602,22 @@ export async function reconcileStoreWithCloudParity(
           );
         }
 
-        const expectedCloudCount = cloudByDocId.size + toUpload.filter(u => !cloudByDocId.has(u.docId)).length;
         const postLocalCount = Array.isArray((workingData as any)[spec.key])
           ? ((workingData as any)[spec.key] as any[]).length
           : 0;
         sigMap.set(spec.key, {
-          sig: `${expectedCloudCount}:${postLocalCount}`,
+          sig: `${cloudCount}:${localByDocId.size}`,
           at: Date.now(),
         });
+        if (postLocalCount !== localByDocId.size) {
+          sigMap.set(spec.key, {
+            sig: `${cloudCount}:${postLocalCount}`,
+            at: Date.now(),
+          });
+        }
       }
 
+      savePersistedParitySigMap(storeId, sigMap);
       workingData = applyOfflineJournalToData(workingData, storeId);
 
       const finalChanged =
@@ -6440,11 +6632,11 @@ export async function reconcileStoreWithCloudParity(
 
       if (maxServerDocMs > 0) {
         setStoreSyncBaselineIso(storeId, new Date(maxServerDocMs).toISOString());
-      } else if (runV2FullPass && !hadCollectionError) {
+      } else if (!v2AlreadyDone && !hadReadError) {
         setStoreSyncBaselineIso(storeId, new Date(Math.max(0, Date.now() - 15_000)).toISOString());
       }
 
-      if (runV2FullPass && !hadCollectionError) {
+      if (!v2AlreadyDone && !hadReadError) {
         await markParityV2Done(storeId);
       }
 
