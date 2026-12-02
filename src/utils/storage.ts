@@ -59,6 +59,7 @@ import {
   where,
   onSnapshot,
   deleteField,
+  getCountFromServer,
 } from 'firebase/firestore';
 import { generateEntityId } from './id';
 import { openDB, IDBPDatabase } from 'idb';
@@ -119,7 +120,8 @@ const SYNC_BASELINE_PREFIX = 'MOBILE_POS_CLOUD_SYNC_CURSOR_';
 const MIGRATION_DONE_PREFIX = 'MOBILE_POS_MIGRATION_DONE_';
 const MEDIA_HASH_CACHE_PREFIX = 'MOBILE_POS_UPLOADED_MEDIA_HASHES_';
 const MEDIA_OFFLOAD_DONE_PREFIX = 'MOBILE_POS_MEDIA_OFFLOADED_V1_';
-const SYNC_CURSOR_OVERLAP_MS = 5_000; // 5-second safety floor avoids re-downloading recent docs on login/refresh
+const PARITY_V2_DONE_PREFIX = 'MOBILE_POS_PARITY_REPAIR_V2_';
+const SYNC_CURSOR_OVERLAP_MS = 3 * 60 * 1000; // 3-minute overlap protects against device clock skew & boundary writes
 const inFlightCloudSyncByStore = new Map<string, Promise<unknown>>();
 const inFlightMediaFetchMap = new Map<string, Promise<string | null>>();
 let inFlightBrandLogosFetch: Promise<{
@@ -138,7 +140,13 @@ export function getStoreSyncBaselineIso(storeId?: string): string | null {
   const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
   try {
     const val = localStorage.getItem(`${SYNC_BASELINE_PREFIX}${sid}`);
-    return val && parseTimeMs(val) > 0 ? val : null;
+    const ms = val ? parseTimeMs(val) : 0;
+    if (ms <= 0) return null;
+    // Self-heal if a skewed clock previously pushed cursor into the future
+    if (ms > Date.now() + 60_000) {
+      return new Date(Math.max(0, Date.now() - 5 * 60 * 1000)).toISOString();
+    }
+    return val;
   } catch {
     return null;
   }
@@ -146,11 +154,15 @@ export function getStoreSyncBaselineIso(storeId?: string): string | null {
 
 export function setStoreSyncBaselineIso(storeId?: string, iso?: string): void {
   const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
-  const nextIso = iso && parseTimeMs(iso) > 0 ? iso : new Date().toISOString();
+  const rawMs = iso ? parseTimeMs(iso) : 0;
+  const maxAllowedMs = Date.now() + 5_000;
+  const clampedMs = rawMs > 0 ? Math.min(rawMs, maxAllowedMs) : Date.now();
+  const nextIso = new Date(clampedMs).toISOString();
   try {
-    const existing = getStoreSyncBaselineIso(sid);
-    // Keep cursor monotonic unless explicitly rolling forward
-    if (existing && parseTimeMs(existing) > parseTimeMs(nextIso)) {
+    const existingRaw = localStorage.getItem(`${SYNC_BASELINE_PREFIX}${sid}`);
+    const existingMs = existingRaw ? parseTimeMs(existingRaw) : 0;
+    // Keep cursor monotonic unless existing cursor was corrupted into the future
+    if (existingMs > 0 && existingMs <= Date.now() + 10_000 && existingMs > clampedMs) {
       return;
     }
     localStorage.setItem(`${SYNC_BASELINE_PREFIX}${sid}`, nextIso);
@@ -184,12 +196,14 @@ export async function hydrateSyncBaselineFromIDB(storeId?: string): Promise<stri
       | { syncCursorIso?: string }
       | undefined;
     if (rec?.syncCursorIso && parseTimeMs(rec.syncCursorIso) > 0) {
+      const clampedMs = Math.min(parseTimeMs(rec.syncCursorIso), Date.now() + 5_000);
+      const safeIso = new Date(clampedMs).toISOString();
       try {
-        localStorage.setItem(`${SYNC_BASELINE_PREFIX}${sid}`, rec.syncCursorIso);
+        localStorage.setItem(`${SYNC_BASELINE_PREFIX}${sid}`, safeIso);
       } catch {
         // ignore
       }
-      return rec.syncCursorIso;
+      return safeIso;
     }
   } catch {
     // ignore
@@ -199,7 +213,8 @@ export async function hydrateSyncBaselineFromIDB(storeId?: string): Promise<stri
 
 export function deriveCursorFromLocalData(data?: Partial<AppData> | null): string | null {
   if (!data) return null;
-  let maxMs = parseTimeMs(data.lastModified);
+  // Never derive cloud cursor from data.lastModified (which is updated on local-only UI/storage writes)
+  let maxMs = 0;
   const scanArr = (arr: any[] | undefined, fn: (x: any) => string | undefined) => {
     if (!Array.isArray(arr)) return;
     for (let i = 0; i < arr.length; i++) {
@@ -219,7 +234,9 @@ export function deriveCursorFromLocalData(data?: Partial<AppData> | null): strin
   scanArr(data.imeiRecords, r => r?.updatedAt || r?.createdAt);
 
   if (maxMs > 0) {
-    return new Date(maxMs).toISOString();
+    const clampedMs = Math.min(maxMs, Date.now());
+    const safeFloorMs = Math.max(0, clampedMs - 5 * 60 * 1000);
+    return new Date(safeFloorMs).toISOString();
   }
   return null;
 }
@@ -2992,7 +3009,6 @@ export function subscribeToStoreFullData(
 
   let subListenersAttached = false;
   let attachInFlight = false;
-  let lastBaselineTouchMs = 0;
 
   const attachSubListeners = () => {
     if (!active || subListenersAttached || attachInFlight || getQuotaExceededFlag()) return;
@@ -3007,8 +3023,8 @@ export function subscribeToStoreFullData(
         if (!active || !user || subListenersAttached || getQuotaExceededFlag()) return;
         subListenersAttached = true;
 
-        // Guarantee a bounded incremental cursor so re-attaching listeners NEVER reads the entire collection
-        let deltaCursor = getDeltaCursorIso(storeId, 0);
+        // Guarantee a bounded incremental cursor with overlap so clock skew never skips docs
+        let deltaCursor = getDeltaCursorIso(storeId);
         if (!deltaCursor) {
           deltaCursor = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
           setStoreSyncBaselineIso(storeId, deltaCursor);
@@ -3032,7 +3048,8 @@ export function subscribeToStoreFullData(
                 snapshot.docChanges().forEach((change) => {
                   if (change.doc.metadata.hasPendingWrites) return;
                   const docData = change.doc.data() as Record<string, unknown>;
-                  const docUpdMs = parseTimeMs(typeof docData.updatedAt === 'string' ? docData.updatedAt : undefined);
+                  const rawDocUpdMs = parseTimeMs(typeof docData.updatedAt === 'string' ? docData.updatedAt : undefined);
+                  const docUpdMs = rawDocUpdMs > 0 ? Math.min(rawDocUpdMs, Date.now() + 5_000) : 0;
                   if (docUpdMs > highestDocUpdatedAtMs) {
                     highestDocUpdatedAtMs = docUpdMs;
                   }
@@ -3049,15 +3066,13 @@ export function subscribeToStoreFullData(
                   }
                 });
 
-                if (!snapshot.metadata.fromCache && (typeof navigator === 'undefined' || navigator.onLine) && !getQuotaExceededFlag()) {
-                  const nowMs = Date.now();
-                  if (highestDocUpdatedAtMs > 0) {
-                    lastBaselineTouchMs = nowMs;
-                    setStoreSyncBaselineIso(storeId, new Date(highestDocUpdatedAtMs).toISOString());
-                  } else if (nowMs - lastBaselineTouchMs > 20_000) {
-                    lastBaselineTouchMs = nowMs;
-                    setStoreSyncBaselineIso(storeId, new Date(Math.max(0, nowMs - 5_000)).toISOString());
-                  }
+                if (
+                  !snapshot.metadata.fromCache &&
+                  (typeof navigator === 'undefined' || navigator.onLine) &&
+                  !getQuotaExceededFlag() &&
+                  highestDocUpdatedAtMs > 0
+                ) {
+                  setStoreSyncBaselineIso(storeId, new Date(highestDocUpdatedAtMs).toISOString());
                 }
 
                 if (serverReadUnits > 0) {
@@ -3596,6 +3611,7 @@ export async function loadAppDataFromFirestoreWithMeta(
     ]);
 
     let anySubFromServer = false;
+    let maxServerDocMs = 0;
     const readSubCollection = <T>(
       snap: any,
       key: SyncCollectionKey,
@@ -3612,7 +3628,15 @@ export async function loadAppDataFromFirestoreWithMeta(
           const item = docSnap.data() as T;
           readUnits += estimateReadUnits(item);
           const id = idFn(item) || docSnap.id;
-          if (!isItemTombstoned(id, timeFn(item), tombstones)) {
+          const timeStr = timeFn(item);
+          if (snapFromServer && key !== 'activities') {
+            const ts = parseTimeMs(timeStr);
+            if (ts > 0) {
+              const clamped = Math.min(ts, Date.now() + 5_000);
+              if (clamped > maxServerDocMs) maxServerDocMs = clamped;
+            }
+          }
+          if (!isItemTombstoned(id, timeStr, tombstones)) {
             arr.push(item);
           }
         });
@@ -3703,7 +3727,14 @@ export async function loadAppDataFromFirestoreWithMeta(
 
     if (fromServer || anySubFromServer) {
       fromServer = true;
-      setStoreSyncBaselineIso(storeId, new Date().toISOString());
+      if (maxServerDocMs > 0) {
+        setStoreSyncBaselineIso(storeId, new Date(maxServerDocMs).toISOString());
+      } else if (isFullSnapshot) {
+        setStoreSyncBaselineIso(storeId, new Date(Math.max(0, Date.now() - 15_000)).toISOString());
+      }
+      if (isFullSnapshot) {
+        markParityV2Done(storeId).catch(() => {});
+      }
     }
 
     if (currentPendingOps.length === 0) {
@@ -5774,5 +5805,682 @@ export async function offloadExistingInlinePhotosOnce(
   inFlightMediaOffloadByStore.set(storeId, task);
   return task;
 }
+
+// ==================== QUOTA-SAFE PARITY CHECK & AUTO-RECONCILE ====================
+
+export interface CloudParityReconcileResult {
+  changed: boolean;
+  data: AppData;
+  uploadedCount: number;
+  downloadedCount: number;
+  checkedCollections: number;
+  skippedReason?: string;
+}
+
+const PARITY_COOLDOWN_MS = 4 * 60 * 1000;
+const PARITY_SIG_COOLDOWN_MS = 30 * 60 * 1000;
+const inFlightParityByStore = new Map<string, Promise<CloudParityReconcileResult>>();
+const lastParityCheckAtByStore = new Map<string, number>();
+const paritySigCooldownByStore = new Map<string, Map<string, { sig: string; at: number }>>();
+
+function getParityV2IdbKey(storeId: string): string {
+  return `__parity_v2_${storeId}`;
+}
+
+async function isParityV2Done(storeId: string): Promise<boolean> {
+  try {
+    if (localStorage.getItem(`${PARITY_V2_DONE_PREFIX}${storeId}`) === '1') {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const idb = await getIDB();
+    const rec = (await idb.get(IDB_STORE_NAME, getParityV2IdbKey(storeId))) as { done?: boolean } | undefined;
+    if (rec?.done) {
+      try {
+        localStorage.setItem(`${PARITY_V2_DONE_PREFIX}${storeId}`, '1');
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+async function markParityV2Done(storeId: string): Promise<void> {
+  try {
+    localStorage.setItem(`${PARITY_V2_DONE_PREFIX}${storeId}`, '1');
+  } catch {
+    // ignore
+  }
+  try {
+    const idb = await getIDB();
+    await idb.put(IDB_STORE_NAME, {
+      storeId: getParityV2IdbKey(storeId),
+      done: true,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Quota-safe bi-directional cloud parity check and repair:
+ * - Uses Firestore `getCountFromServer` (1 read per collection = 10 reads total) on routine runs.
+ * - On the first run after V2 rollout (`!isParityV2Done`), performs one-time verification across
+ *   all 10 business collections so both missing records and missed in-place edits converge cleanly.
+ * - Strictly respects `deletedIds` tombstones (deletes stale tombstoned cloud docs, never resurrects deleted items).
+ * - Preserves original record dates while bumping `updatedAt` on uploaded records so online peers receive them immediately.
+ */
+export async function reconcileStoreWithCloudParity(
+  currentData: AppData,
+  targetStoreId?: string,
+  options?: {
+    force?: boolean;
+    allowV2Repair?: boolean;
+  }
+): Promise<CloudParityReconcileResult> {
+  const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+
+  const existingInFlight = inFlightParityByStore.get(storeId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const noOp = (reason: string): CloudParityReconcileResult => ({
+    changed: false,
+    data: currentData,
+    uploadedCount: 0,
+    downloadedCount: 0,
+    checkedCollections: 0,
+    skippedReason: reason,
+  });
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return noOp('offline');
+  }
+  if (getQuotaExceededFlag()) {
+    return noOp('quota_exceeded');
+  }
+
+  const lastRunAt = lastParityCheckAtByStore.get(storeId) || 0;
+  if (!options?.force && Date.now() - lastRunAt < PARITY_COOLDOWN_MS) {
+    return noOp('cooldown');
+  }
+
+  const run = async (): Promise<CloudParityReconcileResult> => {
+    let workingData: AppData = applyOfflineJournalToData(currentData, storeId);
+    let uploadedCount = 0;
+    let downloadedCount = 0;
+    let checkedCollections = 0;
+    let hadCollectionError = false;
+    let maxServerDocMs = 0;
+
+    try {
+      const pendingInit = inFlightCloudSyncByStore.get(storeId);
+      if (pendingInit) {
+        await pendingInit.catch(() => {});
+      }
+
+      const authUser = await ensureAnonymousAuth();
+      if (!authUser || getQuotaExceededFlag()) {
+        return noOp('auth_or_quota');
+      }
+
+      // Flush any locally queued writes before checking cloud counts
+      await processPendingWritesQueue({ manualRetry: Boolean(options?.force) }).catch(() => {});
+      if (getQuotaExceededFlag()) {
+        return noOp('quota_exceeded_after_flush');
+      }
+      const remainingPendingOps = await getPendingWrites().catch(() => [] as PendingWriteOp[]);
+      const remainingPendingPaths = new Set(remainingPendingOps.map(op => op.path));
+
+      // Step A: Fetch authoritative root config & tombstones (1 read)
+      const rootDocRef = doc(db, STORES_COLLECTION, storeId);
+      let rootSnap: any = null;
+      try {
+        rootSnap = await withReadTimeout(getDocFromServer(rootDocRef), 8000);
+        recordCloudRead(1);
+      } catch (err: any) {
+        if (isQuotaError(err)) {
+          setQuotaExceededFlag(true, err, 'read');
+          return noOp('quota_exceeded');
+        }
+        try {
+          rootSnap = await withReadTimeout(getDoc(rootDocRef), 6000);
+          if (rootSnap && rootSnap.metadata && !rootSnap.metadata.fromCache) {
+            recordCloudRead(1);
+          }
+        } catch {
+          rootSnap = null;
+        }
+      }
+
+      let remoteRootTombstonesCount = 0;
+      if (rootSnap && rootSnap.exists()) {
+        const rootData = rootSnap.data() as Record<string, unknown>;
+        const rootNormalizedDeleted = normalizeDeletedIds(rootData as Partial<AppData>);
+        remoteRootTombstonesCount = Object.values(rootNormalizedDeleted).reduce(
+          (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
+          0
+        );
+
+        const rootMetaPatch: Partial<AppData> = {
+          lastModified: typeof rootData.lastModified === 'string' ? rootData.lastModified : undefined,
+          migrationDone: typeof rootData.migrationDone === 'boolean' ? rootData.migrationDone : undefined,
+          settingsUpdatedAt: typeof rootData.settingsUpdatedAt === 'string' ? rootData.settingsUpdatedAt : undefined,
+          categoriesUpdatedAt: typeof rootData.categoriesUpdatedAt === 'string' ? rootData.categoriesUpdatedAt : undefined,
+          expenseCategoriesUpdatedAt:
+            typeof rootData.expenseCategoriesUpdatedAt === 'string'
+              ? rootData.expenseCategoriesUpdatedAt
+              : undefined,
+          onlineAccountsUpdatedAt:
+            typeof rootData.onlineAccountsUpdatedAt === 'string' ? rootData.onlineAccountsUpdatedAt : undefined,
+          tabPreferencesUpdatedAt:
+            typeof rootData.tabPreferencesUpdatedAt === 'string' ? rootData.tabPreferencesUpdatedAt : undefined,
+          usersUpdatedAt: typeof rootData.usersUpdatedAt === 'string' ? rootData.usersUpdatedAt : undefined,
+          deletedIds: rootNormalizedDeleted,
+          deletedInventoryIds: (rootNormalizedDeleted.inventory || []).map(t => t.id),
+        };
+        if (rootData.settings !== undefined) rootMetaPatch.settings = rootData.settings as ShopSettings;
+        if (rootData.categories !== undefined) {
+          rootMetaPatch.categories = Array.isArray(rootData.categories)
+            ? normalizeCategoriesList(rootData.categories)
+            : [];
+        }
+        if (rootData.expenseCategories !== undefined) {
+          rootMetaPatch.expenseCategories = rootData.expenseCategories as string[];
+        }
+        if (rootData.onlineAccounts !== undefined) {
+          rootMetaPatch.onlineAccounts = rootData.onlineAccounts as OnlineAccount[];
+        }
+        if (rootData.tabPreferences !== undefined) {
+          rootMetaPatch.tabPreferences = rootData.tabPreferences as TabPreferences;
+        }
+        if (rootData.users !== undefined) {
+          rootMetaPatch.users = rootData.users as UserAccount[];
+        }
+
+        const mergedBeforeRoot = mergeAppData(workingData, rootMetaPatch);
+        const mergedTombstonesCount = Object.values(mergedBeforeRoot.deletedIds || {}).reduce(
+          (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
+          0
+        );
+        workingData = mergedBeforeRoot;
+
+        if (mergedTombstonesCount > remoteRootTombstonesCount) {
+          saveRootConfigToFirestore(
+            {
+              deletedIds: workingData.deletedIds,
+              deletedInventoryIds: workingData.deletedInventoryIds,
+            },
+            storeId
+          ).catch(() => {});
+        }
+      }
+
+      // Step B: Check one-time V2 parity repair marker
+      const v2AlreadyDone = await isParityV2Done(storeId);
+      const runV2FullPass = !v2AlreadyDone && options?.allowV2Repair !== false;
+
+      const specs: Array<{
+        key: SyncCollectionKey;
+        subCol: string;
+        prefix: string;
+        getId: (x: any) => string | undefined;
+        getTime: (x: any) => string | undefined;
+        sortDescBy?: (x: any) => string | undefined;
+      }> = [
+        { key: 'sales', subCol: SUB_COLLECTIONS.SALES, prefix: 'INV', getId: x => x.invNo, getTime: x => x.updatedAt || x.date, sortDescBy: x => x.date },
+        { key: 'inventory', subCol: SUB_COLLECTIONS.INVENTORY, prefix: 'STK', getId: x => x.id, getTime: x => x.updatedAt || x.createdAt },
+        { key: 'khata', subCol: SUB_COLLECTIONS.KHATA, prefix: 'KHT', getId: x => x.id, getTime: x => x.updatedAt || x.lastUpdated },
+        { key: 'expenses', subCol: SUB_COLLECTIONS.EXPENSES, prefix: 'EXP', getId: x => x.id, getTime: x => x.updatedAt || x.date, sortDescBy: x => x.date },
+        { key: 'supplierPurchases', subCol: SUB_COLLECTIONS.PURCHASES, prefix: 'PUR', getId: x => x.id || x.billNo, getTime: x => x.updatedAt || x.reversedAt || x.date, sortDescBy: x => x.date },
+        { key: 'dailyClosings', subCol: SUB_COLLECTIONS.DAILY_CLOSINGS, prefix: 'DCL', getId: x => x.id || x.date, getTime: x => x.updatedAt || x.createdAt || x.date, sortDescBy: x => x.date },
+        { key: 'salesReturns', subCol: SUB_COLLECTIONS.SALES_RETURNS, prefix: 'RET', getId: x => x.returnNo || x.id, getTime: x => x.updatedAt || x.returnDate, sortDescBy: x => x.returnDate },
+        { key: 'stockAdjustments', subCol: SUB_COLLECTIONS.STOCK_ADJUSTMENTS, prefix: 'ADJ', getId: x => x.id, getTime: x => x.updatedAt || x.adjustedAt, sortDescBy: x => x.adjustedAt },
+        { key: 'purchasesLedger', subCol: SUB_COLLECTIONS.PURCHASES_LEDGER, prefix: 'PL', getId: x => x.id, getTime: x => x.updatedAt || x.date, sortDescBy: x => x.date },
+        { key: 'imeiRecords', subCol: SUB_COLLECTIONS.IMEI_RECORDS, prefix: 'IMEI', getId: x => x.id || x.imei, getTime: x => x.updatedAt || x.createdAt },
+      ];
+
+      // Build clean, non-tombstoned local map keyed by Firestore docId for each collection
+      const localMapBySpec = new Map<SyncCollectionKey, Map<string, any>>();
+      for (const spec of specs) {
+        const tombstones = workingData.deletedIds?.[spec.key] || [];
+        const rawArr = Array.isArray((workingData as any)[spec.key])
+          ? ((workingData as any)[spec.key] as any[])
+          : [];
+        const docMap = new Map<string, any>();
+        for (const item of rawArr) {
+          const rawId = spec.getId(item);
+          if (!rawId) continue;
+          const timeStr = spec.getTime(item);
+          if (isItemTombstoned(rawId, timeStr, tombstones)) continue;
+          const docId = toValidFirestoreDocId(rawId, spec.prefix);
+          const existing = docMap.get(docId);
+          if (!existing || parseTimeMs(timeStr) > parseTimeMs(spec.getTime(existing))) {
+            docMap.set(docId, item);
+          }
+        }
+        localMapBySpec.set(spec.key, docMap);
+      }
+
+      // Step C: Select collections needing reconciliation
+      let sigMap = paritySigCooldownByStore.get(storeId);
+      if (!sigMap) {
+        sigMap = new Map();
+        paritySigCooldownByStore.set(storeId, sigMap);
+      }
+
+      let specsToReconcile = specs;
+      if (!runV2FullPass) {
+        // Lightweight count check (1 read unit per collection = 10 reads total)
+        const countResults = await Promise.all(
+          specs.map(async spec => {
+            try {
+              const colRef = collection(db, STORES_COLLECTION, storeId, spec.subCol);
+              const aggSnap = await withReadTimeout(getCountFromServer(colRef), 8000);
+              return { spec, cloudCount: aggSnap.data().count as number, ok: true };
+            } catch (err: any) {
+              if (isQuotaError(err)) {
+                setQuotaExceededFlag(true, err, 'read');
+              }
+              return { spec, cloudCount: -1, ok: false };
+            }
+          })
+        );
+        const okCount = countResults.filter(r => r.ok).length;
+        if (okCount > 0) recordCloudRead(okCount);
+        if (getQuotaExceededFlag()) {
+          return noOp('quota_exceeded_on_count');
+        }
+
+        specsToReconcile = [];
+        const nowMs = Date.now();
+        for (const r of countResults) {
+          if (!r.ok) {
+            hadCollectionError = true;
+            continue;
+          }
+          const localCount = localMapBySpec.get(r.spec.key)?.size || 0;
+          if (r.cloudCount !== localCount) {
+            const sig = `${r.cloudCount}:${localCount}`;
+            const prevSig = sigMap.get(r.spec.key);
+            if (!options?.force && prevSig && prevSig.sig === sig && nowMs - prevSig.at < PARITY_SIG_COOLDOWN_MS) {
+              continue;
+            }
+            specsToReconcile.push(r.spec);
+          }
+        }
+      }
+
+      lastParityCheckAtByStore.set(storeId, Date.now());
+
+      if (specsToReconcile.length === 0) {
+        const changedRoot = JSON.stringify(workingData) !== JSON.stringify(currentData);
+        if (changedRoot) {
+          await saveToIndexedDB(storeId, workingData);
+          safeSetLocalStorage(getLocalStorageKey(storeId), workingData);
+        }
+        return {
+          changed: changedRoot,
+          data: workingData,
+          uploadedCount: 0,
+          downloadedCount: 0,
+          checkedCollections: specs.length,
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+
+      // Step D: Reconcile each mismatched (or V2) collection bi-directionally
+      for (const spec of specsToReconcile) {
+        if ((typeof navigator !== 'undefined' && !navigator.onLine) || getQuotaExceededFlag()) {
+          hadCollectionError = true;
+          break;
+        }
+        checkedCollections++;
+
+        const colRef = collection(db, STORES_COLLECTION, storeId, spec.subCol);
+        let snap: any = null;
+        try {
+          snap = await withReadTimeout(getDocsFromServer(colRef), 15000);
+        } catch (err: any) {
+          if (isQuotaError(err)) {
+            setQuotaExceededFlag(true, err, 'read');
+            hadCollectionError = true;
+            break;
+          }
+          try {
+            snap = await withReadTimeout(getDocs(colRef), 12000);
+          } catch (innerErr: any) {
+            if (isQuotaError(innerErr)) {
+              setQuotaExceededFlag(true, innerErr, 'read');
+            }
+            hadCollectionError = true;
+            continue;
+          }
+        }
+
+        const snapFromServer = Boolean(snap && snap.metadata && !snap.metadata.fromCache);
+        let readUnits = 0;
+        const tombstones = workingData.deletedIds?.[spec.key] || [];
+        const cloudByDocId = new Map<string, Record<string, unknown>>();
+        const cloudValidItems: any[] = [];
+        const staleCloudRefs: Array<{ ref: any; path: string }> = [];
+
+        if (snap && typeof snap.forEach === 'function') {
+          snap.forEach((docSnap: any) => {
+            const item = docSnap.data() as Record<string, unknown>;
+            readUnits += estimateReadUnits(item);
+            const rawId = spec.getId(item) || docSnap.id;
+            const timeStr = spec.getTime(item);
+            if (
+              isItemTombstoned(rawId, timeStr, tombstones) ||
+              isItemTombstoned(docSnap.id, timeStr, tombstones)
+            ) {
+              staleCloudRefs.push({
+                ref: docSnap.ref,
+                path: `${STORES_COLLECTION}/${storeId}/${spec.subCol}/${docSnap.id}`,
+              });
+              return;
+            }
+            const rawTs = parseTimeMs(timeStr);
+            if (snapFromServer && rawTs > 0) {
+              const clampedTs = Math.min(rawTs, Date.now() + 5_000);
+              if (clampedTs > maxServerDocMs) maxServerDocMs = clampedTs;
+            }
+            cloudByDocId.set(docSnap.id, item);
+            cloudValidItems.push(item);
+          });
+          if (snapFromServer) {
+            recordCloudRead(Math.max(1, readUnits));
+          }
+        }
+
+        const localByDocId = localMapBySpec.get(spec.key) || new Map<string, any>();
+
+        // Count items from Cloud that are strictly missing locally
+        for (const [docId] of cloudByDocId.entries()) {
+          if (!localByDocId.has(docId)) {
+            downloadedCount++;
+          }
+        }
+
+        // Determine missing or newer local items to push to Cloud
+        const toUpload: Array<{
+          docId: string;
+          path: string;
+          payload: Record<string, unknown>;
+          localMergedItem?: any;
+        }> = [];
+
+        for (const [docId, localItem] of localByDocId.entries()) {
+          const docPath = `${STORES_COLLECTION}/${storeId}/${spec.subCol}/${docId}`;
+          const cloudItem = cloudByDocId.get(docId);
+
+          if (!cloudItem) {
+            toUpload.push({
+              docId,
+              path: docPath,
+              payload: { ...localItem, updatedAt: nowIso },
+              localMergedItem: { ...localItem, updatedAt: nowIso },
+            });
+            continue;
+          }
+
+          if (spec.key === 'khata') {
+            const localCust = localItem as KhataCustomer;
+            const cloudCust = cloudItem as unknown as KhataCustomer;
+            const mergedCust = mergeKhataCustomerRecords(localCust, cloudCust, true);
+            const cloudHistLen = Array.isArray(cloudCust.history) ? cloudCust.history.length : 0;
+            const cloudDelLen = Array.isArray(cloudCust.deletedTxIds) ? cloudCust.deletedTxIds.length : 0;
+            const mergedHistLen = Array.isArray(mergedCust.history) ? mergedCust.history.length : 0;
+            const mergedDelLen = Array.isArray(mergedCust.deletedTxIds) ? mergedCust.deletedTxIds.length : 0;
+            const localMs = parseTimeMs(spec.getTime(localCust));
+            const cloudMs = parseTimeMs(spec.getTime(cloudCust));
+            if (
+              localMs > cloudMs + 5_000 ||
+              mergedHistLen > cloudHistLen ||
+              mergedDelLen > cloudDelLen
+            ) {
+              const nextCust = { ...mergedCust, updatedAt: nowIso };
+              toUpload.push({
+                docId,
+                path: docPath,
+                payload: nextCust as unknown as Record<string, unknown>,
+                localMergedItem: nextCust,
+              });
+            }
+          } else {
+            const localMs = parseTimeMs(spec.getTime(localItem));
+            const cloudMs = parseTimeMs(spec.getTime(cloudItem));
+            if (localMs > cloudMs + 5_000) {
+              toUpload.push({
+                docId,
+                path: docPath,
+                payload: { ...localItem, updatedAt: nowIso },
+                localMergedItem: { ...localItem, updatedAt: nowIso },
+              });
+            }
+          }
+        }
+
+        // Prepare batch operations (offloading inline photos on media collections)
+        const batchOps: Array<{
+          kind: 'set' | 'delete';
+          ref: any;
+          path: string;
+          rawPayload?: Record<string, unknown>;
+          firestorePayload?: Record<string, unknown>;
+          byteSize: number;
+        }> = [];
+
+        for (const stale of staleCloudRefs) {
+          batchOps.push({
+            kind: 'delete',
+            ref: stale.ref,
+            path: stale.path,
+            byteSize: 128,
+          });
+        }
+
+        for (const up of toUpload) {
+          let processedPayload: Record<string, unknown> = up.payload;
+          if (spec.key === 'inventory') {
+            processedPayload = await offloadInlineFieldsToMedia(storeId, processedPayload, [
+              { field: 'image', mediaIdField: 'imageMediaId', hashField: 'imageHash', mediaDocId: `${up.docId}_img` },
+              {
+                field: 'purchasedCustomerImage',
+                mediaIdField: 'purchasedCustomerImageMediaId',
+                hashField: 'purchasedCustomerImageHash',
+                mediaDocId: `${up.docId}_cust`,
+              },
+            ]);
+          } else if (spec.key === 'khata') {
+            processedPayload = await offloadInlineFieldsToMedia(storeId, processedPayload, [
+              { field: 'image', mediaIdField: 'imageMediaId', hashField: 'imageHash', mediaDocId: `${up.docId}_img` },
+            ]);
+          } else if (spec.key === 'expenses') {
+            processedPayload = await offloadInlineFieldsToMedia(storeId, processedPayload, [
+              { field: 'image', mediaIdField: 'imageMediaId', hashField: 'imageHash', mediaDocId: `${up.docId}_img` },
+            ]);
+          } else if (spec.key === 'supplierPurchases') {
+            processedPayload = await offloadInlineFieldsToMedia(storeId, processedPayload, [
+              {
+                field: 'invoiceImage',
+                mediaIdField: 'invoiceImageMediaId',
+                hashField: 'invoiceImageHash',
+                mediaDocId: `${up.docId}_inv`,
+              },
+            ]);
+          }
+
+          const rawCopy = { ...processedPayload };
+          const deleteFields = rawCopy._deleteFields;
+          delete rawCopy._deleteFields;
+          const sanitized = sanitizeForFirestore(rawCopy) as Record<string, unknown>;
+          if (deleteFields !== undefined) sanitized._deleteFields = deleteFields;
+          const fitted = fitFirestorePayloadUnder1MiB(sanitized);
+          const firestorePayload = applyFirestoreDeleteFields(fitted);
+
+          batchOps.push({
+            kind: 'set',
+            ref: doc(db, STORES_COLLECTION, storeId, spec.subCol, up.docId),
+            path: up.path,
+            rawPayload: processedPayload,
+            firestorePayload,
+            byteSize: estimateJsonByteSize(fitted),
+          });
+        }
+
+        // Chunk by both count (<=120) and bytes (<=450KB)
+        const opChunks: Array<typeof batchOps> = [];
+        let curChunk: typeof batchOps = [];
+        let curBytes = 0;
+        for (const bop of batchOps) {
+          if (curChunk.length >= 120 || (curChunk.length > 0 && curBytes + bop.byteSize > 450_000)) {
+            opChunks.push(curChunk);
+            curChunk = [];
+            curBytes = 0;
+          }
+          curChunk.push(bop);
+          curBytes += bop.byteSize;
+        }
+        if (curChunk.length > 0) opChunks.push(curChunk);
+
+        for (let ci = 0; ci < opChunks.length; ci++) {
+          const chunk = opChunks[ci];
+          try {
+            if ((typeof navigator !== 'undefined' && !navigator.onLine) || getQuotaExceededFlag()) {
+              throw new Error('Offline or quota cooldown');
+            }
+            const batch = writeBatch(db);
+            for (const bop of chunk) {
+              if (bop.kind === 'delete') {
+                batch.delete(bop.ref);
+              } else if (bop.firestorePayload) {
+                batch.set(bop.ref, bop.firestorePayload, { merge: true });
+              }
+            }
+            await awaitWriteWithQuotaAndTimeout(batch.commit(), 25000);
+            recordCloudWrite(chunk.length);
+            uploadedCount += chunk.filter(b => b.kind === 'set').length;
+          } catch (writeErr: any) {
+            hadCollectionError = true;
+            const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+            if (isQuotaError(writeErr)) setQuotaExceededFlag(true, writeErr, 'write');
+            const remainingOpsToQueue = opChunks.slice(ci).flat();
+            await enqueuePendingWritesBatch(
+              remainingOpsToQueue.map(rem => ({
+                op: rem.kind,
+                path: rem.path,
+                ...(rem.kind === 'set' ? { data: rem.rawPayload, merge: true } : {}),
+                lastError: `Cloud parity sync queued: ${msg}`,
+              })),
+              true
+            );
+            break;
+          }
+        }
+
+        // Protect any doc still sitting in pending writes from being overwritten by older cloud doc
+        const safeCloudValidItems = cloudValidItems.filter(item => {
+          const rawId = spec.getId(item);
+          if (!rawId) return true;
+          const docId = toValidFirestoreDocId(rawId, spec.prefix);
+          const docPath = `${STORES_COLLECTION}/${storeId}/${spec.subCol}/${docId}`;
+          return !remainingPendingPaths.has(docPath);
+        });
+
+        // Merge cloud records into workingData (and keep bumped updatedAt on uploaded records)
+        const uploadedPatchItems = toUpload
+          .map(u => u.localMergedItem)
+          .filter(Boolean);
+        workingData = mergeAppData(workingData, {
+          lastModified: workingData.lastModified,
+          deletedIds: workingData.deletedIds,
+          deletedInventoryIds: workingData.deletedInventoryIds,
+          [spec.key]: [...safeCloudValidItems, ...uploadedPatchItems],
+        });
+
+        if (spec.sortDescBy && Array.isArray((workingData as any)[spec.key])) {
+          ((workingData as any)[spec.key] as any[]).sort(
+            (a, b) => parseTimeMs(spec.sortDescBy!(b)) - parseTimeMs(spec.sortDescBy!(a))
+          );
+        }
+
+        const expectedCloudCount = cloudByDocId.size + toUpload.filter(u => !cloudByDocId.has(u.docId)).length;
+        const postLocalCount = Array.isArray((workingData as any)[spec.key])
+          ? ((workingData as any)[spec.key] as any[]).length
+          : 0;
+        sigMap.set(spec.key, {
+          sig: `${expectedCloudCount}:${postLocalCount}`,
+          at: Date.now(),
+        });
+      }
+
+      workingData = applyOfflineJournalToData(workingData, storeId);
+
+      const finalChanged =
+        uploadedCount > 0 ||
+        downloadedCount > 0 ||
+        JSON.stringify(workingData) !== JSON.stringify(currentData);
+
+      if (finalChanged) {
+        await saveToIndexedDB(storeId, workingData);
+        safeSetLocalStorage(getLocalStorageKey(storeId), workingData);
+      }
+
+      if (maxServerDocMs > 0) {
+        setStoreSyncBaselineIso(storeId, new Date(maxServerDocMs).toISOString());
+      } else if (runV2FullPass && !hadCollectionError) {
+        setStoreSyncBaselineIso(storeId, new Date(Math.max(0, Date.now() - 15_000)).toISOString());
+      }
+
+      if (runV2FullPass && !hadCollectionError) {
+        await markParityV2Done(storeId);
+      }
+
+      return {
+        changed: finalChanged,
+        data: workingData,
+        uploadedCount,
+        downloadedCount,
+        checkedCollections,
+      };
+    } catch (err: any) {
+      if (isQuotaError(err)) {
+        setQuotaExceededFlag(true, err, 'read');
+      }
+      console.warn('Cloud parity reconcile notice:', err);
+      return {
+        changed: false,
+        data: workingData,
+        uploadedCount,
+        downloadedCount,
+        checkedCollections,
+        skippedReason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  const promise = run();
+  inFlightParityByStore.set(storeId, promise);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightParityByStore.get(storeId) === promise) {
+      inFlightParityByStore.delete(storeId);
+    }
+  }
+}
+
 
 

@@ -34,8 +34,8 @@ import {
   getSessionExpirationTimestamp,
   getStoreSyncBaselineIso,
   setStoreSyncBaselineIso,
-  touchStoreSyncBaselineNow,
   deriveCursorFromLocalData,
+  reconcileStoreWithCloudParity,
   computeMediaHash,
   fetchMediaDocIfMissing,
   fetchBrandLogosIfMissing,
@@ -618,6 +618,40 @@ function AppContent() {
     return () => window.clearTimeout(timer);
   }, [isAuthenticated, data.supplierPurchases, data.inventory, showToast]);
 
+  // Quota-safe bi-directional Cloud parity check (10 count reads normally; one-time V2 full verification)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    const activeSid = DEFAULT_STORE_ID;
+    const timer = window.setTimeout(() => {
+      if (cancelled || !isInitialSyncDoneRef.current) return;
+      reconcileStoreWithCloudParity(dataRef.current, activeSid)
+        .then(res => {
+          if (cancelled || !res.changed) return;
+          setData(prev => {
+            const merged = mergeAppData(prev, res.data);
+            return {
+              ...merged,
+              currentUser: prev.currentUser,
+              currentRole: prev.currentRole || prev.currentUser?.role || 'admin',
+            };
+          });
+          hydrateMissingMediaInBackground(res.data, activeSid);
+          if (res.uploadedCount > 0 || res.downloadedCount > 0) {
+            const parts: string[] = [];
+            if (res.uploadedCount > 0) parts.push(`${res.uploadedCount} uploaded`);
+            if (res.downloadedCount > 0) parts.push(`${res.downloadedCount} synced`);
+            showToast(`Cloud parity sync: ${parts.join(', ')}`, 'success');
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isAuthenticated, hydrateMissingMediaInBackground, showToast]);
+
   // Role-based session timeout enforcement: Admin = 6 hours, Salesman = 1 day (24 hours)
   useEffect(() => {
     if (!currentUserId) return;
@@ -1058,7 +1092,6 @@ function AppContent() {
   useEffect(() => {
     let resumeFlushTimer: ReturnType<typeof setTimeout> | null = null;
     const flushPendingSave = () => {
-      touchStoreSyncBaselineNow(DEFAULT_STORE_ID);
       if (pendingLocalSaveRef.current) {
         clearTimeout(pendingLocalSaveRef.current);
         pendingLocalSaveRef.current = null;
@@ -1076,7 +1109,23 @@ function AppContent() {
         if (resumeFlushTimer) clearTimeout(resumeFlushTimer);
         resumeFlushTimer = setTimeout(() => {
           resumeFlushTimer = null;
-          processPendingWritesQueue().catch(() => {});
+          processPendingWritesQueue()
+            .then(() => {
+              if (!isInitialSyncDoneRef.current || !dataRef.current.currentUser) return;
+              return reconcileStoreWithCloudParity(dataRef.current, DEFAULT_STORE_ID).then(res => {
+                if (!res.changed) return;
+                setData(prev => {
+                  const merged = mergeAppData(prev, res.data);
+                  return {
+                    ...merged,
+                    currentUser: prev.currentUser,
+                    currentRole: prev.currentRole || prev.currentUser?.role || 'admin',
+                  };
+                });
+                hydrateMissingMediaInBackground(res.data, DEFAULT_STORE_ID);
+              });
+            })
+            .catch(() => {});
         }, 450);
       }
     };
@@ -1087,7 +1136,7 @@ function AppContent() {
       window.removeEventListener('beforeunload', flushPendingSave);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, []);
+  }, [hydrateMissingMediaInBackground]);
 
   // Live Real-Time Multi-Device Firestore Synchronization (Incremental Deltas + Root Config + Tombstones)
   useEffect(() => {
@@ -1428,11 +1477,22 @@ function AppContent() {
   const handleManualSyncData = useCallback(async () => {
     const activeSid = DEFAULT_STORE_ID;
     try {
-      showToast('Syncing pending writes & refreshing from Cloud Firestore...', 'info');
+      showToast('Syncing pending writes & checking cloud parity...', 'info');
       await processPendingWritesQueue({ manualRetry: true });
       if (getQuotaExceededFlag()) {
         showToast('Cloud sync paused due to Firebase quota limit — local data is safe.', 'warning');
         return;
+      }
+      const parityRes = await reconcileStoreWithCloudParity(dataRef.current, activeSid, { force: true });
+      let latestState = dataRef.current;
+      if (parityRes.changed) {
+        latestState = parityRes.data;
+        setData(prev => ({
+          ...parityRes.data,
+          currentUser: prev.currentUser,
+          currentRole: prev.currentRole || prev.currentUser?.role || 'admin',
+        }));
+        hydrateMissingMediaInBackground(parityRes.data, activeSid);
       }
       const lightCatchUp12hIso = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
       await migrateAndInitializeData(
@@ -1446,18 +1506,25 @@ function AppContent() {
         },
         activeSid,
         {
-          currentState: dataRef.current,
+          currentState: latestState,
           forceServer: true,
           forceFullSync: false,
           lightCatchUpSinceIso: lightCatchUp12hIso,
         }
       );
-      showToast('Latest data synchronized cleanly!', 'success');
+      if (parityRes.uploadedCount > 0 || parityRes.downloadedCount > 0) {
+        showToast(
+          `Synced (${parityRes.uploadedCount} uploaded, ${parityRes.downloadedCount} downloaded)!`,
+          'success'
+        );
+      } else {
+        showToast('Latest data synchronized cleanly!', 'success');
+      }
     } catch (err) {
       console.warn('Manual sync warning:', err);
       showToast('Data sync complete with offline cache', 'info');
     }
-  }, [showToast]);
+  }, [showToast, hydrateMissingMediaInBackground]);
 
   // Manual Deep Recovery Handler for Stock Inward / Purchases (Respects Tombstones)
   const handleRecoverMissingPurchases = useCallback(async (): Promise<number> => {
@@ -3343,7 +3410,6 @@ function AppContent() {
   };
 
   const handleLogout = () => {
-    touchStoreSyncBaselineNow(DEFAULT_STORE_ID);
     clearCurrentSession();
     setData(prev => ({
       ...prev,
