@@ -54,6 +54,8 @@ import {
   extractScannedImeiTokens,
   getActiveSoldImeiMap,
   extractItemImeis,
+  lookupCodeInSoftwareRecords,
+  playErrorAlertFeedback,
 } from '../utils/imeiManager';
 import { generateSinglePurchasePdf } from '../utils/pdfGenerator';
 import { sharePurchaseOnWhatsApp } from '../utils/whatsappInvoice';
@@ -1834,7 +1836,48 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
             type="text"
             placeholder={`Search ${supplierAccounts.length} Suppliers, IMEI, bill #...`}
             value={search}
-            onChange={e => setSearch(e.target.value)}
+            onChange={e => {
+              const nextVal = e.target.value;
+              const trimmed = nextVal.trim();
+              if (/^\d{14,17}$/.test(trimmed)) {
+                const lookup = lookupCodeInSoftwareRecords({
+                  code: trimmed,
+                  inventory,
+                  imeiRecords,
+                  sales,
+                  supplierPurchases: purchases,
+                  salesReturns,
+                });
+                if (!lookup.exists) {
+                  playErrorAlertFeedback();
+                  showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                  setSearch('');
+                  return;
+                }
+              }
+              setSearch(nextVal);
+            }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && search.trim()) {
+                const trimmed = search.trim();
+                if (/^\d{8,17}$/.test(trimmed)) {
+                  const lookup = lookupCodeInSoftwareRecords({
+                    code: trimmed,
+                    inventory,
+                    imeiRecords,
+                    sales,
+                    supplierPurchases: purchases,
+                    salesReturns,
+                  });
+                  if (!lookup.exists) {
+                    e.preventDefault();
+                    playErrorAlertFeedback();
+                    showToast(`Yeh IMEI / Code (${trimmed}) hamare record mein nahi hai!`, 'error');
+                    setSearch('');
+                  }
+                }
+              }
+            }}
             className="w-full pl-9 pr-8 h-10 ios-liquid-chip rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 transition"
           />
           {search && (
@@ -3796,6 +3839,24 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       <BarcodeScannerModal
         isOpen={isSearchScannerOpen}
         onClose={() => setIsSearchScannerOpen(false)}
+        validateCode={scannedCode => {
+          const lookup = lookupCodeInSoftwareRecords({
+            code: scannedCode,
+            inventory,
+            imeiRecords,
+            sales,
+            supplierPurchases: purchases,
+            salesReturns,
+          });
+          if (!lookup.exists) {
+            return {
+              valid: false,
+              errorTitle: 'Record Mein Maujood Nahi',
+              errorMessage: `Yeh IMEI / Code (${scannedCode}) hamare software record mein nahi hai!`,
+            };
+          }
+          return true;
+        }}
         onScan={scannedCode => {
           setSearch(scannedCode);
           showToast(`Scanned IMEI/Code: ${scannedCode}`, 'success');

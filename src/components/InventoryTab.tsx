@@ -44,7 +44,12 @@ import { ConfirmModal } from './ConfirmModal';
 import { CategoryModal } from './CategoryModal';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { smartFilterAndSort } from '../utils/smartSearch';
-import { isUsedCategory, extractItemImeis } from '../utils/imeiManager';
+import {
+  isUsedCategory,
+  extractItemImeis,
+  lookupCodeInSoftwareRecords,
+  playErrorAlertFeedback,
+} from '../utils/imeiManager';
 
 interface InventoryTabProps {
   inventory: InventoryItem[];
@@ -378,7 +383,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         const spec = [v.ram, v.storage].filter(Boolean).join('/');
         const col = [spec, v.color].filter(Boolean).join(' • ') || `Variant ${idx + 1}`;
         const imeisStr = (v.imeis || []).filter(Boolean).join(', ');
-        lines.push(`${idx + 1}. *${col}* - ${v.qty || 1} units${imeisStr ? `\n   IMEIs: ${imeisStr}` : ''}`);
+        lines.push(`${idx + 1}. *${col}* - ${Number(v.qty ?? 0)} units${imeisStr ? `\n   IMEIs: ${imeisStr}` : ''}`);
       });
     } else if (item.imeis && item.imeis.filter(Boolean).length > 0) {
       lines.push(`\n*IMEIs:* ${item.imeis.filter(Boolean).join(', ')}`);
@@ -428,7 +433,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         rows.push([
           `Variant #${idx + 1}`,
           label,
-          `${v.qty || 1} Units`,
+          `${Number(v.qty ?? 0)} Units`,
           imeisStr
         ]);
       });
@@ -907,7 +912,46 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
           <input
             type="text"
             value={search}
-            onChange={e => setSearch(e.target.value)}
+            onChange={e => {
+              const nextVal = e.target.value;
+              const trimmed = nextVal.trim();
+              if (/^\d{14,17}$/.test(trimmed)) {
+                const lookup = lookupCodeInSoftwareRecords({
+                  code: trimmed,
+                  inventory,
+                  imeiRecords,
+                  sales,
+                  supplierPurchases,
+                });
+                if (!lookup.exists) {
+                  playErrorAlertFeedback();
+                  showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                  setSearch('');
+                  return;
+                }
+              }
+              setSearch(nextVal);
+            }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && search.trim()) {
+                const trimmed = search.trim();
+                if (/^\d{8,17}$/.test(trimmed)) {
+                  const lookup = lookupCodeInSoftwareRecords({
+                    code: trimmed,
+                    inventory,
+                    imeiRecords,
+                    sales,
+                    supplierPurchases,
+                  });
+                  if (!lookup.exists) {
+                    e.preventDefault();
+                    playErrorAlertFeedback();
+                    showToast(`Yeh IMEI / Code (${trimmed}) hamare record mein nahi hai!`, 'error');
+                    setSearch('');
+                  }
+                }
+              }
+            }}
             placeholder="Search Model, Brand, IMEI, Barcode..."
             className="w-full pl-9 pr-20 h-10 ios-liquid-chip rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 transition"
           />
@@ -1646,7 +1690,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                             {canViewCost && v.costPrice ? ` (Cost: ${currency} ${Number(v.costPrice).toLocaleString()})` : ''}
                           </span>
                           <span className="tabular-nums text-xs font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">
-                            {v.qty || 1} units
+                            {Number(v.qty ?? 0)} units
                           </span>
                         </div>
                       </div>
@@ -2214,6 +2258,23 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         isOpen={isCameraScannerOpen}
         onClose={() => setIsCameraScannerOpen(false)}
         title="Scan Barcode / IMEI to Search Inventory"
+        validateCode={code => {
+          const lookup = lookupCodeInSoftwareRecords({
+            code,
+            inventory,
+            imeiRecords,
+            sales,
+            supplierPurchases,
+          });
+          if (!lookup.exists) {
+            return {
+              valid: false,
+              errorTitle: 'Record Mein Maujood Nahi',
+              errorMessage: `Yeh IMEI / Barcode (${code}) hamare software record mein nahi hai!`,
+            };
+          }
+          return true;
+        }}
         onScan={code => {
           setSearch(code);
           showToast(`Searched Code: ${code}`, 'success');

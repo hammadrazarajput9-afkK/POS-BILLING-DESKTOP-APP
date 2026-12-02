@@ -2363,6 +2363,7 @@ function AppContent() {
       imeiRecords: sourceData.imeiRecords || [],
       sales: sourceData.sales || [],
       salesReturns: sourceData.salesReturns || [],
+      supplierPurchases: sourceData.supplierPurchases || [],
       now,
     });
 
@@ -2955,6 +2956,7 @@ function AppContent() {
       imeiRecords: baseData.imeiRecords || [],
       sales: baseData.sales || [],
       salesReturns: baseData.salesReturns || [],
+      supplierPurchases: baseData.supplierPurchases || [],
       now,
     });
     preRepair.changedItems.forEach(ci => changedInventoryMap.set(ci.id, ci));
@@ -3882,6 +3884,9 @@ function AppContent() {
               <PosTab
                 inventory={data.inventory}
                 sales={data.sales || []}
+                imeiRecords={data.imeiRecords || []}
+                supplierPurchases={data.supplierPurchases || []}
+                salesReturns={data.salesReturns || []}
                 currency={data.settings.currency}
                 categories={data.categories || ['Android Mobile', 'Keypad Mobile']}
                 khataCustomers={data.khata || []}
@@ -4209,6 +4214,9 @@ function AppContent() {
         categories={data.categories}
         settings={data.settings}
         supplierPurchases={data.supplierPurchases || []}
+        imeiRecords={data.imeiRecords || []}
+        sales={data.sales || []}
+        salesReturns={data.salesReturns || []}
         isAdmin={(data.currentRole || 'admin') === 'admin'}
         permissions={effectivePermissions}
         onOpenAddUsedStock={() => {

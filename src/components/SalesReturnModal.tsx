@@ -29,7 +29,12 @@ import {
   Camera
 } from 'lucide-react';
 import { useToast } from './Toast';
-import { generateNextReturnNumber, extractItemImeis } from '../utils/imeiManager';
+import {
+  generateNextReturnNumber,
+  extractItemImeis,
+  lookupCodeInSoftwareRecords,
+  playErrorAlertFeedback,
+} from '../utils/imeiManager';
 import { smartFilterAndSort } from '../utils/smartSearch';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 
@@ -264,13 +269,13 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
         }
       });
       if (!hit) {
-        showToast(`Code "${code}" does not match any item in Invoice #${selectedSale.invNo}`, 'warning');
+        playErrorAlertFeedback();
+        showToast(`Code "${code}" Invoice #${selectedSale.invNo} mein maujood nahi hai!`, 'error');
       }
       return;
     }
 
-    // Case B: Step 1 -> find invoice by Inv #, IMEI, imeiRecords, or Barcode
-    setSearchQuery(code);
+    // Case B: Step 1 -> find invoice by Inv #, IMEI, imeiRecords, or Barcode (do NOT put unknown IMEIs into search bar)
     const activeSales = sales.filter(s => s.status !== 'CANCELLED');
 
     const byInv = activeSales.find(
@@ -278,7 +283,9 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
     );
     if (byInv) {
       if (byInv.returnStatus === 'FULL') {
+        playErrorAlertFeedback();
         showToast(`Invoice #${byInv.invNo} is already fully returned.`, 'warning');
+        setSearchQuery('');
         return;
       }
       handleSelectSale(byInv);
@@ -292,7 +299,9 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
     if (byImeiSales.length > 0) {
       const openSale = byImeiSales.find(s => s.returnStatus !== 'FULL');
       if (!openSale) {
+        playErrorAlertFeedback();
         showToast(`IMEI ${code} invoice is already fully returned.`, 'warning');
+        setSearchQuery('');
         return;
       }
       handleSelectSale(openSale, code);
@@ -307,7 +316,9 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
       );
       if (recSale) {
         if (recSale.returnStatus === 'FULL') {
+          playErrorAlertFeedback();
           showToast(`Invoice #${recSale.invNo} is already fully returned.`, 'warning');
+          setSearchQuery('');
           return;
         }
         handleSelectSale(recSale, code);
@@ -328,11 +339,25 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
     }
 
     if (byBarcodeSales.length > 1) {
+      setSearchQuery(code);
       showToast(`Found ${byBarcodeSales.length} invoices with barcode ${code}. Select one below.`, 'info');
       return;
     }
 
-    showToast(`No active sale invoice found for "${code}"`, 'warning');
+    const lookup = lookupCodeInSoftwareRecords({
+      code,
+      inventory,
+      imeiRecords,
+      sales,
+      salesReturns,
+    });
+    playErrorAlertFeedback();
+    setSearchQuery('');
+    if (!lookup.exists) {
+      showToast(`Yeh IMEI / Code (${code}) hamare software record mein nahi hai!`, 'error');
+    } else {
+      showToast(`No active sale invoice found for "${code}"`, 'warning');
+    }
   };
 
   // Filtered sales for search
@@ -560,7 +585,26 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
                   <input
                     type="text"
                     value={searchQuery}
-                    onChange={e => setSearchQuery(e.target.value)}
+                    onChange={e => {
+                      const nextVal = e.target.value;
+                      const trimmed = nextVal.trim();
+                      if (/^\d{14,17}$/.test(trimmed)) {
+                        const lookup = lookupCodeInSoftwareRecords({
+                          code: trimmed,
+                          inventory,
+                          imeiRecords,
+                          sales,
+                          salesReturns,
+                        });
+                        if (!lookup.exists) {
+                          playErrorAlertFeedback();
+                          showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                          setSearchQuery('');
+                          return;
+                        }
+                      }
+                      setSearchQuery(nextVal);
+                    }}
                     onKeyDown={e => {
                       if (e.key === 'Enter' && searchQuery.trim()) {
                         e.preventDefault();
@@ -1004,6 +1048,43 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
       <BarcodeScannerModal
         isOpen={isScannerOpen}
         onClose={() => setIsScannerOpen(false)}
+        validateCode={rawCode => {
+          const lower = rawCode.trim().toLowerCase();
+          if (selectedSale) {
+            const matchesSaleItem = selectedSale.items.some(item => {
+              const remaining = Math.max(0, item.qty - (item.returnedQty || 0));
+              if (remaining <= 0) return false;
+              const imeis = extractItemImeis(item);
+              return (
+                imeis.some(im => im.toLowerCase() === lower) ||
+                (item.barcode || '').trim().toLowerCase() === lower
+              );
+            });
+            if (!matchesSaleItem) {
+              return {
+                valid: false,
+                errorTitle: 'Invoice Mein Maujood Nahi',
+                errorMessage: `Yeh code (${rawCode}) Invoice #${selectedSale.invNo} mein maujood nahi hai!`,
+              };
+            }
+            return true;
+          }
+          const lookup = lookupCodeInSoftwareRecords({
+            code: rawCode,
+            inventory,
+            imeiRecords,
+            sales,
+            salesReturns,
+          });
+          if (!lookup.exists) {
+            return {
+              valid: false,
+              errorTitle: 'Record Mein Maujood Nahi',
+              errorMessage: `Yeh IMEI / Code (${rawCode}) hamare software record mein nahi hai!`,
+            };
+          }
+          return true;
+        }}
         onScan={handleScanCodeInReturn}
         title="Scan Returned Phone IMEI or Barcode"
         placeholder="Scan IMEI or product barcode to find sale..."

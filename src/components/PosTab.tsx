@@ -1,5 +1,18 @@
 import React, { useState, useMemo } from 'react';
-import { InventoryItem, CartItem, PaymentMethod, SaleRecord, InvoiceType, KhataCustomer, OnlineAccount, ShopSettings, MobileVariant } from '../types';
+import {
+  InventoryItem,
+  CartItem,
+  PaymentMethod,
+  SaleRecord,
+  InvoiceType,
+  KhataCustomer,
+  OnlineAccount,
+  ShopSettings,
+  MobileVariant,
+  ImeiRecord,
+  SupplierPurchase,
+  SalesReturnRecord,
+} from '../types';
 import {
   Search,
   ShoppingCart,
@@ -30,7 +43,13 @@ import {
 import { useToast } from './Toast';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { useFormDraft } from '../hooks/useFormDraft';
-import { generateNextInvoiceNumber, extractItemImeis, isUsedCategory } from '../utils/imeiManager';
+import {
+  generateNextInvoiceNumber,
+  extractItemImeis,
+  isUsedCategory,
+  lookupCodeInSoftwareRecords,
+  playErrorAlertFeedback,
+} from '../utils/imeiManager';
 import { InvoiceShareModal } from './InvoiceShareModal';
 import { smartFilterAndSort, smartMatch, smartSearchScore } from '../utils/smartSearch';
 import { SavedPhoneContact, buildMergedContactDirectory } from '../utils/phoneContacts';
@@ -39,6 +58,9 @@ import { PhoneContactInput, useSavedPhoneContacts } from './PhoneContactInput';
 interface PosTabProps {
   inventory: InventoryItem[];
   sales?: SaleRecord[];
+  imeiRecords?: ImeiRecord[];
+  supplierPurchases?: SupplierPurchase[];
+  salesReturns?: SalesReturnRecord[];
   currency: string;
   categories: string[];
   khataCustomers?: KhataCustomer[];
@@ -117,6 +139,9 @@ const initialPosDraft: PosDraftState = {
 const PosTabComponent: React.FC<PosTabProps> = ({
   inventory,
   sales = [],
+  imeiRecords = [],
+  supplierPurchases = [],
+  salesReturns = [],
   currency,
   categories,
   khataCustomers = [],
@@ -155,8 +180,10 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   const duplicateAlertTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [lastScannedItem, setLastScannedItem] = useState<{
     itemId: string;
+    variantId?: string;
     imei?: string;
     variantLabel?: string;
+    unitPrice?: number;
   } | null>(null);
 
   const playAlertTone = () => {
@@ -223,7 +250,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     if (item.variants && item.variants.length > 0) {
       text += `\n🎨 *Available Variants:*\n`;
       item.variants.forEach((v, idx) => {
-        text += `• Variant ${idx + 1}: ${v.color || ''} ${v.ram ? `(${v.ram}/${v.storage})` : ''} - Stock: ${v.qty || 1}\n`;
+        text += `• Variant ${idx + 1}: ${v.color || ''} ${v.ram ? `(${v.ram}/${v.storage})` : ''} - Stock: ${Number(v.qty ?? 0)}\n`;
       });
     }
 
@@ -1136,26 +1163,31 @@ const PosTabComponent: React.FC<PosTabProps> = ({
         ];
       }
     });
-    showToast(
-      specificImei
-        ? `${item.name}${variantLabel ? ` (${variantLabel})` : ''} • IMEI ${specificImei} added`
-        : variantLabel
-        ? `${item.name} (${variantLabel}) added to cart`
-        : `${item.name} added to cart`,
-      'success'
-    );
-    return true;
-  };
+      const addedImei = specificImei || (itemImeis.length > 0 ? itemImeis[0] : undefined);
+      highlightScannedProductInCatalog(item, addedImei, effectiveVariant, getItemUnitPrice({ salePrice, wholesalePrice }));
+      showToast(
+        specificImei
+          ? `${item.name}${variantLabel ? ` (${variantLabel})` : ''} • IMEI ${specificImei} added`
+          : variantLabel
+          ? `${item.name} (${variantLabel}) added to cart`
+          : `${item.name} added to cart`,
+        'success'
+      );
+      return true;
+    };
 
   const highlightScannedProductInCatalog = (
     item: InventoryItem,
     imei?: string,
-    variant?: MobileVariant
+    variant?: MobileVariant,
+    unitPrice?: number
   ) => {
     setLastScannedItem({
       itemId: item.id,
+      variantId: variant?.id || (variant ? getVariantLabel(variant) : undefined),
       imei,
       variantLabel: variant ? getVariantLabel(variant) : undefined,
+      unitPrice: unitPrice !== undefined ? unitPrice : getItemUnitPrice(getVariantPricing(item, variant)),
     });
     if (selectedCategory !== 'ALL' && item.category !== selectedCategory) {
       setSelectedCategory('ALL');
@@ -1230,6 +1262,19 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       return true;
     }
 
+    const reportRejectedScan = (title: string, detail: string) => {
+      playErrorAlertFeedback();
+      setDuplicateScanAlert({ title, detail });
+      if (duplicateAlertTimerRef.current) {
+        clearTimeout(duplicateAlertTimerRef.current);
+      }
+      duplicateAlertTimerRef.current = setTimeout(() => {
+        setDuplicateScanAlert(null);
+      }, 5500);
+      showToast(`⚠️ ${title} — ${detail}`, 'error');
+      clearAndFocusSearch();
+    };
+
     if (source === 'enter') {
       const matchingBySearch = smartFilterAndSort(activeInventory, clean, item => {
         const imeiString = extractItemImeis(item).join(' ');
@@ -1256,6 +1301,67 @@ const PosTabComponent: React.FC<PosTabProps> = ({
         if (added) {
           clearAndFocusSearch();
         }
+        return true;
+      }
+      if (matchingBySearch.length === 0 && /^\d{8,17}$/.test(clean)) {
+        const lookup = lookupCodeInSoftwareRecords({
+          code: clean,
+          inventory,
+          imeiRecords,
+          sales,
+          supplierPurchases,
+          salesReturns,
+        });
+        if (!lookup.exists) {
+          reportRejectedScan(
+            'Record Mein Maujood Nahi',
+            `Yeh IMEI / Code (${clean}) hamare software record mein nahi hai!`
+          );
+          return true;
+        }
+        if (lookup.isSold && !lookup.inActiveStock) {
+          reportRejectedScan(
+            'Pehle Hi Sale Ho Chuka Hai',
+            `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`
+          );
+          return true;
+        }
+        reportRejectedScan(
+          'Active Stock Available Nahi',
+          `"${lookup.matchedName || clean}" ka stock active inventory mein 0 hai (archived ya sold)!`
+        );
+        return true;
+      }
+    }
+
+    if (source === 'scanner' || (source === 'typing' && /^\d{14,17}$/.test(clean))) {
+      const lookup = lookupCodeInSoftwareRecords({
+        code: clean,
+        inventory,
+        imeiRecords,
+        sales,
+        supplierPurchases,
+        salesReturns,
+      });
+      if (!lookup.exists) {
+        reportRejectedScan(
+          'Record Mein Maujood Nahi',
+          `Yeh IMEI / Code (${clean}) hamare software record mein nahi hai!`
+        );
+        return true;
+      }
+      if (lookup.isSold && !lookup.inActiveStock) {
+        reportRejectedScan(
+          'Pehle Hi Sale Ho Chuka Hai',
+          `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`
+        );
+        return true;
+      }
+      if (source === 'scanner' && !lookup.inActiveStock) {
+        reportRejectedScan(
+          'Active Stock Available Nahi',
+          `"${lookup.matchedName || clean}" ka stock active inventory mein 0 hai!`
+        );
         return true;
       }
     }
@@ -2357,7 +2463,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
             {/* Left Column: Frosted Catalog & Search (7 Cols) */}
             <div className="lg:col-span-7 flex flex-col lg:min-h-0 lg:sticky lg:top-0 lg:max-h-[calc(100dvh-9rem)] space-y-2.5 sm:space-y-3">
               {/* Frosted Search & Category Filter Dock */}
-              <div className="ios-liquid-surface rounded-2xl p-2.5 sm:p-3 space-y-2 shrink-0">
+              <div className="ios-liquid-surface rounded-2xl p-2.5 sm:p-3 space-y-2 shrink-0 sticky top-0 z-20 lg:static">
                 {duplicateScanAlert && (
                   <div className="bg-rose-50/95 border border-rose-300 text-rose-900 rounded-xl px-3 py-2 flex items-start justify-between gap-2 shadow-xs animate-in fade-in">
                     <div className="flex items-start gap-2 min-w-0">
@@ -2388,10 +2494,11 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                     value={search}
                     onChange={e => {
                       const nextVal = e.target.value;
-                      setSearch(nextVal);
                       if (nextVal.trim().length >= 8) {
-                        handleScanOrQuickMatch(nextVal, 'typing');
+                        const consumed = handleScanOrQuickMatch(nextVal, 'typing');
+                        if (consumed) return;
                       }
+                      setSearch(nextVal);
                     }}
                     onKeyDown={e => {
                       if (e.key === 'Enter' && search.trim()) {
@@ -2427,6 +2534,77 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Top Live Scan / Add Confirmation Strip (Instant visibility on Mobile Preview without opening Cart) */}
+                {lastScannedItem && (() => {
+                  const scannedObj = activeInventory.find(i => i.id === lastScannedItem.itemId);
+                  if (!scannedObj) return null;
+                  const matchingCartItems = cart.filter(
+                    c =>
+                      c.id === scannedObj.id &&
+                      (!lastScannedItem.variantId || (c.selectedVariantId || '') === lastScannedItem.variantId)
+                  );
+                  const addedVariantQty = matchingCartItems.reduce((sum, c) => sum + c.cartQty, 0);
+                  const totalProductQtyInCart = cart
+                    .filter(c => c.id === scannedObj.id)
+                    .reduce((sum, c) => sum + c.cartQty, 0);
+                  const displayPrice =
+                    lastScannedItem.unitPrice !== undefined
+                      ? lastScannedItem.unitPrice
+                      : getItemUnitPrice(scannedObj);
+
+                  return (
+                    <div className="bg-emerald-50/95 border border-emerald-400/80 rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 shadow-xs">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-black text-emerald-950 text-xs truncate">
+                              {scannedObj.name}
+                            </span>
+                            {totalProductQtyInCart > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9.5px] font-black tabular-nums shrink-0">
+                                In Cart: {addedVariantQty > 0 ? addedVariantQty : totalProductQtyInCart}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 flex-wrap mt-0.5 text-[10.5px] font-bold text-emerald-800">
+                            <span className="px-1.5 py-0.5 rounded bg-white/90 border border-emerald-200 text-emerald-900">
+                              {lastScannedItem.variantLabel || scannedObj.category || 'Standard'}
+                            </span>
+                            <span className="tabular-nums font-black text-emerald-700">
+                              {currency} {Number(displayPrice || 0).toLocaleString()}
+                            </span>
+                            {lastScannedItem.imei && (
+                              <span className="tabular-nums font-semibold text-emerald-700 truncate">
+                                • IMEI: {lastScannedItem.imei}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {cart.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setIsMobileCartOpen(true)}
+                            className="lg:hidden px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold cursor-pointer transition whitespace-nowrap"
+                          >
+                            Cart ({cart.reduce((s, c) => s + c.cartQty, 0)})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setLastScannedItem(null)}
+                          className="p-1 text-emerald-600 hover:text-emerald-900 rounded-lg cursor-pointer"
+                          title="Dismiss"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Category Chips */}
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 touch-pan-x max-w-full">
@@ -2465,45 +2643,6 @@ const PosTabComponent: React.FC<PosTabProps> = ({
 
               {/* Frosted Glass Product Cards Grid (Clean 2-Col Mobile -> 3/4-Col Desktop) */}
               <div ref={productGridRef} className="lg:flex-1 lg:min-h-0 lg:overflow-y-auto pr-0.5 sm:pr-1 space-y-2.5">
-                {lastScannedItem && (() => {
-                  const scannedObj = activeInventory.find(i => i.id === lastScannedItem.itemId);
-                  if (!scannedObj) return null;
-                  return (
-                    <div className="bg-emerald-50/95 border border-emerald-300/80 rounded-2xl px-3 py-2 flex items-center justify-between gap-2 shadow-xs">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <div className="min-w-0 text-xs">
-                          <span className="font-extrabold text-emerald-900 truncate block">
-                            Scanned: {scannedObj.name}
-                            {lastScannedItem.variantLabel ? ` (${lastScannedItem.variantLabel})` : ''}
-                          </span>
-                          {lastScannedItem.imei && (
-                            <span className="text-[10px] font-bold text-emerald-700 tabular-nums block truncate">
-                              IMEI: {lastScannedItem.imei} · Pinned at #1 &amp; added to cart
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedProductDetails(scannedObj)}
-                          className="px-2 py-1 rounded-lg bg-white/90 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold cursor-pointer transition"
-                        >
-                          Details
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setLastScannedItem(null)}
-                          className="p-1 text-emerald-600 hover:text-emerald-900 rounded-lg cursor-pointer"
-                          title="Dismiss"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
 
                 {filteredItems.length === 0 ? (
                   <div className="text-center py-12 ios-liquid-surface rounded-2xl text-xs text-slate-400 space-y-2">
@@ -2704,7 +2843,56 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                   <input
                     type="text"
                     value={historySearch}
-                    onChange={e => setHistorySearch(e.target.value)}
+                    onChange={e => {
+                      const nextVal = e.target.value;
+                      const trimmed = nextVal.trim();
+                      if (/^\d{14,17}$/.test(trimmed)) {
+                        const lookup = lookupCodeInSoftwareRecords({
+                          code: trimmed,
+                          inventory,
+                          imeiRecords,
+                          sales,
+                          supplierPurchases,
+                          salesReturns,
+                        });
+                        if (!lookup.exists) {
+                          playErrorAlertFeedback();
+                          showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                          setHistorySearch('');
+                          return;
+                        }
+                      }
+                      setHistorySearch(nextVal);
+                    }}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && historySearch.trim()) {
+                        const trimmed = historySearch.trim();
+                        if (/^\d{8,17}$/.test(trimmed)) {
+                          const low = trimmed.toLowerCase();
+                          const matchesSaleDirect = (sales || []).some(
+                            s =>
+                              s.invNo.toLowerCase() === low ||
+                              (s.custPhone || '').replace(/\D/g, '') === trimmed.replace(/\D/g, '')
+                          );
+                          if (!matchesSaleDirect) {
+                            const lookup = lookupCodeInSoftwareRecords({
+                              code: trimmed,
+                              inventory,
+                              imeiRecords,
+                              sales,
+                              supplierPurchases,
+                              salesReturns,
+                            });
+                            if (!lookup.exists) {
+                              e.preventDefault();
+                              playErrorAlertFeedback();
+                              showToast(`Yeh IMEI / Code (${trimmed}) hamare record mein nahi hai!`, 'error');
+                              setHistorySearch('');
+                            }
+                          }
+                        }
+                      }
+                    }}
                     placeholder="Scan invoice, IMEI, customer name..."
                     className="compact-mobile-input w-full pl-9 pr-20 sm:pr-24 py-1.5 bg-white/80 border border-slate-200/80 rounded-xl text-xs font-medium focus:outline-none focus:border-blue-600 focus:bg-white transition h-9.5 sm:h-10"
                   />
@@ -3817,6 +4005,66 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       <BarcodeScannerModal
         isOpen={isCameraScannerOpen}
         onClose={() => setIsCameraScannerOpen(false)}
+        validateCode={(code) => {
+          const clean = code.trim();
+          if (cameraScannerTarget === 'productSearch') {
+            if (findExactImeiOrBarcodeMatch(clean)) return true;
+            const lookup = lookupCodeInSoftwareRecords({
+              code: clean,
+              inventory,
+              imeiRecords,
+              sales,
+              supplierPurchases,
+              salesReturns,
+            });
+            if (!lookup.exists) {
+              return {
+                valid: false,
+                errorTitle: 'Record Mein Maujood Nahi',
+                errorMessage: `Yeh IMEI / Barcode (${clean}) hamare software record mein nahi hai!`,
+              };
+            }
+            if (lookup.isSold && !lookup.inActiveStock) {
+              return {
+                valid: false,
+                errorTitle: 'Pehle Hi Sale Ho Chuka Hai',
+                errorMessage: `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`,
+              };
+            }
+            if (!lookup.inActiveStock) {
+              return {
+                valid: false,
+                errorTitle: 'Stock Available Nahi',
+                errorMessage: `"${lookup.matchedName || clean}" ka stock active inventory mein 0 hai!`,
+              };
+            }
+            return true;
+          } else {
+            const low = clean.toLowerCase();
+            const matchesSaleDirect = (sales || []).some(
+              s =>
+                s.invNo.toLowerCase() === low ||
+                (s.custPhone || '').replace(/\D/g, '') === clean.replace(/\D/g, '')
+            );
+            if (matchesSaleDirect) return true;
+            const lookup = lookupCodeInSoftwareRecords({
+              code: clean,
+              inventory,
+              imeiRecords,
+              sales,
+              supplierPurchases,
+              salesReturns,
+            });
+            if (!lookup.exists) {
+              return {
+                valid: false,
+                errorTitle: 'Record Mein Maujood Nahi',
+                errorMessage: `Yeh IMEI / Invoice (${clean}) hamare software record mein nahi hai!`,
+              };
+            }
+            return true;
+          }
+        }}
         onScan={(code) => {
           if (cameraScannerTarget === 'productSearch') {
             const matched = handleScanOrQuickMatch(code, 'scanner');

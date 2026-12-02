@@ -18,11 +18,21 @@ import {
   Layers,
   Focus,
 } from 'lucide-react';
+import { playErrorAlertFeedback } from '../utils/imeiManager';
+
+export type BarcodeScanValidationResult =
+  | boolean
+  | {
+      valid: boolean;
+      errorTitle?: string;
+      errorMessage?: string;
+    };
 
 interface BarcodeScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
   onScan: (scannedText: string) => void;
+  validateCode?: (code: string) => BarcodeScanValidationResult;
   title?: string;
   placeholder?: string;
 }
@@ -62,6 +72,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   isOpen,
   onClose,
   onScan,
+  validateCode,
   title = 'Smart Barcode & IMEI Scanner',
   placeholder = 'Type barcode or 15-digit IMEI...',
 }) => {
@@ -86,6 +97,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const [scannedHistory, setScannedHistory] = useState<string[]>([]);
   const [detectedFlash, setDetectedFlash] = useState<string | null>(null);
   const [lockingCode, setLockingCode] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<{ title?: string; message: string } | null>(null);
   const [focusTapPos, setFocusTapPos] = useState<{ x: number; y: number } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -122,15 +134,24 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     };
   }, []);
 
+  const scanErrorTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (isOpen) {
       setScanMode(title.toLowerCase().includes('imei') ? 'imei' : 'auto');
       setScannedHistory([]);
       setDetectedFlash(null);
       setLockingCode(null);
+      setScanError(null);
       lastScanRef.current = { code: '', time: 0 };
       pendingLockRef.current = { code: '', count: 0, firstTs: 0, lastTs: 0 };
     }
+    return () => {
+      if (scanErrorTimerRef.current !== null) {
+        window.clearTimeout(scanErrorTimerRef.current);
+        scanErrorTimerRef.current = null;
+      }
+    };
   }, [isOpen, title]);
 
   const playBeep = useCallback(() => {
@@ -158,6 +179,35 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     }
   }, [soundEnabled]);
 
+  const checkScanValidation = useCallback(
+    (candidate: string): boolean => {
+      if (!validateCode) return true;
+      const res = validateCode(candidate);
+      if (res === true || (typeof res === 'object' && res.valid)) {
+        setScanError(null);
+        return true;
+      }
+      playErrorAlertFeedback();
+      const titleText =
+        typeof res === 'object' && res.errorTitle
+          ? res.errorTitle
+          : 'Record Mein Maujood Nahi';
+      const msgText =
+        typeof res === 'object' && res.errorMessage
+          ? res.errorMessage
+          : `Yeh IMEI / Code (${candidate}) hamare software record mein nahi hai!`;
+      setScanError({ title: titleText, message: msgText });
+      if (scanErrorTimerRef.current !== null) {
+        window.clearTimeout(scanErrorTimerRef.current);
+      }
+      scanErrorTimerRef.current = window.setTimeout(() => {
+        if (isMountedRef.current) setScanError(null);
+      }, 3600);
+      return false;
+    },
+    [validateCode]
+  );
+
   const emitScanResult = useCallback(
     (rawText: string) => {
       const candidate = extractCandidateByMode(rawText, scanModeRef.current);
@@ -179,6 +229,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       }
       setLockingCode(null);
 
+      if (!checkScanValidation(candidate)) {
+        return;
+      }
+
       playBeep();
       setDetectedFlash(candidate);
       setScannedHistory(prev => [candidate, ...prev.filter(c => c !== candidate)].slice(0, 6));
@@ -194,7 +248,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         }, 850);
       }
     },
-    [onScan, onClose, playBeep]
+    [onScan, onClose, playBeep, checkScanValidation]
   );
 
   // Require steady positioning inside reticle (~220ms + 2 consistent reads) before locking live stream reads
@@ -646,9 +700,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (manualCode.trim()) {
+    const trimmed = manualCode.trim();
+    if (trimmed) {
+      if (!checkScanValidation(trimmed)) {
+        setManualCode('');
+        return;
+      }
       playBeep();
-      onScan(manualCode.trim());
+      onScan(trimmed);
       setManualCode('');
       if (!continuousMode) onClose();
     }
@@ -861,6 +920,29 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                   <ImageIcon className="w-3.5 h-3.5" /> Photo
                 </button>
               </div>
+            </div>
+          )}
+          {/* Rejected / Not-Found Validation Banner */}
+          {scanError && (
+            <div className="absolute top-2.5 left-2.5 right-2.5 z-20 bg-rose-600/95 border border-rose-300/60 text-white rounded-xl px-3 py-2 shadow-xl flex items-start justify-between gap-2 backdrop-blur-sm">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 text-white shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  {scanError.title && (
+                    <p className="text-[11px] font-black leading-tight">{scanError.title}</p>
+                  )}
+                  <p className="text-[10.5px] font-semibold text-rose-50 leading-snug break-all">
+                    {scanError.message}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScanError(null)}
+                className="p-0.5 text-rose-100 hover:text-white rounded cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
         </div>

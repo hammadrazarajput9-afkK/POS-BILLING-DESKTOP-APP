@@ -826,8 +826,9 @@ export function recordImeisReturned({
 }
 
 /**
- * Removes any actively SOLD IMEIs that are still lingering inside `inventory` items/variants
- * (e.g., from past bill edits or reconciliation) and ensures their `imeiRecords` are marked SOLD.
+ * Removes any actively SOLD IMEIs that are still lingering inside `inventory` items/variants,
+ * repairs mismatched item/variant `qty` when sold IMEIs were already stripped but `qty` stayed inflated,
+ * and ensures their `imeiRecords` are marked SOLD.
  * Only mutates items/records that actually need repair so Firestore writes remain minimal.
  */
 export function repairSoldImeiConsistency({
@@ -835,12 +836,14 @@ export function repairSoldImeiConsistency({
   imeiRecords = [],
   sales = [],
   salesReturns = [],
+  supplierPurchases = [],
   now = new Date().toISOString(),
 }: {
   inventory?: InventoryItem[];
   imeiRecords?: ImeiRecord[];
   sales?: SaleRecord[];
   salesReturns?: SalesReturnRecord[];
+  supplierPurchases?: SupplierPurchase[];
   now?: string;
 }): {
   inventory: InventoryItem[];
@@ -851,6 +854,11 @@ export function repairSoldImeiConsistency({
   activeSoldMap: Map<string, { invoiceNo?: string; soldDate?: string }>;
 } {
   const activeSoldMap = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+  const normNameCat = (name?: string, cat?: string) =>
+    `${(name || '').trim().toLowerCase().replace(/\s+/g, ' ')}:::${(cat || '').trim().toLowerCase().replace(/\s+/g, ' ')}`;
+  const normOnlyName = (name?: string) =>
+    (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
   const splitTokens = (val?: string | string[]): string[] => {
     const out: string[] = [];
     const seen = new Set<string>();
@@ -869,6 +877,94 @@ export function repairSoldImeiConsistency({
     return out;
   };
 
+  // Build active sold IMEI sets & net sold quantities per productId / productName
+  const soldImeisByProductId = new Map<string, Set<string>>();
+  const soldImeisByName = new Map<string, Set<string>>();
+  const netSoldQtyByProductId = new Map<string, number>();
+  const netSoldQtyByName = new Map<string, number>();
+
+  const addSoldImeiLink = (map: Map<string, Set<string>>, key: string, lowImei: string) => {
+    if (!key || !lowImei) return;
+    let set = map.get(key);
+    if (!set) {
+      set = new Set<string>();
+      map.set(key, set);
+    }
+    set.add(lowImei);
+  };
+
+  for (const rec of imeiRecords) {
+    const low = (rec.imei || '').trim().toLowerCase();
+    if (!low || !activeSoldMap.has(low)) continue;
+    if (rec.productId) addSoldImeiLink(soldImeisByProductId, rec.productId, low);
+    if (rec.productName) addSoldImeiLink(soldImeisByName, normOnlyName(rec.productName), low);
+  }
+
+  for (const sale of sales) {
+    if (sale.status === 'CANCELLED') continue;
+    for (const si of sale.items || []) {
+      const siImeis = extractItemImeis(si);
+      const siReturnedSet = new Set(
+        (si.returnedImeis || []).map(x => x.trim().toLowerCase()).filter(Boolean)
+      );
+      const isFullRet =
+        sale.returnStatus === 'FULL' ||
+        (Number(si.returnedQty) || 0) >= Math.max(1, Number(si.qty) || 1);
+      const netQty = isFullRet
+        ? 0
+        : Math.max(0, (Number(si.qty) || 0) - (Number(si.returnedQty) || 0));
+
+      if (si.id && netQty > 0) {
+        netSoldQtyByProductId.set(si.id, (netSoldQtyByProductId.get(si.id) || 0) + netQty);
+      }
+      const nKey = normOnlyName(si.name);
+      if (nKey && netQty > 0) {
+        netSoldQtyByName.set(nKey, (netSoldQtyByName.get(nKey) || 0) + netQty);
+      }
+
+      for (const im of siImeis) {
+        const low = im.toLowerCase();
+        if (siReturnedSet.has(low) || !activeSoldMap.has(low)) continue;
+        if (si.id) addSoldImeiLink(soldImeisByProductId, si.id, low);
+        if (nKey) addSoldImeiLink(soldImeisByName, nKey, low);
+      }
+    }
+  }
+
+  // Subtract standalone salesReturns from netSoldQty maps when not already reflected in returnedQty
+  for (const ret of salesReturns) {
+    const origSale = sales.find(
+      s => s.invNo && ret.originalInvNo && s.invNo.toLowerCase() === ret.originalInvNo.toLowerCase()
+    );
+    if (origSale?.returnStatus === 'FULL') continue;
+    for (const ri of ret.items || []) {
+      const pid = ri.productId || ri.itemId;
+      const rQty = Math.max(0, Number(ri.qty) || 0);
+      if (rQty <= 0) continue;
+      if (pid && !origSale?.items.some(si => si.id === pid && (Number(si.returnedQty) || 0) > 0)) {
+        netSoldQtyByProductId.set(pid, Math.max(0, (netSoldQtyByProductId.get(pid) || 0) - rQty));
+      }
+      const nKey = normOnlyName(ri.name);
+      if (nKey && !origSale?.items.some(si => normOnlyName(si.name) === nKey && (Number(si.returnedQty) || 0) > 0)) {
+        netSoldQtyByName.set(nKey, Math.max(0, (netSoldQtyByName.get(nKey) || 0) - rQty));
+      }
+    }
+  }
+
+  // Track Stock Inward totals per product (name + category) to verify 100%-IMEI-tracked inward stock
+  const inwardByNameCat = new Map<string, { qty: number; imeis: Set<string> }>();
+  for (const p of supplierPurchases) {
+    if (!p || p.status === 'REVERSED') continue;
+    for (const pi of p.items || []) {
+      if (isUsedCategory(pi.category)) continue;
+      const key = normNameCat(pi.name, pi.category);
+      const entry = inwardByNameCat.get(key) || { qty: 0, imeis: new Set<string>() };
+      entry.qty += Math.max(0, Number(pi.qty) || 0);
+      extractItemImeis(pi).forEach(im => entry.imeis.add(im.toLowerCase()));
+      inwardByNameCat.set(key, entry);
+    }
+  }
+
   // 1. Repair stale imeiRecords that are actively sold in `sales` but still marked AVAILABLE/RETURNED
   const nextImeiRecords = imeiRecords.map(rec => {
     const low = (rec.imei || '').trim().toLowerCase();
@@ -886,7 +982,7 @@ export function repairSoldImeiConsistency({
     return rec;
   });
 
-  // 2. Strip any sold IMEIs sitting inside inventory items / variants and deduct erroneously added qty
+  // 2. Strip any sold IMEIs sitting inside inventory items/variants AND heal inflated qty mismatches
   const changedItems: InventoryItem[] = [];
   let cleanedImeisCount = 0;
   let cleanedQtyCount = 0;
@@ -900,14 +996,34 @@ export function repairSoldImeiConsistency({
         soldFoundInItem.add(low);
       }
     }
-    if (soldFoundInItem.size === 0) return item;
 
     const curQty = Math.max(0, Number(item.qty) || 0);
     const beforeVariants = Array.isArray(item.variants) ? item.variants : [];
     const beforeVariantQtySum = beforeVariants.reduce((sum, v) => sum + Math.max(0, Number(v.qty) || 0), 0);
     const hadVariantSumMatchingItem = beforeVariants.length > 0 && beforeVariantQtySum === curQty;
 
+    // Gather all active sold IMEIs linked to this product
+    const soldForProduct = new Set<string>(soldFoundInItem);
+    const byId = soldImeisByProductId.get(item.id);
+    if (byId) byId.forEach(im => soldForProduct.add(im));
+    const nName = normOnlyName(item.name);
+    if (!isUsedCategory(item.category) && nName) {
+      const byName = soldImeisByName.get(nName);
+      if (byName) byName.forEach(im => soldForProduct.add(im));
+    }
+
+    // Check if inward purchases for this product tracked 100% of units via IMEI
+    const inwardInfo = !isUsedCategory(item.category)
+      ? inwardByNameCat.get(normNameCat(item.name, item.category))
+      : undefined;
+    const netSoldCountForName = Math.max(
+      netSoldQtyByProductId.get(item.id) || 0,
+      !isUsedCategory(item.category) ? netSoldQtyByName.get(nName) || 0 : 0
+    );
+
+    // Strip any sold IMEIs from variants
     let cleanedVariants: InventoryItem['variants'] = item.variants;
+    let variantMutated = false;
     if (beforeVariants.length > 0) {
       const nextVars = beforeVariants
         .map(v => {
@@ -915,10 +1031,13 @@ export function repairSoldImeiConsistency({
           const remainingVImeis = vImeis.filter(im => !activeSoldMap.has(im.toLowerCase()));
           const removedFromV = vImeis.length - remainingVImeis.length;
           const curVQty = v.qty === '' || v.qty === undefined ? vImeis.length : Math.max(0, Number(v.qty) || 0);
-          const nextVQty =
+          let nextVQty =
             removedFromV > 0
               ? Math.max(remainingVImeis.length, curVQty - removedFromV)
               : curVQty;
+          if (removedFromV > 0 || nextVQty !== curVQty) {
+            variantMutated = true;
+          }
           return {
             ...v,
             qty: nextVQty,
@@ -927,6 +1046,9 @@ export function repairSoldImeiConsistency({
         })
         .filter(v => (Number(v.qty) || 0) > 0 || (Array.isArray(v.imeis) && v.imeis.length > 0));
 
+      if (nextVars.length !== beforeVariants.length) {
+        variantMutated = true;
+      }
       cleanedVariants = nextVars.length > 0 ? nextVars : undefined;
     }
 
@@ -943,7 +1065,6 @@ export function repairSoldImeiConsistency({
         }
       }
     }
-    // Keep union of remaining top-level IMEIs and remaining variant IMEIs
     const finalRemainingImeis: string[] = [];
     const seenFinal = new Set<string>();
     for (const im of [...remainingTopImeis, ...remainingFromVariants]) {
@@ -955,9 +1076,64 @@ export function repairSoldImeiConsistency({
     }
 
     const afterVariantQtySum = (cleanedVariants || []).reduce((sum, v) => sum + Math.max(0, Number(v.qty) || 0), 0);
-    const nextQty = hadVariantSumMatchingItem
+    let nextQty = hadVariantSumMatchingItem
       ? afterVariantQtySum
       : Math.max(finalRemainingImeis.length, curQty - soldFoundInItem.size);
+
+    // Heal inflated qty when sold IMEIs were already stripped in past sales/edits (e.g. 5 IMEIs left, qty stuck at 15)
+    const remainingCount = finalRemainingImeis.length;
+    const allInwardFullImeis = Boolean(
+      inwardInfo &&
+        inwardInfo.qty > 0 &&
+        inwardInfo.imeis.size >= inwardInfo.qty &&
+        netSoldCountForName > 0 &&
+        Math.max(0, inwardInfo.qty - netSoldCountForName) === remainingCount
+    );
+    const soldAccountsForExtraQty =
+      nextQty > remainingCount &&
+      soldForProduct.size > 0 &&
+      (remainingCount > 0 || allInwardFullImeis) &&
+      (remainingCount + soldForProduct.size >= nextQty || allInwardFullImeis);
+
+    if (soldAccountsForExtraQty) {
+      nextQty = remainingCount;
+      if (cleanedVariants && cleanedVariants.length === 1) {
+        if ((Number(cleanedVariants[0].qty) || 0) !== remainingCount) {
+          cleanedVariants = [{ ...cleanedVariants[0], qty: remainingCount }];
+          variantMutated = true;
+        }
+      } else if (cleanedVariants && cleanedVariants.length > 1) {
+        const sumVImeis = cleanedVariants.reduce((s, v) => s + (v.imeis?.filter(Boolean).length || 0), 0);
+        if (sumVImeis === remainingCount) {
+          cleanedVariants = cleanedVariants
+            .map(v => {
+              const vImLen = v.imeis?.filter(Boolean).length || 0;
+              const vQ = Number(v.qty) || 0;
+              if (vQ !== vImLen) variantMutated = true;
+              return { ...v, qty: vImLen };
+            })
+            .filter(v => (Number(v.qty) || 0) > 0 || (Array.isArray(v.imeis) && v.imeis.length > 0));
+          if (cleanedVariants.length === 0) cleanedVariants = undefined;
+        }
+      }
+    } else if (cleanedVariants && cleanedVariants.length === 1 && (Number(cleanedVariants[0].qty) || 0) !== nextQty) {
+      // Keep single variant qty synchronized with item qty when it drifted
+      const singleV = cleanedVariants[0];
+      const vImLen = singleV.imeis?.filter(Boolean).length || 0;
+      if ((Number(singleV.qty) || 0) > nextQty && nextQty >= vImLen) {
+        cleanedVariants = [{ ...singleV, qty: nextQty }];
+        variantMutated = true;
+      } else if (nextQty > (Number(singleV.qty) || 0) && (Number(singleV.qty) || 0) === vImLen && soldForProduct.size > 0 && vImLen === remainingCount) {
+        nextQty = vImLen;
+      }
+    }
+
+    const hasAnyMutation =
+      soldFoundInItem.size > 0 ||
+      nextQty !== curQty ||
+      variantMutated;
+
+    if (!hasAnyMutation) return item;
 
     cleanedImeisCount += soldFoundInItem.size;
     if (curQty > nextQty) {
@@ -984,6 +1160,178 @@ export function repairSoldImeiConsistency({
     cleanedQtyCount,
     activeSoldMap,
   };
+}
+
+/**
+ * Plays a distinct warning double-beep and triggers device vibration when an invalid/unknown IMEI is scanned.
+ */
+export function playErrorAlertFeedback(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(420, ctx.currentTime);
+      osc.frequency.setValueAtTime(290, ctx.currentTime + 0.11);
+      gain.gain.setValueAtTime(0.22, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.26);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.26);
+      setTimeout(() => {
+        ctx.close().catch(() => {});
+      }, 340);
+    }
+  } catch {
+    // Ignore audio restrictions
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.vibrate) {
+      navigator.vibrate([120, 60, 120]);
+    }
+  } catch {
+    // Ignore vibration errors
+  }
+}
+
+export interface SoftwareCodeLookupResult {
+  exists: boolean;
+  inActiveStock: boolean;
+  isSold: boolean;
+  matchSource?: 'inventory' | 'imeiRecords' | 'sales' | 'purchases';
+  matchedName?: string;
+  invoiceNo?: string;
+}
+
+/**
+ * Checks whether a scanned IMEI / barcode / invoice code exists anywhere in the software records.
+ */
+export function lookupCodeInSoftwareRecords({
+  code,
+  inventory = [],
+  imeiRecords = [],
+  sales = [],
+  supplierPurchases = [],
+  salesReturns = [],
+}: {
+  code: string;
+  inventory?: InventoryItem[];
+  imeiRecords?: ImeiRecord[];
+  sales?: SaleRecord[];
+  supplierPurchases?: SupplierPurchase[];
+  salesReturns?: SalesReturnRecord[];
+}): SoftwareCodeLookupResult {
+  const clean = (code || '').trim().toLowerCase();
+  const cleanAlnum = clean.replace(/[^0-9a-zA-Z]/g, '');
+  if (!clean) {
+    return { exists: false, inActiveStock: false, isSold: false };
+  }
+
+  const matchesToken = (candidate?: string): boolean => {
+    if (!candidate) return false;
+    const cLow = candidate.trim().toLowerCase();
+    if (!cLow) return false;
+    if (cLow === clean) return true;
+    const cAlnum = cLow.replace(/[^0-9a-zA-Z]/g, '');
+    return Boolean(cleanAlnum && cAlnum && cAlnum === cleanAlnum);
+  };
+
+  // 1. Active & Archived inventory (IMEIs or barcode)
+  for (const item of inventory) {
+    const itemImeis = extractItemImeis(item);
+    if (itemImeis.some(im => matchesToken(im))) {
+      return {
+        exists: true,
+        inActiveStock: item.status !== 'ARCHIVED' && (Number(item.qty) || 0) > 0,
+        isSold: false,
+        matchSource: 'inventory',
+        matchedName: item.name,
+      };
+    }
+    if (matchesToken(item.barcode)) {
+      return {
+        exists: true,
+        inActiveStock: item.status !== 'ARCHIVED',
+        isSold: false,
+        matchSource: 'inventory',
+        matchedName: item.name,
+      };
+    }
+  }
+
+  // 2. Active sales & sold IMEI map
+  const activeSoldMap = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+  const soldEntry = activeSoldMap.get(clean) || (cleanAlnum ? activeSoldMap.get(cleanAlnum) : undefined);
+
+  for (const sale of sales) {
+    if (matchesToken(sale.invNo) || matchesToken(`#${sale.invNo}`)) {
+      return {
+        exists: true,
+        inActiveStock: false,
+        isSold: sale.status !== 'CANCELLED',
+        matchSource: 'sales',
+        matchedName: sale.custName,
+        invoiceNo: sale.invNo,
+      };
+    }
+    for (const si of sale.items || []) {
+      if (extractItemImeis(si).some(im => matchesToken(im)) || matchesToken(si.barcode)) {
+        return {
+          exists: true,
+          inActiveStock: false,
+          isSold: Boolean(soldEntry),
+          matchSource: 'sales',
+          matchedName: si.name,
+          invoiceNo: sale.invNo,
+        };
+      }
+    }
+  }
+
+  // 3. IMEI Records
+  for (const rec of imeiRecords) {
+    if (matchesToken(rec.imei)) {
+      return {
+        exists: true,
+        inActiveStock: rec.status === 'AVAILABLE',
+        isSold: Boolean(soldEntry) || rec.status === 'SOLD',
+        matchSource: 'imeiRecords',
+        matchedName: rec.productName,
+        invoiceNo: soldEntry?.invoiceNo || rec.invoiceNo,
+      };
+    }
+  }
+
+  // 4. Supplier Purchases (Stock Inward)
+  for (const p of supplierPurchases) {
+    if (matchesToken(p.billNo)) {
+      return {
+        exists: true,
+        inActiveStock: false,
+        isSold: false,
+        matchSource: 'purchases',
+        matchedName: p.partyName,
+      };
+    }
+    for (const pi of p.items || []) {
+      if (extractItemImeis(pi).some(im => matchesToken(im)) || matchesToken(pi.barcode)) {
+        return {
+          exists: true,
+          inActiveStock: false,
+          isSold: Boolean(soldEntry),
+          matchSource: 'purchases',
+          matchedName: pi.name,
+        };
+      }
+    }
+  }
+
+  return { exists: false, inActiveStock: false, isSold: false };
 }
 
 /**

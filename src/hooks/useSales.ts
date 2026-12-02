@@ -34,6 +34,66 @@ const formatSaleProductSummary = (items: SaleItem[]) => {
   return items.map(it => `${it.name}${it.variantLabel ? ` (${it.variantLabel})` : ''} x${it.qty}`).join(', ');
 };
 
+const normalizeVariantMatchKey = (s?: string) =>
+  (s || '').toLowerCase().replace(/[^0-9a-z]/g, '');
+
+function assignLinesToVariants<
+  T extends { variantId?: string; variantLabel?: string; imei?: string; imeis?: string[] }
+>(
+  variants: NonNullable<AppData['inventory'][number]['variants']>,
+  lines: T[]
+): Map<number, T[]> {
+  const result = new Map<number, T[]>();
+  variants.forEach((_, idx) => result.set(idx, []));
+  if (variants.length === 0 || lines.length === 0) return result;
+
+  for (const line of lines) {
+    let targetIdx = -1;
+    if (variants.length === 1) {
+      targetIdx = 0;
+    } else {
+      if (line.variantId) {
+        targetIdx = variants.findIndex(v => v.id && v.id === line.variantId);
+      }
+      if (targetIdx < 0) {
+        const lineImeis = new Set(
+          (line.imeis && line.imeis.length > 0
+            ? line.imeis
+            : line.imei
+            ? line.imei.split(',').map(s => s.trim())
+            : []
+          )
+            .map(s => s.toLowerCase())
+            .filter(Boolean)
+        );
+        if (lineImeis.size > 0) {
+          targetIdx = variants.findIndex(v =>
+            (v.imeis || []).some(im => lineImeis.has(im.trim().toLowerCase()))
+          );
+        }
+      }
+      if (targetIdx < 0 && line.variantLabel) {
+        const normLine = normalizeVariantMatchKey(line.variantLabel);
+        if (normLine) {
+          targetIdx = variants.findIndex(v => {
+            const dotKey = normalizeVariantMatchKey(
+              [v.ram, v.storage, v.color].map(x => (x || '').trim()).filter(Boolean).join(' ')
+            );
+            const slashKey = normalizeVariantMatchKey(
+              `${v.ram || ''}${v.storage ? `/${v.storage}` : ''}${v.color ? ` (${v.color})` : ''}`
+            );
+            return dotKey === normLine || slashKey === normLine;
+          });
+        }
+      }
+    }
+    if (targetIdx >= 0) {
+      result.get(targetIdx)!.push(line);
+    }
+  }
+  return result;
+}
+
 interface UseSalesProps {
   data: AppData;
   setData: Dispatch<SetStateAction<AppData>>;
@@ -96,10 +156,9 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
 
         let updatedVariants = invItem.variants;
         if (invItem.variants && invItem.variants.length > 0) {
-          updatedVariants = invItem.variants.map(v => {
-            const matchingLines = soldItemsForProduct.filter(
-              si => si.variantId && v.id && si.variantId === v.id
-            );
+          const variantLineMap = assignLinesToVariants(invItem.variants, soldItemsForProduct);
+          updatedVariants = invItem.variants.map((v, vIdx) => {
+            const matchingLines = variantLineMap.get(vIdx) || [];
             const qtyDeducted = matchingLines.reduce((sum, si) => sum + (si.qty || 0), 0);
             const variantSoldImeis = matchingLines.flatMap(si => extractItemImeis(si));
             const curVImeis = Array.isArray(v.imeis) ? v.imeis.filter(Boolean) : [];
@@ -349,18 +408,21 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
           const combinedImeis = Array.from(new Set([...currentImeis, ...soldImeis]));
           const restoredVariants =
             invItem.variants && invItem.variants.length > 0
-              ? invItem.variants.map(v => {
-                  const vSoldLines = soldItems.filter(si => si.variantId && v.id && si.variantId === v.id);
-                  if (vSoldLines.length === 0) return v;
-                  const vQtyAdd = vSoldLines.reduce((sum, si) => sum + (si.qty || 0), 0);
-                  const vSoldImeis = vSoldLines.flatMap(si => si.imeis || (si.imei ? [si.imei] : []));
-                  const curVImeis = Array.isArray(v.imeis) ? v.imeis.filter(Boolean) : [];
-                  return {
-                    ...v,
-                    qty: (Number(v.qty) || 0) + vQtyAdd,
-                    imeis: Array.from(new Set([...curVImeis, ...vSoldImeis])),
-                  };
-                })
+              ? (() => {
+                  const variantLineMap = assignLinesToVariants(invItem.variants, soldItems);
+                  return invItem.variants.map((v, vIdx) => {
+                    const vSoldLines = variantLineMap.get(vIdx) || [];
+                    if (vSoldLines.length === 0) return v;
+                    const vQtyAdd = vSoldLines.reduce((sum, si) => sum + (si.qty || 0), 0);
+                    const vSoldImeis = vSoldLines.flatMap(si => extractItemImeis(si));
+                    const curVImeis = Array.isArray(v.imeis) ? v.imeis.filter(Boolean) : [];
+                    return {
+                      ...v,
+                      qty: (Number(v.qty) || 0) + vQtyAdd,
+                      imeis: Array.from(new Set([...curVImeis, ...vSoldImeis])),
+                    };
+                  });
+                })()
               : invItem.variants;
 
           restoredInventoryToSync.push({
@@ -444,18 +506,21 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             const combinedImeis = Array.from(new Set([...currentImeis, ...soldImeis]));
             const restoredVariants =
               invItem.variants && invItem.variants.length > 0
-                ? invItem.variants.map(v => {
-                    const vSoldLines = soldItems.filter(si => si.variantId && v.id && si.variantId === v.id);
-                    if (vSoldLines.length === 0) return v;
-                    const vQtyAdd = vSoldLines.reduce((sum, si) => sum + (si.qty || 0), 0);
-                    const vSoldImeis = vSoldLines.flatMap(si => si.imeis || (si.imei ? [si.imei] : []));
-                    const curVImeis = Array.isArray(v.imeis) ? v.imeis.filter(Boolean) : [];
-                    return {
-                      ...v,
-                      qty: (Number(v.qty) || 0) + vQtyAdd,
-                      imeis: Array.from(new Set([...curVImeis, ...vSoldImeis])),
-                    };
-                  })
+                ? (() => {
+                    const variantLineMap = assignLinesToVariants(invItem.variants, soldItems);
+                    return invItem.variants.map((v, vIdx) => {
+                      const vSoldLines = variantLineMap.get(vIdx) || [];
+                      if (vSoldLines.length === 0) return v;
+                      const vQtyAdd = vSoldLines.reduce((sum, si) => sum + (si.qty || 0), 0);
+                      const vSoldImeis = vSoldLines.flatMap(si => extractItemImeis(si));
+                      const curVImeis = Array.isArray(v.imeis) ? v.imeis.filter(Boolean) : [];
+                      return {
+                        ...v,
+                        qty: (Number(v.qty) || 0) + vQtyAdd,
+                        imeis: Array.from(new Set([...curVImeis, ...vSoldImeis])),
+                      };
+                    });
+                  })()
                 : invItem.variants;
 
             return {
@@ -687,9 +752,11 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
 
       let updatedVariants = invItem.variants;
       if (invItem.variants && invItem.variants.length > 0) {
-        updatedVariants = invItem.variants.map(v => {
-          const origVLines = origLines.filter(si => si.variantId && v.id && si.variantId === v.id);
-          const newVLines = newLines.filter(si => si.variantId && v.id && si.variantId === v.id);
+        const origVarMap = assignLinesToVariants(invItem.variants, origLines);
+        const newVarMap = assignLinesToVariants(invItem.variants, newLines);
+        updatedVariants = invItem.variants.map((v, vIdx) => {
+          const origVLines = origVarMap.get(vIdx) || [];
+          const newVLines = newVarMap.get(vIdx) || [];
           if (origVLines.length === 0 && newVLines.length === 0) return v;
 
           const vOrigQty = origVLines.reduce((sum, si) => sum + (si.qty || 0), 0);
@@ -1134,12 +1201,9 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
 
       let updatedVariants = inv.variants;
       if (inv.variants && inv.variants.length > 0) {
-        updatedVariants = inv.variants.map(v => {
-          const vReturns = matchingReturns.filter(ri => {
-            if (ri.variantId && v.id) return ri.variantId === v.id;
-            const vLabel = `${v.ram}${v.storage ? `/${v.storage}` : ''}${v.color ? ` (${v.color})` : ''}`;
-            return ri.variantLabel && ri.variantLabel === vLabel;
-          });
+        const retVarMap = assignLinesToVariants(inv.variants, matchingReturns);
+        updatedVariants = inv.variants.map((v, vIdx) => {
+          const vReturns = retVarMap.get(vIdx) || [];
           if (vReturns.length === 0) return v;
           const vAddQty = vReturns.reduce((sum, ri) => sum + (Number(ri.qty) || 0), 0);
           const vRetImeis = vReturns.flatMap(ri => ri.imeis || (ri.imei ? [ri.imei] : []));

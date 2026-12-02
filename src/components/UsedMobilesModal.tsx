@@ -23,11 +23,17 @@ import {
   CreditCard,
   Users,
 } from 'lucide-react';
-import { InventoryItem, MobileVariant, ShopSettings, SupplierPurchase } from '../types';
+import { InventoryItem, MobileVariant, ShopSettings, SupplierPurchase, ImeiRecord, SaleRecord, SalesReturnRecord } from '../types';
 import { smartFilterAndSort } from '../utils/smartSearch';
 import { UsedReceiptModal } from './UsedReceiptModal';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
-import { extractItemImeis, isUsedCategory } from '../utils/imeiManager';
+import {
+  extractItemImeis,
+  isUsedCategory,
+  lookupCodeInSoftwareRecords,
+  playErrorAlertFeedback,
+} from '../utils/imeiManager';
+import { useToast } from './Toast';
 
 interface UsedMobilesModalProps {
   isOpen: boolean;
@@ -36,6 +42,9 @@ interface UsedMobilesModalProps {
   categories?: string[];
   settings: ShopSettings;
   supplierPurchases?: SupplierPurchase[];
+  imeiRecords?: ImeiRecord[];
+  sales?: SaleRecord[];
+  salesReturns?: SalesReturnRecord[];
   isAdmin?: boolean;
   permissions?: import('../types').RolePermissions;
   onOpenAddUsedStock: () => void;
@@ -160,11 +169,15 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
   categories = [],
   settings,
   supplierPurchases = [],
+  imeiRecords = [],
+  sales = [],
+  salesReturns = [],
   isAdmin = true,
   permissions,
   onOpenAddUsedStock,
   onEditStockItem,
 }) => {
+  const { showToast } = useToast();
   const canViewProfitAndTotals = permissions?.canViewCostAndProfit ?? isAdmin;
   const canEdit = permissions?.canEditInventory ?? true;
   const [search, setSearch] = useState('');
@@ -609,7 +622,48 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
             <input
               type="text"
               value={search}
-              onChange={e => setSearch(e.target.value)}
+              onChange={e => {
+                const nextVal = e.target.value;
+                const trimmed = nextVal.trim();
+                if (/^\d{14,17}$/.test(trimmed)) {
+                  const lookup = lookupCodeInSoftwareRecords({
+                    code: trimmed,
+                    inventory,
+                    imeiRecords,
+                    sales,
+                    supplierPurchases,
+                    salesReturns,
+                  });
+                  if (!lookup.exists) {
+                    playErrorAlertFeedback();
+                    showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                    setSearch('');
+                    return;
+                  }
+                }
+                setSearch(nextVal);
+              }}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && search.trim()) {
+                  const trimmed = search.trim();
+                  if (/^\d{8,17}$/.test(trimmed)) {
+                    const lookup = lookupCodeInSoftwareRecords({
+                      code: trimmed,
+                      inventory,
+                      imeiRecords,
+                      sales,
+                      supplierPurchases,
+                      salesReturns,
+                    });
+                    if (!lookup.exists) {
+                      e.preventDefault();
+                      playErrorAlertFeedback();
+                      showToast(`Yeh IMEI / Code (${trimmed}) hamare record mein nahi hai!`, 'error');
+                      setSearch('');
+                    }
+                  }
+                }
+              }}
               placeholder="Search Customer Name, Phone, Model, IMEI, Condition..."
               className="w-full pl-9 pr-20 h-10 ios-liquid-chip rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 transition"
             />
@@ -1234,9 +1288,27 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
       <BarcodeScannerModal
         isOpen={isCameraScannerOpen}
         onClose={() => setIsCameraScannerOpen(false)}
+        validateCode={code => {
+          const lookup = lookupCodeInSoftwareRecords({
+            code,
+            inventory,
+            imeiRecords,
+            sales,
+            supplierPurchases,
+            salesReturns,
+          });
+          if (!lookup.exists) {
+            return {
+              valid: false,
+              errorTitle: 'Record Mein Maujood Nahi',
+              errorMessage: `Yeh IMEI / Code (${code}) hamare software record mein nahi hai!`,
+            };
+          }
+          return true;
+        }}
         onScan={code => {
           setSearch(code);
-          setIsCameraScannerOpen(false);
+          showToast(`Searched IMEI/Code: ${code}`, 'success');
         }}
         title="Scan Used Mobile IMEI / Barcode"
       />
