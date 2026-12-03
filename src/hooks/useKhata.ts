@@ -9,6 +9,11 @@ import {
 } from '../utils/storage';
 import { hasPermission } from '../utils/permissions';
 import { generateEntityId } from '../utils/id';
+import {
+  compareKhataTxNewestFirst,
+  getNextKhataTxSeq,
+  sortKhataHistoryNewestFirst,
+} from '../utils/ledgerOrder';
 
 interface UseKhataProps {
   data: AppData;
@@ -168,6 +173,8 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
                 {
                   id: generateEntityId('TX'),
                   date: now,
+                  createdAt: now,
+                  seq: Date.now(),
                   type: actualOpeningBalance > 0 ? 'credit' : 'debit',
                   amount: Math.abs(actualOpeningBalance),
                   entrySource: 'manual' as const,
@@ -231,6 +238,8 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
     const newTx = {
       id: generateEntityId('TX'),
       date: now,
+      createdAt: now,
+      seq: getNextKhataTxSeq(existingCust.history),
       type: 'payment' as const,
       amount,
       paymentMethod,
@@ -244,7 +253,7 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
       balance: existingCust.balance - amount,
       lastUpdated: now,
       updatedAt: now,
-      history: [newTx, ...existingCust.history],
+      history: sortKhataHistoryNewestFirst([newTx, ...existingCust.history]),
     };
 
     setData(prev => ({
@@ -293,6 +302,8 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
     const newTx = {
       id: generateEntityId('TX'),
       date: txDate,
+      createdAt: now,
+      seq: getNextKhataTxSeq(existingCust.history),
       type,
       amount,
       paymentMethod,
@@ -302,7 +313,7 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
       receiptImage: receiptImage || undefined,
     };
 
-    const nextHistory = [newTx, ...existingCust.history];
+    const nextHistory = sortKhataHistoryNewestFirst([newTx, ...existingCust.history]);
     const recalculatedBalance = nextHistory.reduce((acc, t) => {
       return t.type === 'credit' ? acc + t.amount : acc - t.amount;
     }, 0);
@@ -358,9 +369,9 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
 
     let targetIndex = existingCust.history.findIndex(t => t.id === txId);
     if (targetIndex === -1 && txId.startsWith('legacy-')) {
-      const sortedWithIdx = existingCust.history
-        .map((t, origIdx) => ({ t, origIdx }))
-        .sort((a, b) => new Date(a.t.date).getTime() - new Date(b.t.date).getTime());
+      const sortedWithIdx = [...existingCust.history.map((t, origIdx) => ({ t, origIdx }))]
+        .sort((a, b) => compareKhataTxNewestFirst(a.t, b.t))
+        .reverse();
       const legacyMatch = sortedWithIdx.find(
         (entry, sortedIdx) => `legacy-${entry.t.date}-${entry.t.amount}-${sortedIdx}` === txId
       );
@@ -420,23 +431,26 @@ export function useKhata({ data, setData, logActivity, showToast }: UseKhataProp
         }
       : null;
 
-    const nextHistory = existingCust.history.map((t, idx) =>
-      idx === targetIndex
-        ? {
-            ...t,
-            id: t.id || generateEntityId('TX'),
-            type: updates.type,
-            amount: updates.amount,
-            paymentMethod: updates.type === 'payment' ? t.paymentMethod || 'Cash' : undefined,
-            note: nextNote,
-            date: nextDate,
-            updatedAt: now,
-            receiptImage: updates.receiptImage !== undefined ? updates.receiptImage : t.receiptImage,
-            adjustmentHistory: newAdjustment
-              ? [newAdjustment, ...(t.adjustmentHistory || [])]
-              : t.adjustmentHistory,
-          }
-        : t
+    const nextHistory = sortKhataHistoryNewestFirst(
+      existingCust.history.map((t, idx) =>
+        idx === targetIndex
+          ? {
+              ...t,
+              id: t.id || generateEntityId('TX'),
+              type: updates.type,
+              amount: updates.amount,
+              paymentMethod: updates.type === 'payment' ? t.paymentMethod || 'Cash' : undefined,
+              note: nextNote,
+              date: nextDate,
+              createdAt: t.createdAt || t.date || now,
+              updatedAt: now,
+              receiptImage: updates.receiptImage !== undefined ? updates.receiptImage : t.receiptImage,
+              adjustmentHistory: newAdjustment
+                ? [newAdjustment, ...(t.adjustmentHistory || [])]
+                : t.adjustmentHistory,
+            }
+          : t
+      )
     );
 
     const recalculatedBalance = nextHistory.reduce((acc, t) => {

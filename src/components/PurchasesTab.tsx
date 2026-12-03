@@ -150,8 +150,11 @@ const doInwardRowsShareVariant = (a: InwardDraftItem, b: InwardDraftItem): boole
 
 const DRAFT_KEY = 'mobilepos_purchase_draft_v2';
 
+const getLocalInwardYmd = (d: Date = new Date()): string =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
 function generateInwardBillNo(dateStr?: string, existingPurchases: SupplierPurchase[] = []): string {
-  const clean = (dateStr || new Date().toISOString().substring(0, 10)).split('T')[0];
+  const clean = (dateStr || getLocalInwardYmd()).split('T')[0];
   const parts = clean.split('-');
   let ddmmyy = '';
   if (parts.length === 3) {
@@ -247,6 +250,8 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const [isSearchScannerOpen, setIsSearchScannerOpen] = useState(false);
   const [isScannerModalOpen, setIsScannerModalOpen] = useState(false);
   const [scannerTarget, setScannerTarget] = useState<{ itemIdx: number; imeiIdx: number } | null>(null);
+  const scannerTargetRef = React.useRef<{ itemIdx: number; imeiIdx: number } | null>(null);
+  scannerTargetRef.current = scannerTarget;
 
   // Modals & Unified Supplier Account State
   const [activeSupplierKey, setActiveSupplierKey] = useState<string | null>(null);
@@ -378,7 +383,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const [partyName, setPartyName] = useState('');
   const [partyPhone, setPartyPhone] = useState('');
   const [billNo, setBillNo] = useState('');
-  const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().substring(0, 10));
+  const [purchaseDate, setPurchaseDate] = useState(() => getLocalInwardYmd());
   const [paidAmount, setPaidAmount] = useState<number | ''>('');
   const [notes, setNotes] = useState('');
   const [invoiceImage, setInvoiceImage] = useState<string>('');
@@ -388,6 +393,8 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
   // Dynamic Items list in new purchase (starts empty, user selects from inventory search or + Add Product)
   const [items, setItems] = useState<InwardDraftItem[]>([]);
+  const itemsRef = React.useRef<InwardDraftItem[]>(items);
+  itemsRef.current = items;
 
   // Search existing inventory products for inward addition
   const filteredSearchInventory = useMemo(() => {
@@ -552,7 +559,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       const saved = localStorage.getItem(DRAFT_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        const targetDate = parsed.purchaseDate || new Date().toISOString().substring(0, 10);
+        const targetDate = parsed.purchaseDate || getLocalInwardYmd();
         setPartyName(parsed.partyName || '');
         setPartyPhone(parsed.partyPhone || '');
         setBillNo(parsed.billNo || generateInwardBillNo(targetDate, purchases));
@@ -599,7 +606,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
   // Reset form
   const resetForm = () => {
-    const today = new Date().toISOString().substring(0, 10);
+    const today = getLocalInwardYmd();
     setEditingPurchaseId(null);
     setPartyName('');
     setPartyPhone('');
@@ -835,68 +842,145 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
     }, 0);
   };
 
-  const handleScanFromCamera = (scannedText: string) => {
-    if (!scannerTarget) return;
-    const { itemIdx, imeiIdx } = scannerTarget;
-    const tokens = extractScannedImeiTokens(scannedText);
-    if (tokens.length > 0) {
-      const token = sanitizeSingleImei(tokens[0]);
-      if (token) {
-        let isDuplicateInForm = false;
-        items.forEach((it, iIdx) => {
-          const imList = it.imeis || (it.imei ? it.imei.split(',').map(s => s.trim()) : []);
-          imList.forEach((im, imI) => {
-            if (iIdx === itemIdx && imI === imeiIdx) return;
-            if (im.toLowerCase() === token.toLowerCase()) {
-              isDuplicateInForm = true;
-            }
-          });
-        });
-
-        if (isDuplicateInForm) {
-          showToast(`Duplicate IMEI detected: "${token}" is already added in this bill!`, 'error');
-          setIsScannerModalOpen(false);
-          setScannerTarget(null);
-          return;
-        }
-
-        const editingOwned = editingPurchaseId
-          ? (purchases.find(p => p.id === editingPurchaseId)?.items || []).flatMap(it =>
-              it.imeis && it.imeis.length > 0
-                ? it.imeis.map(s => s.trim()).filter(Boolean)
-                : it.imei
-                ? it.imei.split(',').map(s => s.trim()).filter(Boolean)
-                : []
-            )
-          : [];
-
-        const valCheck = validateImeis({
-          imeisToCheck: [token],
-          allowedExistingImeis: editingOwned,
-          allowedSoldImeis: editingOwned,
-          inventory,
-          imeiRecords,
-          sales,
-          salesReturns,
-        });
-
-        if (!valCheck.valid) {
-          showToast(valCheck.error || `Duplicate IMEI: "${token}" already exists in stock or sold records!`, 'error');
-          setIsScannerModalOpen(false);
-          setScannerTarget(null);
-          return;
-        }
-
-        handleItemImeiChange(itemIdx, imeiIdx, token);
-        showToast(`Scanned IMEI #${imeiIdx + 1} added successfully`, 'success');
-      }
-    }
-    setIsScannerModalOpen(false);
-    setScannerTarget(null);
+  const getEditingOwnedImeis = () => {
+    if (!editingPurchaseId) return [] as string[];
+    return (purchases.find(p => p.id === editingPurchaseId)?.items || []).flatMap(it =>
+      it.imeis && it.imeis.length > 0
+        ? it.imeis.map(s => s.trim()).filter(Boolean)
+        : it.imei
+        ? it.imei.split(',').map(s => s.trim()).filter(Boolean)
+        : []
+    );
   };
 
-  const handleItemImeiChange = (itemIdx: number, imeiIdx: number, rawVal: string) => {
-    const curItemImeis = [...(items[itemIdx]?.imeis || [''])];
+  const isInwardSlotEditableAndEmpty = (imVal: string) => {
+    const clean = (imVal || '').trim();
+    if (clean) return false;
+    return true;
+  };
+
+  const findNextEmptyInwardImeiSlot = (itemImeis: string[], startAfterIdx: number): number => {
+    for (let i = startAfterIdx + 1; i < itemImeis.length; i++) {
+      if (isInwardSlotEditableAndEmpty(itemImeis[i])) {
+        return i;
+      }
+    }
+    for (let i = 0; i < startAfterIdx; i++) {
+      if (isInwardSlotEditableAndEmpty(itemImeis[i])) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  const validateInwardCameraCode = (rawCode: string) => {
+    const target = scannerTargetRef.current;
+    if (!target) return true;
+    const tokens = extractScannedImeiTokens(rawCode);
+    const token = tokens.length > 0 ? sanitizeSingleImei(tokens[0]) : sanitizeSingleImei(rawCode);
+    if (!token) {
+      return {
+        valid: false,
+        errorTitle: 'Invalid IMEI',
+        errorMessage: 'Valid IMEI number barcode mein nahi mila.',
+      };
+    }
+
+    let isDuplicateInForm = false;
+    itemsRef.current.forEach((it, iIdx) => {
+      const imList = it.imeis || (it.imei ? it.imei.split(',').map(s => s.trim()) : []);
+      imList.forEach((im, imI) => {
+        if (iIdx === target.itemIdx && imI === target.imeiIdx) return;
+        if (im.toLowerCase() === token.toLowerCase()) {
+          isDuplicateInForm = true;
+        }
+      });
+    });
+
+    if (isDuplicateInForm) {
+      return {
+        valid: false,
+        errorTitle: 'Duplicate IMEI',
+        errorMessage: `IMEI "${token}" pehle se is bill mein maujood hai!`,
+      };
+    }
+
+    const editingOwned = getEditingOwnedImeis();
+    const valCheck = validateImeis({
+      imeisToCheck: [token],
+      allowedExistingImeis: editingOwned,
+      allowedSoldImeis: editingOwned,
+      inventory,
+      imeiRecords,
+      sales,
+      salesReturns,
+    });
+
+    if (!valCheck.valid) {
+      return {
+        valid: false,
+        errorTitle: 'Duplicate IMEI',
+        errorMessage: valCheck.error || `IMEI "${token}" pehle se stock ya sold records mein maujood hai!`,
+      };
+    }
+
+    return true;
+  };
+
+  const handleScanFromCamera = (scannedText: string) => {
+    const target = scannerTargetRef.current;
+    if (!target) return;
+    const { itemIdx, imeiIdx } = target;
+    const tokens = extractScannedImeiTokens(scannedText);
+    const rawCandidate = tokens.length > 0 ? tokens[0] : scannedText;
+    const token = sanitizeSingleImei(rawCandidate);
+    if (!token) return;
+
+    const currentItems = itemsRef.current;
+    const currentItem = currentItems[itemIdx];
+    if (!currentItem) {
+      setIsScannerModalOpen(false);
+      setScannerTarget(null);
+      scannerTargetRef.current = null;
+      return;
+    }
+
+    const curImeis = [...(currentItem.imeis || [''])];
+    const simulatedRes = distributeImeiInput({
+      rawValue: token,
+      currentImeis: curImeis,
+      targetIndex: imeiIdx,
+    });
+
+    handleItemImeiChange(itemIdx, imeiIdx, token, { skipFocus: true });
+
+    const updatedBoxImeis = simulatedRes.nextImeis;
+    const nextEmptyIdx = findNextEmptyInwardImeiSlot(updatedBoxImeis, imeiIdx);
+
+    if (nextEmptyIdx !== -1) {
+      const nextTarget = { itemIdx, imeiIdx: nextEmptyIdx };
+      scannerTargetRef.current = nextTarget;
+      setScannerTarget(nextTarget);
+      showToast(`Box #${imeiIdx + 1} saved! Next: Box #${nextEmptyIdx + 1}`, 'success');
+    } else {
+      showToast(
+        `All ${updatedBoxImeis.length} IMEI${updatedBoxImeis.length > 1 ? 's' : ''} scanned for ${currentItem.name || 'product'}!`,
+        'success'
+      );
+      scannerTargetRef.current = null;
+      setScannerTarget(null);
+      setIsScannerModalOpen(false);
+    }
+  };
+
+  const handleItemImeiChange = (
+    itemIdx: number,
+    imeiIdx: number,
+    rawVal: string,
+    options?: { skipFocus?: boolean }
+  ) => {
+    const currentItems = itemsRef.current;
+    const curItemImeis = [...(currentItems[itemIdx]?.imeis || [''])];
     const res = distributeImeiInput({
       rawValue: rawVal,
       currentImeis: curItemImeis,
@@ -906,7 +990,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
     const newlySetImei = res.nextImeis[imeiIdx]?.trim() || '';
     if (newlySetImei) {
       let isDuplicateInForm = false;
-      items.forEach((it, iIdx) => {
+      currentItems.forEach((it, iIdx) => {
         const imList = it.imeis || (it.imei ? it.imei.split(',').map(s => s.trim()) : []);
         imList.forEach((im, imI) => {
           if (iIdx === itemIdx && imI === imeiIdx) return;
@@ -920,15 +1004,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         showToast(`Duplicate IMEI detected: "${newlySetImei}" is already added in this bill!`, 'error');
         res.nextImeis[imeiIdx] = '';
       } else {
-        const editingOwned = editingPurchaseId
-          ? (purchases.find(p => p.id === editingPurchaseId)?.items || []).flatMap(it =>
-              it.imeis && it.imeis.length > 0
-                ? it.imeis.map(s => s.trim()).filter(Boolean)
-                : it.imei
-                ? it.imei.split(',').map(s => s.trim()).filter(Boolean)
-                : []
-            )
-          : [];
+        const editingOwned = getEditingOwnedImeis();
 
         const valCheck = validateImeis({
           imeisToCheck: [newlySetImei],
@@ -962,7 +1038,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       showToast('1 IMEI per box enforced — extra IMEIs moved to next boxes.', 'info');
     }
 
-    if (res.focusIndex !== null) {
+    if (res.focusIndex !== null && !options?.skipFocus) {
       focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${res.focusIndex}`);
     }
   };
@@ -2877,12 +2953,34 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                           {/* Dynamic IMEI Boxes OR Barcode */}
                           {isMobile ? (
                             <div className="p-2 bg-blue-50/70 border border-blue-200 rounded-lg space-y-1.5">
-                              <div className="flex items-center justify-between text-[10.5px] font-bold">
+                              <div className="flex items-center justify-between gap-2 text-[10.5px] font-bold">
                                 <span className="flex items-center gap-1 text-blue-800">
                                   <Smartphone className="w-3.5 h-3.5 text-blue-600" />
                                   {isAndroid ? 'Android' : 'Keypad'} IMEIs ({itemImeis.length})
                                 </span>
-                                <span className="text-[10px] text-blue-700">1 Box = 1 IMEI</span>
+                                <div className="flex items-center gap-2">
+                                  {(() => {
+                                    const firstEmptySlot = itemImeis.findIndex(im => !(im || '').trim());
+                                    if (firstEmptySlot === -1) return null;
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const target = { itemIdx: idx, imeiIdx: firstEmptySlot };
+                                          scannerTargetRef.current = target;
+                                          setScannerTarget(target);
+                                          setIsScannerModalOpen(true);
+                                        }}
+                                        className="px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-bold inline-flex items-center gap-1 transition cursor-pointer shadow-2xs"
+                                        title="Open continuous camera scanner for remaining IMEI boxes"
+                                      >
+                                        <Camera className="w-3 h-3" />
+                                        <span>Scan IMEIs</span>
+                                      </button>
+                                    );
+                                  })()}
+                                  <span className="text-[10px] text-blue-700">1 Box = 1 IMEI</span>
+                                </div>
                               </div>
 
                               {itemImeis.length === 0 ? (
@@ -3879,14 +3977,27 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         placeholder="Scan phone IMEI or barcode label..."
       />
 
-      {/* IMEI Box Camera Scanner Modal */}
+      {/* IMEI Box Camera Scanner Modal (Continuous Auto-Advance Mode) */}
       <BarcodeScannerModal
         isOpen={isScannerModalOpen}
         onClose={() => {
           setIsScannerModalOpen(false);
           setScannerTarget(null);
+          scannerTargetRef.current = null;
         }}
+        validateCode={validateInwardCameraCode}
         onScan={handleScanFromCamera}
+        defaultContinuous={true}
+        scanProgressLabel={
+          scannerTarget && items[scannerTarget.itemIdx]
+            ? (() => {
+                const it = items[scannerTarget.itemIdx];
+                const boxes = it.imeis || [];
+                const filledCount = boxes.filter(b => (b || '').trim().length > 0).length;
+                return `${it.name || 'Product'} · Box #${scannerTarget.imeiIdx + 1} of ${boxes.length} (${filledCount}/${boxes.length} Filled)`;
+              })()
+            : undefined
+        }
         title={scannerTarget ? `Scan IMEI Box #${scannerTarget.imeiIdx + 1}` : 'Scan IMEI'}
         placeholder="Point camera at phone IMEI barcode..."
       />

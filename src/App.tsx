@@ -4268,7 +4268,7 @@ function AppContent() {
               cashInHand={homeCashSummary.cashInHand}
               todaySales={homeCashSummary.totalSales}
               pendingKhataTotal={homePendingKhataTotal}
-              inventoryCount={(data.inventory || []).length}
+              inventoryCount={(data.inventory || []).filter(i => i.status !== 'ARCHIVED').length}
               activityCount={(data.activities || []).length}
               inventory={data.inventory}
               categories={data.categories}
@@ -4595,14 +4595,21 @@ function AppContent() {
                 onUpdateUsers={(users: UserAccount[]) => {
                   const now = new Date().toISOString();
                   const activeSid = DEFAULT_STORE_ID;
+                  const updatedSelf = data.currentUser
+                    ? users.find(u => u.id === data.currentUser?.id) || data.currentUser
+                    : data.currentUser;
                   const updatedData = {
                     ...data,
                     users,
+                    currentUser: updatedSelf,
                     usersUpdatedAt: now,
                     lastModified: now,
                   };
                   setData(updatedData);
                   saveStoredData(updatedData, activeSid);
+                  if (updatedSelf && updatedSelf !== data.currentUser) {
+                    saveCurrentSession(updatedSelf, true);
+                  }
                   saveRootConfigToFirestore(
                     { users, usersUpdatedAt: now },
                     activeSid

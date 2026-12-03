@@ -47,10 +47,12 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
   const [filterType, setFilterType] = useState<DateFilterRange['type']>('monthly');
   const [startDate, setStartDate] = useState(() => {
     const d = new Date();
-    d.setDate(1);
-    return d.toISOString().substring(0, 10);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
   });
-  const [endDate, setEndDate] = useState(() => new Date().toISOString().substring(0, 10));
+  const [endDate, setEndDate] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  });
   const [isGenerating, setIsGenerating] = useState(false);
 
   // Inventory-specific interactive options

@@ -14,6 +14,11 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { KhataCustomer, SaleRecord, ShopSettings } from '../types';
 import { formatLedgerTimestamp } from '../utils/ledgerFormatters';
+import {
+  compareKhataTxNewestFirst,
+  getKhataHistoryChronologicalAsc,
+  parseLedgerTimeMs,
+} from '../utils/ledgerOrder';
 import { smartMatch } from '../utils/smartSearch';
 import { useToast } from './Toast';
 import {
@@ -39,6 +44,8 @@ interface FlattenedLedgerEntry {
   customerName: string;
   customerPhone: string;
   date: string;
+  createdAt?: string;
+  seq?: number;
   timestampMs: number;
   type: 'credit' | 'payment' | 'debit';
   amount: number;
@@ -82,9 +89,7 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
 
     for (const cust of khata) {
       const custSalesPool = buildCustomerSalesPool(cust, sales);
-      const sortedHist = [...(cust.history || [])].sort(
-        (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
-      );
+      const sortedHist = getKhataHistoryChronologicalAsc(cust.history || []);
       let running = 0;
       for (const tx of sortedHist) {
         if (tx.type === 'credit') {
@@ -101,7 +106,9 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
           customerName: cust.name,
           customerPhone: cust.phone,
           date: tx.date,
-          timestampMs: new Date(tx.date).getTime() || 0,
+          createdAt: tx.createdAt,
+          seq: tx.seq,
+          timestampMs: parseLedgerTimeMs(tx.date),
           type: tx.type,
           amount: tx.amount,
           note: getDisplayLedgerNote(tx, linkedSale),
@@ -113,7 +120,7 @@ export const AllTransactionsModal: React.FC<AllTransactionsModalProps> = ({
       }
     }
 
-    return flat.sort((a, b) => b.timestampMs - a.timestampMs);
+    return flat.sort(compareKhataTxNewestFirst);
   }, [khata, sales]);
 
   const filteredEntries = useMemo(() => {

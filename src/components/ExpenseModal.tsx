@@ -57,11 +57,16 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isCameraOpen, setIsCameraOpen] = useState(false);
 
+  const getLocalYmd = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
   const initialDraft: ExpenseDraftData = {
     description: '',
     category: categories[0] || 'Refreshment & Food',
     amount: '',
-    date: new Date().toISOString().substring(0, 10),
+    date: getLocalYmd(),
     image: '',
     paymentMethod: 'Cash',
     accountId: '',
@@ -133,17 +138,25 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
       return;
     }
 
+    const todayYmd = getLocalYmd();
+    let effectiveDateIso = new Date().toISOString();
+    if (formData.date && formData.date !== todayYmd) {
+      const parts = formData.date.split('-').map(Number);
+      if (parts.length === 3 && !isNaN(parts[0]) && !isNaN(parts[1]) && !isNaN(parts[2])) {
+        effectiveDateIso = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).toISOString();
+      }
+    }
+
     onSave({
       description: formData.description.trim(),
       category: formData.category || categories[0] || 'Miscellaneous & Others',
       amount: amt,
-      date: new Date(formData.date).toISOString(),
+      date: effectiveDateIso,
       image: formData.image || undefined,
       paymentMethod: 'Cash',
       accountId: undefined,
     });
 
-    showToast('Daily expense recorded successfully', 'success');
     resetDraft();
     onClose();
   };
@@ -196,54 +209,6 @@ export const ExpenseModal: React.FC<ExpenseModalProps> = ({
             />
           </div>
 
-          {/* Photo / Receipt Upload */}
-          <div>
-            <label className="block font-semibold text-slate-700 mb-1">
-              Receipt / Bill Photo (Optional)
-            </label>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={handleImageChange}
-            />
-
-            {formData.image ? (
-              <div className="relative border border-slate-200 rounded-xl p-2 bg-slate-50 flex items-center gap-3">
-                <img
-                  src={formData.image}
-                  alt="Expense receipt"
-                  className="w-14 h-14 object-cover rounded-lg border border-slate-200"
-                />
-                <div className="flex-1 min-w-0">
-                  <p className="text-xs font-bold text-slate-800 flex items-center gap-1">
-                    <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Photo Attached
-                  </p>
-                  <p className="text-[10px] text-slate-400">Stored safely in local database</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleRemoveImage}
-                  className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
-                  title="Remove receipt image"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ) : (
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex-1 py-2 px-3 border border-dashed border-slate-300 hover:border-rose-400 bg-slate-50 hover:bg-rose-50/50 rounded-xl text-slate-600 hover:text-rose-700 flex items-center justify-center gap-2 transition cursor-pointer"
-                >
-                  <Camera className="w-4 h-4" />
-                  <span className="font-semibold">Upload Receipt Picture</span>
-                </button>
-              </div>
-            )}
-          </div>
 
           {/* Category Dropdown & Manage Categories link */}
           <div>

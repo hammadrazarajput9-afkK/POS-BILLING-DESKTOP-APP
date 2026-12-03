@@ -39,19 +39,27 @@ export function getDateFilterBounds(range: DateFilterRange): { start: Date; end:
       start = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
       label = `Year ${now.getFullYear()}`;
       break;
-    case 'custom':
+    case 'custom': {
+      const parseLocalDate = (raw: string): Date => {
+        const p = raw.split('-').map(Number);
+        if (p.length === 3 && !isNaN(p[0]) && !isNaN(p[1]) && !isNaN(p[2])) {
+          return new Date(p[0], p[1] - 1, p[2]);
+        }
+        return new Date(raw);
+      };
       if (range.startDate) {
-        start = new Date(range.startDate);
+        start = parseLocalDate(range.startDate);
         start.setHours(0, 0, 0, 0);
       }
       if (range.endDate) {
-        const customEnd = new Date(range.endDate);
+        const customEnd = parseLocalDate(range.endDate);
         customEnd.setHours(23, 59, 59, 999);
         label = `Custom (${start.toLocaleDateString()} - ${customEnd.toLocaleDateString()})`;
         return { start, end: customEnd, label };
       }
       label = `Custom (From ${start.toLocaleDateString()})`;
       break;
+    }
   }
 
   return { start, end, label };

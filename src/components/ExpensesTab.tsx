@@ -64,8 +64,11 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
   }, [zoomedImage, expenseToDelete]);
 
-  const todayStr = useMemo(() => new Date().toISOString().substring(0, 10), []);
-  const yesterdayStr = useMemo(() => new Date(Date.now() - 86400000).toISOString().substring(0, 10), []);
+  const toLocalYmd = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  const todayStr = useMemo(() => toLocalYmd(new Date()), []);
+  const yesterdayStr = useMemo(() => toLocalYmd(new Date(Date.now() - 86400000)), []);
 
   const dateTab: 'all' | 'today' | 'yesterday' | 'custom' = !selectedDate
     ? 'all'
@@ -84,7 +87,10 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
 
       let matchDate = true;
       if (selectedDate) {
-        const itemDateStr = new Date(e.date).toISOString().substring(0, 10);
+        const parsed = new Date(e.date);
+        const itemDateStr = isNaN(parsed.getTime())
+          ? (e.date || '').split('T')[0]
+          : toLocalYmd(parsed);
         matchDate = itemDateStr === selectedDate;
       }
 
@@ -503,7 +509,6 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
           if (expenseToDelete) {
             onDeleteExpense(expenseToDelete.id);
             setExpenseToDelete(null);
-            showToast('Expense deleted', 'info');
           }
         }}
         onClose={() => setExpenseToDelete(null)}

@@ -75,13 +75,18 @@ export const TotpSetupModal: React.FC<TotpSetupModalProps> = ({
     }
   };
 
+  const [confirmRefreshKey, setConfirmRefreshKey] = useState(false);
+
   const handleRefreshKey = () => {
-    if (window.confirm('Are you sure you want to generate a new 2FA setup key? Your previous key will be invalidated.')) {
-      setVerificationCode('');
-      setErrorMsg(null);
-      loadSetupData(); // fresh random secret
-      showToast('Generated fresh 2FA setup key and QR code', 'info');
-    }
+    setConfirmRefreshKey(true);
+  };
+
+  const executeRefreshKey = () => {
+    setConfirmRefreshKey(false);
+    setVerificationCode('');
+    setErrorMsg(null);
+    loadSetupData(); // fresh random secret
+    showToast('Generated fresh 2FA setup key and QR code', 'info');
   };
 
   const handleCopySecret = () => {
@@ -191,6 +196,30 @@ export const TotpSetupModal: React.FC<TotpSetupModalProps> = ({
                 <span>Refresh Key</span>
               </button>
             </div>
+
+            {confirmRefreshKey && (
+              <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-amber-900">
+                  Generate a new key? Your previous key will stop working.
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRefreshKey(false)}
+                    className="px-2 py-1 rounded-lg bg-white border border-slate-200 text-slate-600 font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={executeRefreshKey}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold cursor-pointer"
+                  >
+                    Confirm
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center gap-2 bg-indigo-50/70 border border-indigo-200 rounded-xl p-2.5">
               <code className="text-xs tabular-nums font-black text-indigo-950 flex-1 tracking-widest break-all select-all px-1">

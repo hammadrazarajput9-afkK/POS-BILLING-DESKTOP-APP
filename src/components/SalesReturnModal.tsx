@@ -95,9 +95,21 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
   const [overallReason, setOverallReason] = useState<string>('Defective / Faulty Product');
   const [refundPaymentMethod, setRefundPaymentMethod] = useState<PaymentMethod>('Cash');
   const [deductFromKhata, setDeductFromKhata] = useState<boolean>(false);
-  const [returnDate, setReturnDate] = useState<string>(() => new Date().toISOString().substring(0, 10));
+  const [returnDate, setReturnDate] = useState<string>(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  });
   const [returnedBy, setReturnedBy] = useState<string>('Admin');
   const [notes, setNotes] = useState<string>('');
+
+  const getEffectiveUnitRefundPrice = (sale: SaleRecord | null | undefined, rawUnitPrice: number): number => {
+    if (!sale) return rawUnitPrice;
+    const discountRatio =
+      sale.discount > 0 && sale.subtotal > 0
+        ? Math.max(0, Math.min(1, sale.grandTotal / sale.subtotal))
+        : 1;
+    return Math.round(rawUnitPrice * discountRatio);
+  };
 
   const linkedKhataCustomer = useMemo(() => {
     if (!selectedSale) return undefined;
@@ -174,11 +186,7 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
 
       initReasons[key] = 'Defective / Faulty Product';
 
-      const discountRatio =
-        sale.discount > 0 && sale.subtotal > 0
-          ? Math.max(0, Math.min(1, sale.grandTotal / sale.subtotal))
-          : 1;
-      const effectiveUnitRefund = Math.round(item.salePrice * discountRatio);
+      const effectiveUnitRefund = getEffectiveUnitRefundPrice(sale, item.salePrice);
 
       if (shouldSelect) {
         initSelected[key] = true;
@@ -199,7 +207,7 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
         initSelected[key] = false;
         initQtys[key] = 1;
         initImeis[key] = [];
-        initRefunds[key] = item.salePrice;
+        initRefunds[key] = effectiveUnitRefund;
       }
     });
 
@@ -255,6 +263,7 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
 
         if (matchedImei || matchedBarcode) {
           hit = true;
+          const unitRefund = getEffectiveUnitRefundPrice(selectedSale, item.salePrice);
           setSelectedItemIds(prev => ({ ...prev, [key]: true }));
           if (matchedImei) {
             setSelectedImeis(prev => {
@@ -262,12 +271,12 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
               const next = cur.includes(matchedImei) ? cur : [...cur, matchedImei];
               const targetQty = Math.min(remainingQty, Math.max(1, next.length));
               setReturnQtys(qPrev => ({ ...qPrev, [key]: targetQty }));
-              setItemRefundAmounts(rPrev => ({ ...rPrev, [key]: targetQty * item.salePrice }));
+              setItemRefundAmounts(rPrev => ({ ...rPrev, [key]: targetQty * unitRefund }));
               return { ...prev, [key]: next.slice(0, remainingQty) };
             });
           } else {
             setReturnQtys(qPrev => ({ ...qPrev, [key]: 1 }));
-            setItemRefundAmounts(rPrev => ({ ...rPrev, [key]: item.salePrice }));
+            setItemRefundAmounts(rPrev => ({ ...rPrev, [key]: unitRefund }));
           }
           showToast(`Selected "${item.name}" (${code}) for return!`, 'success');
         }
@@ -810,7 +819,11 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
 
                               <div className="text-right">
                                 <span className="font-black text-xs text-slate-900">
-                                  {currency} {((returnQtys[key] || 0) * item.salePrice).toLocaleString()}
+                                  {currency} {(
+                                    itemRefundAmounts[key] !== undefined && itemRefundAmounts[key] !== ''
+                                      ? Number(itemRefundAmounts[key])
+                                      : (Number(returnQtys[key]) || 0) * getEffectiveUnitRefundPrice(selectedSale, item.salePrice)
+                                  ).toLocaleString()}
                                 </span>
                               </div>
                             </div>
@@ -828,7 +841,7 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
                                     max={remainingQty}
                                     value={curQty}
                                     placeholder="Qty"
-                                    onChange={e => handleQtyChange(key, e.target.value === '' ? '' : parseInt(e.target.value, 10) || 1, remainingQty, item.salePrice)}
+                                    onChange={e => handleQtyChange(key, e.target.value === '' ? '' : parseInt(e.target.value, 10) || 1, remainingQty, getEffectiveUnitRefundPrice(selectedSale, item.salePrice))}
                                     className="allow-spinner w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-900 focus:outline-none focus:border-amber-500"
                                   />
                                 </div>
@@ -840,7 +853,7 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
                                   </label>
                                   <input
                                     type="number"
-                                    value={itemRefundAmounts[key] !== undefined ? itemRefundAmounts[key] : (Number(curQty) || 0) * item.salePrice}
+                                    value={itemRefundAmounts[key] !== undefined ? itemRefundAmounts[key] : (Number(curQty) || 0) * getEffectiveUnitRefundPrice(selectedSale, item.salePrice)}
                                     placeholder="Refund amount"
                                     onChange={e => setItemRefundAmounts(prev => ({
                                       ...prev,

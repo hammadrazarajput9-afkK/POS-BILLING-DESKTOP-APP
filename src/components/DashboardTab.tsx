@@ -10,6 +10,7 @@ import {
   isDateInDashboardPeriod,
 } from '../utils/useCashDrawer';
 import { getEffectiveSaleFigures } from '../utils/profitCalculator';
+import { getInventoryItemValuation } from '../utils/inventoryValuation';
 import {
   TrendingUp,
   Receipt,
@@ -186,15 +187,19 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
     });
   };
 
-  // Low Stock items according to custom threshold or default 2
+  // Low Stock items (active non-archived only) according to custom threshold or default 2
   const threshold = data.settings.lowStockThreshold ?? 2;
   const lowStockItems = useMemo(
-    () => (data.inventory || []).filter(i => (i.qty || 0) <= threshold),
+    () => (data.inventory || []).filter(i => i.status !== 'ARCHIVED' && (i.qty || 0) <= threshold),
     [data.inventory, threshold]
   );
 
   const totalInStockUnits = useMemo(
-    () => (data.inventory || []).reduce((acc, i) => acc + (i.qty || 0), 0),
+    () =>
+      (data.inventory || []).reduce(
+        (acc, i) => (i.status === 'ARCHIVED' ? acc : acc + Math.max(0, Number(i.qty) || 0)),
+        0
+      ),
     [data.inventory]
   );
 
@@ -1083,7 +1088,7 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
       {activeMetricDetail && (() => {
         const cur = data.settings.currency;
         const q = metricDetailSearch.trim().toLowerCase();
-        const isoToday = new Date().toISOString().split('T')[0];
+        const isoToday = localTodayStr;
 
         const completedSales = (data.sales || []).filter(
           s => s.status !== 'CANCELLED' && isDateInDashboardPeriod(s.date, periodFilter, latestClosing, isoToday)
@@ -1098,7 +1103,10 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
         const totalSalesRev = Math.max(0, rawSalesRev - totalRefundsInPeriod);
         const totalSalesCogs = Math.max(0, rawSalesCogs - totalCostReversedInPeriod);
         const grossProfitSum = Math.max(0, totalSalesRev - totalSalesCogs);
-        const totalStockSaleValue = (data.inventory || []).reduce((sum, i) => sum + (i.salePrice || 0) * (i.qty || 0), 0);
+        const totalStockSaleValue = (data.inventory || []).reduce(
+          (sum, i) => sum + getInventoryItemValuation(i).retailValue,
+          0
+        );
 
         const activePurchases = (data.supplierPurchases || []).filter(
           p => p.status !== 'REVERSED' && isDateInDashboardPeriod(p.date, periodFilter, latestClosing, isoToday)
@@ -1491,21 +1499,24 @@ const DashboardTabComponent: React.FC<DashboardTabProps> = ({
                           i.status !== 'ARCHIVED' &&
                           (!q || i.name.toLowerCase().includes(q) || i.category.toLowerCase().includes(q))
                         )
-                        .sort((a, b) => (b.costPrice * b.qty) - (a.costPrice * a.qty))
-                        .map(item => (
-                          <tr key={item.id} className="hover:bg-slate-50">
-                            <td className="py-2 px-3 font-bold text-slate-900">{item.name}</td>
-                            <td className="py-2 px-3 text-slate-600">{item.category}</td>
-                            <td className="py-2 px-3 text-right tabular-nums font-bold">{item.qty}</td>
-                            <td className="py-2 px-3 text-right tabular-nums text-slate-500">{cur} {item.costPrice.toLocaleString()}</td>
-                            <td className="py-2 px-3 text-right tabular-nums font-extrabold text-blue-700">
-                              {cur} {(item.costPrice * item.qty).toLocaleString()}
-                            </td>
-                            <td className="py-2 px-3 text-right tabular-nums font-bold text-emerald-700">
-                              {cur} {(item.salePrice * item.qty).toLocaleString()}
-                            </td>
-                          </tr>
-                        ))}
+                        .sort((a, b) => getInventoryItemValuation(b).costValue - getInventoryItemValuation(a).costValue)
+                        .map(item => {
+                          const val = getInventoryItemValuation(item);
+                          return (
+                            <tr key={item.id} className="hover:bg-slate-50">
+                              <td className="py-2 px-3 font-bold text-slate-900">{item.name}</td>
+                              <td className="py-2 px-3 text-slate-600">{item.category}</td>
+                              <td className="py-2 px-3 text-right tabular-nums font-bold">{item.qty}</td>
+                              <td className="py-2 px-3 text-right tabular-nums text-slate-500">{cur} {item.costPrice.toLocaleString()}</td>
+                              <td className="py-2 px-3 text-right tabular-nums font-extrabold text-blue-700">
+                                {cur} {val.costValue.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-3 text-right tabular-nums font-bold text-emerald-700">
+                                {cur} {val.retailValue.toLocaleString()}
+                              </td>
+                            </tr>
+                          );
+                        })}
                     </tbody>
                   </table>
                 </div>

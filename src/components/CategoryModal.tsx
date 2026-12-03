@@ -53,7 +53,6 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
     }
     onAddCategory(trimmed);
     setNewCatName('');
-    showToast(`Category "${trimmed}" created!`, 'success');
   };
 
   const handleConfirmDelete = (cat: string) => {

@@ -61,18 +61,15 @@ export const LedgerCalculatorEntry: React.FC<LedgerCalculatorEntryProps> = ({
   const [memoryVal, setMemoryVal] = useState<number>(0);
   const [note, setNote] = useState<string>(initial.note || '');
   const [showDetailsEditor, setShowDetailsEditor] = useState<boolean>(Boolean(initial.note));
-  const [entryDate, setEntryDate] = useState<string>(() => {
-    if (initial.date) {
-      const d = new Date(initial.date);
-      if (!Number.isNaN(d.getTime())) {
-        const offset = d.getTimezoneOffset() * 60000;
-        return new Date(d.getTime() - offset).toISOString().slice(0, 16);
-      }
-    }
-    const now = new Date();
-    const offset = now.getTimezoneOffset() * 60000;
-    return new Date(now.getTime() - offset).toISOString().slice(0, 16);
-  });
+  const formatLocalInputDate = (iso?: string): string => {
+    const base = iso ? new Date(iso) : new Date();
+    const valid = !Number.isNaN(base.getTime()) ? base : new Date();
+    const offset = valid.getTimezoneOffset() * 60000;
+    return new Date(valid.getTime() - offset).toISOString().slice(0, 16);
+  };
+
+  const [entryDate, setEntryDate] = useState<string>(() => formatLocalInputDate(initial.date));
+  const [dateEdited, setDateEdited] = useState<boolean>(false);
   const [receiptImage, setReceiptImage] = useState<string>(initial.receiptImage || '');
   const [isCameraOpen, setIsCameraOpen] = useState(false);
 
@@ -83,17 +80,8 @@ export const LedgerCalculatorEntry: React.FC<LedgerCalculatorEntryProps> = ({
     setNote(initial.note || '');
     setShowDetailsEditor(Boolean(initial.note));
     setReceiptImage(initial.receiptImage || '');
-    if (initial.date) {
-      const d = new Date(initial.date);
-      if (!Number.isNaN(d.getTime())) {
-        const offset = d.getTimezoneOffset() * 60000;
-        setEntryDate(new Date(d.getTime() - offset).toISOString().slice(0, 16));
-      }
-    } else {
-      const now = new Date();
-      const offset = now.getTimezoneOffset() * 60000;
-      setEntryDate(new Date(now.getTime() - offset).toISOString().slice(0, 16));
-    }
+    setEntryDate(formatLocalInputDate(initial.date));
+    setDateEdited(false);
   }, [isOpen, initial]);
 
   const computedAmount = useMemo(() => evaluateCalculatorExpression(expression), [expression]);
@@ -181,14 +169,24 @@ export const LedgerCalculatorEntry: React.FC<LedgerCalculatorEntryProps> = ({
       }
     }
 
-    const isoDate = entryDate ? new Date(entryDate).toISOString() : new Date().toISOString();
+    let resolvedIsoDate: string | undefined;
+    if (dateEdited && entryDate) {
+      const parsed = new Date(entryDate);
+      resolvedIsoDate = !Number.isNaN(parsed.getTime())
+        ? parsed.toISOString()
+        : initial.date || undefined;
+    } else if (initial.txId) {
+      resolvedIsoDate = initial.date;
+    } else {
+      resolvedIsoDate = undefined;
+    }
 
     onSave({
       txId: initial.txId,
       type: entryType,
       amount: finalAmt,
       note: note.trim() || undefined,
-      date: isoDate,
+      date: resolvedIsoDate,
       receiptImage: optImg || undefined,
     });
   };
@@ -309,7 +307,10 @@ export const LedgerCalculatorEntry: React.FC<LedgerCalculatorEntryProps> = ({
                   <input
                     type="datetime-local"
                     value={entryDate}
-                    onChange={e => setEntryDate(e.target.value)}
+                    onChange={e => {
+                      setEntryDate(e.target.value);
+                      setDateEdited(true);
+                    }}
                     className="compact-mobile-input flex-1 bg-transparent font-bold text-[11px] text-slate-800 focus:outline-none"
                   />
                 </label>

@@ -37,6 +37,8 @@ interface BarcodeScannerModalProps {
   validateCode?: (code: string) => BarcodeScanValidationResult;
   title?: string;
   placeholder?: string;
+  defaultContinuous?: boolean;
+  scanProgressLabel?: string;
 }
 
 type ScanMode = 'auto' | 'imei';
@@ -77,6 +79,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   validateCode,
   title = 'Smart Barcode & IMEI Scanner',
   placeholder = 'Type barcode or 15-digit IMEI...',
+  defaultContinuous = false,
+  scanProgressLabel,
 }) => {
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
@@ -128,9 +132,16 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const continuousRef = useRef<boolean>(continuousMode);
   const zoomRef = useRef<number>(zoomLevel);
 
+  const onScanRef = useRef(onScan);
+  const validateCodeRef = useRef(validateCode);
+  const onCloseRef = useRef(onClose);
+
   scanModeRef.current = scanMode;
   continuousRef.current = continuousMode;
   zoomRef.current = zoomLevel;
+  onScanRef.current = onScan;
+  validateCodeRef.current = validateCode;
+  onCloseRef.current = onClose;
 
   const fallbackRegionId = 'interactive-barcode-scanner-viewport';
 
@@ -146,6 +157,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setScanMode(title.toLowerCase().includes('imei') ? 'imei' : 'auto');
+      setContinuousMode(Boolean(defaultContinuous));
+      continuousRef.current = Boolean(defaultContinuous);
       setScannedHistory([]);
       setDetectedFlash(null);
       setLockingCode(null);
@@ -159,7 +172,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         scanErrorTimerRef.current = null;
       }
     };
-  }, [isOpen, title]);
+  }, [isOpen, title, defaultContinuous]);
 
   const playBeep = useCallback(() => {
     if (!soundEnabled) return;
@@ -188,8 +201,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   const checkScanValidation = useCallback(
     (candidate: string): boolean => {
-      if (!validateCode) return true;
-      const res = validateCode(candidate);
+      const validator = validateCodeRef.current;
+      if (!validator) return true;
+      const res = validator(candidate);
       if (res === true || (typeof res === 'object' && res.valid)) {
         setScanError(null);
         return true;
@@ -214,7 +228,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       }, onAction ? 6500 : 3600);
       return false;
     },
-    [validateCode]
+    []
   );
 
   const emitScanResult = useCallback(
@@ -245,11 +259,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       playBeep();
       setDetectedFlash(candidate);
       setScannedHistory(prev => [candidate, ...prev.filter(c => c !== candidate)].slice(0, 6));
-      onScan(candidate);
+      onScanRef.current(candidate);
 
       if (!continuousRef.current) {
         setTimeout(() => {
-          if (isMountedRef.current) onClose();
+          if (isMountedRef.current) onCloseRef.current();
         }, 110);
       } else {
         setTimeout(() => {
@@ -257,7 +271,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         }, 850);
       }
     },
-    [onScan, onClose, playBeep, checkScanValidation]
+    [playBeep, checkScanValidation]
   );
 
   // Require steady positioning inside reticle (~220ms + 2 consistent reads) before locking live stream reads
@@ -716,9 +730,17 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         return;
       }
       playBeep();
-      onScan(trimmed);
+      setDetectedFlash(trimmed);
+      setScannedHistory(prev => [trimmed, ...prev.filter(c => c !== trimmed)].slice(0, 6));
+      onScanRef.current(trimmed);
       setManualCode('');
-      if (!continuousMode) onClose();
+      if (!continuousRef.current) {
+        onCloseRef.current();
+      } else {
+        setTimeout(() => {
+          if (isMountedRef.current) setDetectedFlash(null);
+        }, 850);
+      }
     }
   };
 
@@ -809,7 +831,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
           <button
             type="button"
-            onClick={() => setContinuousMode(prev => !prev)}
+            onClick={() => {
+              setContinuousMode(prev => {
+                const next = !prev;
+                continuousRef.current = next;
+                return next;
+              });
+            }}
             className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center gap-1 shrink-0 ${
               continuousMode
                 ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
@@ -821,6 +849,17 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             <span>{continuousMode ? 'Multi: ON' : 'Single'}</span>
           </button>
         </div>
+
+        {scanProgressLabel && (
+          <div className="px-3 py-1.5 bg-blue-950/80 border-b border-blue-800/60 flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-bold text-blue-200 truncate">{scanProgressLabel}</span>
+            {continuousMode && (
+              <span className="text-[10px] font-extrabold text-emerald-300 shrink-0">
+                Auto-Next Active
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Optical Camera Viewport with Crisp Aiming Reticle */}
         <div

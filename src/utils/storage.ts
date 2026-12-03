@@ -25,6 +25,7 @@ import {
   DailyBackupSnapshot,
   MobileVariant,
 } from '../types';
+import { sortKhataHistoryNewestFirst } from './ledgerOrder';
 import {
   db,
   handleFirestoreError,
@@ -1135,17 +1136,17 @@ async function enqueuePendingWritesBatch(
 
           // Accumulate offline Khata transactions if multiple credit sales hit the same customer offline
           const prevTxs = Array.isArray(existingForPath.data._pendingKhataTxs)
-            ? (existingForPath.data._pendingKhataTxs as Array<{ id?: string }>)
+            ? (existingForPath.data._pendingKhataTxs as KhataTransaction[])
             : [];
           const nextTxs = Array.isArray(params.data._pendingKhataTxs)
-            ? (params.data._pendingKhataTxs as Array<{ id?: string }>)
+            ? (params.data._pendingKhataTxs as KhataTransaction[])
             : [];
           if (prevTxs.length > 0 || nextTxs.length > 0) {
-            const txMap = new Map<string, any>();
+            const txMap = new Map<string, KhataTransaction>();
             [...prevTxs, ...nextTxs].forEach(t => {
               if (t && t.id) txMap.set(t.id, t);
             });
-            mergedData._pendingKhataTxs = Array.from(txMap.values());
+            mergedData._pendingKhataTxs = sortKhataHistoryNewestFirst(Array.from(txMap.values()));
           }
 
           // Accumulate offline inventory sale deltas if multiple sales hit the same product offline
@@ -1973,9 +1974,10 @@ export async function processPendingWritesQueue(
                   balance: nextBal,
                   lastUpdated: uploadNow,
                   updatedAt: uploadNow,
-                  history: [...newTxs, ...srvHist].sort(
-                    (a, b) => parseTimeMs(b.date) - parseTimeMs(a.date)
-                  ),
+                  history: sortKhataHistoryNewestFirst([
+                    ...sortKhataHistoryNewestFirst(newTxs),
+                    ...srvHist,
+                  ]),
                 };
               } else if (Array.isArray(rawData.history)) {
                 const mergedCust = mergeKhataCustomerRecords(
@@ -2392,7 +2394,7 @@ export async function saveSaleAtomic(
             balance: khataUpdate.newBalance,
             lastUpdated: now,
             updatedAt: now,
-            history: [khataUpdate.transaction, ...currentHistory],
+            history: sortKhataHistoryNewestFirst([khataUpdate.transaction, ...currentHistory]),
           }) as Record<string, unknown>,
           { merge: true }
         );
@@ -4796,9 +4798,7 @@ export function mergeKhataCustomerRecords(
     adjustedBalance -= txSignedAmount(tx);
   }
 
-  const mergedHistory = [...mergedWinnerHist, ...extraLoserTxs].sort(
-    (a, b) => parseTimeMs(b.date) - parseTimeMs(a.date)
-  );
+  const mergedHistory = sortKhataHistoryNewestFirst([...mergedWinnerHist, ...extraLoserTxs]);
 
   return {
     ...loser,

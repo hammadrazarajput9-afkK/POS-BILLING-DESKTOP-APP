@@ -604,27 +604,63 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     const isWholesaleSale = (sale.saleMode || 'retail') === 'wholesale';
 
     const parsedCart: CartItem[] = sale.items.map(si => {
-      const originalProduct = inventory.find(i => i.id === si.id || i.name.toLowerCase() === si.name.toLowerCase());
+      const originalProduct = inventory.find(
+        i => i.id === si.id || (i.name || '').trim().toLowerCase() === (si.name || '').trim().toLowerCase()
+      );
+      const matchedVariant =
+        originalProduct?.variants && originalProduct.variants.length > 0
+          ? originalProduct.variants.find(
+              v =>
+                (si.variantId && v.id === si.variantId) ||
+                (si.variantLabel && getVariantLabel(v).toLowerCase() === si.variantLabel.toLowerCase())
+            )
+          : undefined;
       const soldImeis = si.imeis || (si.imei ? si.imei.split(',').map(s => s.trim()).filter(Boolean) : []);
-      const existingAvailImeis = originalProduct ? extractItemImeis(originalProduct) : [];
+      const existingAvailImeis = matchedVariant
+        ? (Array.isArray(matchedVariant.imeis) && matchedVariant.imeis.length > 0
+            ? matchedVariant.imeis.filter(Boolean)
+            : originalProduct
+            ? extractItemImeis(originalProduct)
+            : [])
+        : originalProduct
+        ? extractItemImeis(originalProduct)
+        : [];
       const mergedImeis = Array.from(new Set([...soldImeis, ...existingAvailImeis]));
-      const baseWholesale = originalProduct?.wholesalePrice ?? si.wholesalePrice;
+      const variantCost =
+        matchedVariant && matchedVariant.costPrice !== '' && matchedVariant.costPrice !== undefined
+          ? Number(matchedVariant.costPrice)
+          : undefined;
+      const variantSale =
+        matchedVariant && matchedVariant.salePrice !== '' && matchedVariant.salePrice !== undefined
+          ? Number(matchedVariant.salePrice)
+          : undefined;
+      const variantWholesale =
+        matchedVariant && matchedVariant.wholesalePrice !== '' && matchedVariant.wholesalePrice !== undefined
+          ? Number(matchedVariant.wholesalePrice)
+          : undefined;
+
+      const baseWholesale = variantWholesale ?? originalProduct?.wholesalePrice ?? si.wholesalePrice;
       const customWsPrice =
         isWholesaleSale && si.salePrice !== undefined ? si.salePrice : undefined;
+      const availableQty = matchedVariant
+        ? (Number(matchedVariant.qty) || 0) + si.qty
+        : originalProduct
+        ? originalProduct.qty + si.qty
+        : si.qty;
 
       return {
         id: si.id,
         name: si.name,
         category: si.category || originalProduct?.category || 'Android Mobile',
-        costPrice: si.costPrice,
-        salePrice: originalProduct?.salePrice || si.salePrice,
+        costPrice: si.costPrice ?? variantCost ?? originalProduct?.costPrice ?? 0,
+        salePrice: variantSale || originalProduct?.salePrice || si.salePrice,
         wholesalePrice: baseWholesale,
         customWholesalePrice: customWsPrice,
         boxSize: originalProduct?.boxSize,
-        qty: originalProduct ? originalProduct.qty + si.qty : si.qty,
+        qty: availableQty,
         status: originalProduct?.status || 'ACTIVE',
-        selectedVariantId: si.variantId,
-        selectedVariantLabel: si.variantLabel,
+        selectedVariantId: si.variantId || matchedVariant?.id,
+        selectedVariantLabel: si.variantLabel || (matchedVariant ? getVariantLabel(matchedVariant) : undefined),
         cartQty: si.qty,
         selectedImeis: soldImeis,
         imei: soldImeis.length > 0 ? soldImeis.join(', ') : originalProduct?.imei,
@@ -664,8 +700,8 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       ...editModalSale,
       custName: quickCustName.trim() || 'Walk-in Customer',
       custPhone: quickCustPhone.trim() || undefined,
-      paymentMethod: 'Cash',
-      accountId: undefined,
+      paymentMethod: editModalSale.paymentMethod || 'Cash',
+      accountId: editModalSale.accountId,
       notes: quickNotes.trim() || undefined,
     };
     if (onUpdateSale) {

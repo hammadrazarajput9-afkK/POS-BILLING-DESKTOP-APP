@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { AppData, DailyClosingRecord } from '../types';
 import { isTxInClosingPeriod } from './accounting';
+import { getInventoryItemValuation } from './inventoryValuation';
 
 export interface CashLedgerItem {
   id: string;
@@ -361,14 +362,15 @@ export function useCashDrawer(
     const bankBalance = 0;
     const totalLiquidFunds = cashInHand;
 
-    // 7. Stock Asset Valuation
+    // 7. Stock Asset Valuation (Active non-archived items, variant-weighted)
     let totalStockCostValue = 0;
     let totalStockRetailValue = 0;
 
     (data.inventory || []).forEach(item => {
-      const qty = Math.max(0, Number(item.qty) || 0);
-      totalStockCostValue += (Number(item.costPrice) || 0) * qty;
-      totalStockRetailValue += (Number(item.salePrice) || 0) * qty;
+      if (item.status === 'ARCHIVED') return;
+      const val = getInventoryItemValuation(item);
+      totalStockCostValue += val.costValue;
+      totalStockRetailValue += val.retailValue;
     });
 
     const expectedGrossMargin = totalStockRetailValue - totalStockCostValue;

@@ -43,6 +43,7 @@ import { buildGoogleMapsTrackUrl, buildGoogleMapsViewUrl } from '../utils/mapsCo
 import { compressImage } from '../utils/imageCompressor';
 import { smartMatch } from '../utils/smartSearch';
 import { cleanWhatsAppPhone, formatLedgerTimestamp, getInitials } from '../utils/ledgerFormatters';
+import { getKhataHistoryChronologicalAsc } from '../utils/ledgerOrder';
 import { buildMergedContactDirectory } from '../utils/phoneContacts';
 import { PhoneContactInput, useSavedPhoneContacts } from './PhoneContactInput';
 import {
@@ -374,9 +375,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
   const runningLedger = useMemo(() => {
     let running = 0;
-    const sorted = [...history].sort(
-      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
-    );
+    const sorted = getKhataHistoryChronologicalAsc(history);
 
     const calculated = sorted.map((tx, idx) => {
       const prevBalance = running;

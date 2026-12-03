@@ -107,6 +107,8 @@ export interface KhataTransactionAdjustment {
 export interface KhataTransaction {
   id: string;
   date: string;
+  createdAt?: string;
+  seq?: number;
   updatedAt?: string;
   type: 'credit' | 'payment' | 'debit';
   amount: number;

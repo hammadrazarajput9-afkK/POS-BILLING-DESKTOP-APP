@@ -28,6 +28,7 @@ import {
 } from '../utils/storage';
 import { generateEntityId } from '../utils/id';
 import { hasPermission } from '../utils/permissions';
+import { getNextKhataTxSeq, sortKhataHistoryNewestFirst } from '../utils/ledgerOrder';
 
 const formatSaleProductSummary = (items: SaleItem[]) => {
   if (!items || items.length === 0) return 'Sale Transaction';
@@ -236,36 +237,28 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
           matched = true;
           resolvedKhataCustomerId = c.id;
           const newBal = c.balance + saleWithTs.amountDue!;
+          const newTx: KhataTransaction = {
+            id: txId,
+            date: txDate,
+            createdAt: now,
+            seq: getNextKhataTxSeq(c.history),
+            type: 'credit',
+            amount: saleWithTs.amountDue!,
+            originalInvNo: saleWithTs.invNo,
+            entrySource: 'cart',
+            note: formatSaleProductSummary(saleWithTs.items),
+          };
           khataAtomicUpdate = {
             customerId: c.id,
             newBalance: newBal,
-            transaction: {
-              id: txId,
-              date: txDate,
-              type: 'credit',
-              amount: saleWithTs.amountDue!,
-              originalInvNo: saleWithTs.invNo,
-              entrySource: 'cart',
-              note: formatSaleProductSummary(saleWithTs.items),
-            },
+            transaction: newTx,
           };
           return {
             ...c,
             balance: newBal,
-            lastUpdated: txDate,
+            lastUpdated: now,
             updatedAt: now,
-            history: [
-              {
-                id: txId,
-                date: txDate,
-                type: 'credit' as const,
-                amount: saleWithTs.amountDue!,
-                originalInvNo: saleWithTs.invNo,
-                entrySource: 'cart' as const,
-                note: formatSaleProductSummary(saleWithTs.items),
-              },
-              ...c.history,
-            ],
+            history: sortKhataHistoryNewestFirst([newTx, ...c.history]),
           };
         }
         return c;
@@ -275,39 +268,32 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
       if (!matched && saleWithTs.custName && saleWithTs.custName !== 'Walk-in Customer') {
         const newCustId = saleWithTs.khataCustomerId || generateEntityId('KHT');
         resolvedKhataCustomerId = newCustId;
+        const firstTx: KhataTransaction = {
+          id: txId,
+          date: txDate,
+          createdAt: now,
+          seq: Date.now(),
+          type: 'credit',
+          amount: saleWithTs.amountDue,
+          originalInvNo: saleWithTs.invNo,
+          entrySource: 'cart',
+          note: formatSaleProductSummary(saleWithTs.items),
+        };
         const newCust: KhataCustomer = {
           id: newCustId,
           name: saleWithTs.custName,
           phone: saleWithTs.custPhone || 'N/A',
           balance: saleWithTs.amountDue,
-          lastUpdated: txDate,
+          lastUpdated: now,
           updatedAt: now,
-          history: [
-            {
-              id: txId,
-              date: txDate,
-              type: 'credit',
-              amount: saleWithTs.amountDue,
-              originalInvNo: saleWithTs.invNo,
-              entrySource: 'cart',
-              note: formatSaleProductSummary(saleWithTs.items),
-            },
-          ],
+          history: [firstTx],
         };
         updatedKhata = [newCust, ...updatedKhata];
         newKhataCustomerToCreate = newCust;
         khataAtomicUpdate = {
           customerId: newCustId,
           newBalance: saleWithTs.amountDue,
-          transaction: {
-            id: txId,
-            date: txDate,
-            type: 'credit',
-            amount: saleWithTs.amountDue,
-            originalInvNo: saleWithTs.invNo,
-            entrySource: 'cart',
-            note: formatSaleProductSummary(saleWithTs.items),
-          },
+          transaction: firstTx,
         };
       }
     }
@@ -359,7 +345,9 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
     });
 
     setActiveReceiptSale(saleWithTs);
-    setReceiptModalOpen(true);
+    if (data.tabPreferences?.pos?.autoPrint !== false) {
+      setReceiptModalOpen(true);
+    }
     showToast(`Sale #${saleWithTs.invNo} completed!`, 'success');
 
     // 5. Fire atomic Firestore subcollection batch update & IMEI tracking sync
@@ -399,8 +387,11 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
     let syncedImeiRecordsToSave: typeof data.imeiRecords = [];
 
     if (targetSale && targetSale.status !== 'CANCELLED') {
+      const invIds = new Set(data.inventory.map(item => item.id));
       data.inventory.forEach(invItem => {
-        const soldItems = targetSale.items.filter(si => si.id === invItem.id || si.name === invItem.name);
+        const soldItems = targetSale.items.filter(si =>
+          si.id === invItem.id || (!invIds.has(si.id) && si.name === invItem.name)
+        );
         if (soldItems.length > 0) {
           const soldImeis = soldItems.flatMap(si => si.imeis || (si.imei ? [si.imei] : []));
           const totalRestoredQty = soldItems.reduce((sum, si) => sum + (si.qty || 0), 0);
@@ -467,10 +458,12 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             balance: Math.max(0, matchedCust.balance - targetSale.amountDue),
             lastUpdated: now,
             updatedAt: now,
-            history: [
+            history: sortKhataHistoryNewestFirst([
               {
                 id: generateEntityId('TX'),
                 date: now,
+                createdAt: now,
+                seq: getNextKhataTxSeq(matchedCust.history),
                 type: 'debit' as const,
                 amount: targetSale.amountDue,
                 originalInvNo: targetSale.invNo,
@@ -478,7 +471,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 note: `Invoice #${targetSale.invNo} ${permanent ? 'Permanently Deleted' : 'Cancelled/Voided'}`,
               },
               ...matchedCust.history,
-            ],
+            ]),
           };
         }
       }
@@ -497,8 +490,11 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
       let updatedKhata = prev.khata;
 
       if (sale.status !== 'CANCELLED') {
+        const prevInvIds = new Set(prev.inventory.map(item => item.id));
         updatedInventory = prev.inventory.map(invItem => {
-          const soldItems = sale.items.filter(si => si.id === invItem.id || si.name === invItem.name);
+          const soldItems = sale.items.filter(si =>
+            si.id === invItem.id || (!prevInvIds.has(si.id) && si.name === invItem.name)
+          );
           if (soldItems.length > 0) {
             const soldImeis = soldItems.flatMap(si => si.imeis || (si.imei ? [si.imei] : []));
             const totalRestoredQty = soldItems.reduce((sum, si) => sum + (si.qty || 0), 0);
@@ -566,10 +562,12 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 balance: Math.max(0, c.balance - sale.amountDue!),
                 lastUpdated: now,
                 updatedAt: now,
-                history: [
+                history: sortKhataHistoryNewestFirst([
                   {
                     id: generateEntityId('TX'),
                     date: now,
+                    createdAt: now,
+                    seq: getNextKhataTxSeq(c.history),
                     type: 'debit' as const,
                     amount: sale.amountDue!,
                     originalInvNo: sale.invNo,
@@ -577,7 +575,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                     note: `Invoice #${sale.invNo} ${permanent ? 'Permanently Deleted' : 'Cancelled/Voided'}`,
                   },
                   ...c.history,
-                ],
+                ]),
               };
             }
             return c;
@@ -734,9 +732,14 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
 
     const changedInventoryItems: typeof data.inventory = [];
 
+    const invIds = new Set(data.inventory.map(item => item.id));
     const updatedInventory = data.inventory.map(invItem => {
-      const origLines = origSale.items.filter(si => si.id === invItem.id || si.name === invItem.name);
-      const newLines = saleWithTs.items.filter(si => si.id === invItem.id || si.name === invItem.name);
+      const origLines = origSale.items.filter(si =>
+        si.id === invItem.id || (!invIds.has(si.id) && si.name === invItem.name)
+      );
+      const newLines = saleWithTs.items.filter(si =>
+        si.id === invItem.id || (!invIds.has(si.id) && si.name === invItem.name)
+      );
       if (origLines.length === 0 && newLines.length === 0) return invItem;
 
       const origQty = origLines.reduce((sum, si) => sum + (si.qty || 0), 0);
@@ -963,20 +966,23 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             reason,
           };
 
-          const updatedHistory = targetCust.history.map((t, idx) =>
-            idx === existingTxIdx
-              ? {
-                  ...t,
-                  id: t.id || generateEntityId('TX'),
-                  type: 'credit' as const,
-                  amount: newDue,
-                  originalInvNo: saleWithTs.invNo,
-                  entrySource: 'cart' as const,
-                  note: nextSummaryNote,
-                  updatedAt: now,
-                  adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
-                }
-              : t
+          const updatedHistory = sortKhataHistoryNewestFirst(
+            targetCust.history.map((t, idx) =>
+              idx === existingTxIdx
+                ? {
+                    ...t,
+                    id: t.id || generateEntityId('TX'),
+                    type: 'credit' as const,
+                    amount: newDue,
+                    originalInvNo: saleWithTs.invNo,
+                    entrySource: 'cart' as const,
+                    note: nextSummaryNote,
+                    createdAt: t.createdAt || t.date || now,
+                    updatedAt: now,
+                    adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
+                  }
+                : t
+            )
           );
 
           const nextBal = Math.max(0, targetCust.balance + netDelta);
@@ -996,10 +1002,12 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
           balance: nextBal,
           lastUpdated: now,
           updatedAt: now,
-          history: [
+          history: sortKhataHistoryNewestFirst([
             {
               id: generateEntityId('TX'),
               date: saleWithTs.date || now,
+              createdAt: now,
+              seq: getNextKhataTxSeq(targetCust.history),
               updatedAt: now,
               type: netDelta > 0 ? ('credit' as const) : ('debit' as const),
               amount: Math.abs(netDelta),
@@ -1008,7 +1016,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               note: nextSummaryNote,
             },
             ...targetCust.history,
-          ],
+          ]),
         };
         modifiedKhataIds.add(targetCust.id);
       }
@@ -1030,22 +1038,27 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             source: 'cart',
             reason: `Invoice #${origSale.invNo} reassigned / cleared`,
           };
-          nextPrevHistory = prevCust.history.map((t, idx) =>
-            idx === prevTxIdx
-              ? {
-                  ...t,
-                  id: t.id || generateEntityId('TX'),
-                  amount: 0,
-                  updatedAt: now,
-                  adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
-                }
-              : t
+          nextPrevHistory = sortKhataHistoryNewestFirst(
+            prevCust.history.map((t, idx) =>
+              idx === prevTxIdx
+                ? {
+                    ...t,
+                    id: t.id || generateEntityId('TX'),
+                    amount: 0,
+                    createdAt: t.createdAt || t.date || now,
+                    updatedAt: now,
+                    adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
+                  }
+                : t
+            )
           );
         } else {
-          nextPrevHistory = [
+          nextPrevHistory = sortKhataHistoryNewestFirst([
             {
               id: generateEntityId('TX'),
               date: now,
+              createdAt: now,
+              seq: getNextKhataTxSeq(prevCust.history),
               updatedAt: now,
               type: 'debit' as const,
               amount: origDue,
@@ -1054,7 +1067,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               note: `Reversed: ${nextSummaryNote}`,
             },
             ...prevCust.history,
-          ];
+          ]);
         }
         updatedKhata[origCustIdx] = {
           ...prevCust,
@@ -1086,26 +1099,31 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               note: nextSummaryNote,
               reason: `Invoice #${saleWithTs.invNo} updated (${currency} ${newDue.toLocaleString()})`,
             };
-            nextNewHistory = nextCust.history.map((t, idx) =>
-              idx === existingNewTxIdx
-                ? {
-                    ...t,
-                    id: t.id || generateEntityId('TX'),
-                    type: 'credit' as const,
-                    amount: newDue,
-                    originalInvNo: saleWithTs.invNo,
-                    entrySource: 'cart' as const,
-                    note: nextSummaryNote,
-                    updatedAt: now,
-                    adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
-                  }
-                : t
+            nextNewHistory = sortKhataHistoryNewestFirst(
+              nextCust.history.map((t, idx) =>
+                idx === existingNewTxIdx
+                  ? {
+                      ...t,
+                      id: t.id || generateEntityId('TX'),
+                      type: 'credit' as const,
+                      amount: newDue,
+                      originalInvNo: saleWithTs.invNo,
+                      entrySource: 'cart' as const,
+                      note: nextSummaryNote,
+                      createdAt: t.createdAt || t.date || now,
+                      updatedAt: now,
+                      adjustmentHistory: [adjRecord, ...(t.adjustmentHistory || [])],
+                    }
+                  : t
+              )
             );
           } else {
-            nextNewHistory = [
+            nextNewHistory = sortKhataHistoryNewestFirst([
               {
                 id: generateEntityId('TX'),
                 date: saleWithTs.date || now,
+                createdAt: now,
+                seq: getNextKhataTxSeq(nextCust.history),
                 updatedAt: now,
                 type: 'credit' as const,
                 amount: newDue,
@@ -1114,7 +1132,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 note: nextSummaryNote,
               },
               ...nextCust.history,
-            ];
+            ]);
           }
           updatedKhata[newCustIdx] = {
             ...nextCust,
@@ -1138,6 +1156,8 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
               {
                 id: generateEntityId('TX'),
                 date: saleWithTs.date || now,
+                createdAt: now,
+                seq: Date.now(),
                 updatedAt: now,
                 type: 'credit',
                 amount: newDue,
@@ -1214,10 +1234,12 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
     const now = new Date().toISOString();
     const origSale = data.sales.find(s => s.invNo === returnRecord.originalInvNo);
 
+    const invIds = new Set(data.inventory.map(item => item.id));
     const applyReturnToInventoryItem = (inv: typeof data.inventory[number]) => {
-      const matchingReturns = returnRecord.items.filter(
-        ri => ri.productId === inv.id || ri.itemId === inv.id || ri.name === inv.name
-      );
+      const matchingReturns = returnRecord.items.filter(ri => {
+        const refId = ri.productId || ri.itemId;
+        return refId === inv.id || ((!refId || !invIds.has(refId)) && ri.name === inv.name);
+      });
       if (matchingReturns.length === 0) return null;
 
       const totalRestoredQty = matchingReturns.reduce((sum, ri) => sum + (Number(ri.qty) || 0), 0);
@@ -1388,6 +1410,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
       Array.from(new Set(returnedItemsSummary.map(i => i.reason).filter(Boolean))).join(', ') ||
       returnWithTs.reason;
 
+    const khataReturnTxSeq = matchedKhataCust ? getNextKhataTxSeq(matchedKhataCust.history) : Date.now();
     let updatedKhataToSync: KhataCustomer | undefined;
     if (matchedKhataCust && khataDeductAmount > 0) {
       updatedKhataToSync = {
@@ -1395,10 +1418,12 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
         balance: Math.max(0, matchedKhataCust.balance - khataDeductAmount),
         lastUpdated: now,
         updatedAt: now,
-        history: [
+        history: sortKhataHistoryNewestFirst([
           {
             id: khataReturnTxId,
             date: now,
+            createdAt: now,
+            seq: khataReturnTxSeq,
             type: 'debit' as const,
             amount: khataDeductAmount,
             paymentMethod: returnWithTs.refundPaymentMethod,
@@ -1410,7 +1435,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
             note: `Sales Return #${returnWithTs.returnNo} for Inv #${returnWithTs.originalInvNo} • ${productReasonSummary}`,
           },
           ...matchedKhataCust.history,
-        ],
+        ]),
       };
     }
 
@@ -1445,10 +1470,12 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                 balance: Math.max(0, c.balance - khataDeductAmount),
                 lastUpdated: now,
                 updatedAt: now,
-                history: [
+                history: sortKhataHistoryNewestFirst([
                   {
                     id: khataReturnTxId,
                     date: now,
+                    createdAt: now,
+                    seq: getNextKhataTxSeq(c.history),
                     type: 'debit' as const,
                     amount: khataDeductAmount,
                     paymentMethod: returnWithTs.refundPaymentMethod,
@@ -1460,7 +1487,7 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
                     note: `Sales Return #${returnWithTs.returnNo} for Inv #${returnWithTs.originalInvNo} • ${productReasonSummary}`,
                   },
                   ...c.history,
-                ],
+                ]),
               };
             }
             return c;

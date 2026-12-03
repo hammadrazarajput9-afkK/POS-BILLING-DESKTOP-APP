@@ -90,10 +90,15 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
   const currency = data.settings.currency || 'Rs.';
   const onlineAccounts = useMemo(() => data.onlineAccounts || [], [data.onlineAccounts]);
 
-  const [activeDate, setActiveDate] = useState(() => new Date().toISOString().substring(0, 10));
+  const getLocalYmd = (d: Date = new Date()) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  const [activeDate, setActiveDate] = useState(() => getLocalYmd());
   const [activeSubTab, setActiveSubTab] = useState<'tally' | 'accounts' | 'history'>('tally');
   const [hideTotals, setHideTotals] = useState(false);
   const [isUnlockedForEdit, setIsUnlockedForEdit] = useState<boolean>(false);
+  const [confirmUnlockOpen, setConfirmUnlockOpen] = useState(false);
+  const [confirmZeroClosingOpen, setConfirmZeroClosingOpen] = useState(false);
 
   // Physical cash notes & coins state
   const [denominations, setDenominations] = useState<Record<string, number>>({
@@ -205,38 +210,43 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
     setClosingNotes('');
   };
 
-  // Start with empty boxes on date switch / initial load so next closing always begins clean
+  // Start with empty boxes only on date switch / initial load so adding digital accounts doesn't wipe typed cash
   useEffect(() => {
     setIsUnlockedForEdit(false);
     resetEntryBoxes();
-  }, [activeDate, onlineAccounts.length]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDate]);
+
+  const executeUnlockExistingClosing = () => {
+    if (!existingClosingForActiveDate) return;
+    setDenominations({
+      '5000': 0,
+      '1000': 0,
+      '500': 0,
+      '100': 0,
+      '50': 0,
+      '20': 0,
+      '10': 0,
+      ...(existingClosingForActiveDate.denominations || {}),
+    });
+    setCoins(existingClosingForActiveDate.coins ? existingClosingForActiveDate.coins : '');
+
+    const savedOnlineMap: Record<string, number | ''> = {};
+    onlineAccounts.forEach(acc => {
+      const found = existingClosingForActiveDate.onlineBalances?.find(b => b.accountId === acc.id);
+      savedOnlineMap[acc.id] = found ? found.balance : '';
+    });
+    setOnlineBalancesInput(savedOnlineMap);
+    setClosedBy(existingClosingForActiveDate.closedBy || 'Counter Cashier');
+    setClosingNotes(existingClosingForActiveDate.notes || '');
+    setIsUnlockedForEdit(true);
+    setConfirmUnlockOpen(false);
+    showToast(`Closing for ${activeDate} unlocked for editing`, 'info');
+  };
 
   const handleUnlockExistingClosing = () => {
     if (!existingClosingForActiveDate) return;
-    if (window.confirm(`Re-open closing for ${activeDate}? This will load saved counts for editing.`)) {
-      setDenominations({
-        '5000': 0,
-        '1000': 0,
-        '500': 0,
-        '100': 0,
-        '50': 0,
-        '20': 0,
-        '10': 0,
-        ...(existingClosingForActiveDate.denominations || {}),
-      });
-      setCoins(existingClosingForActiveDate.coins ? existingClosingForActiveDate.coins : '');
-
-      const savedOnlineMap: Record<string, number | ''> = {};
-      onlineAccounts.forEach(acc => {
-        const found = existingClosingForActiveDate.onlineBalances?.find(b => b.accountId === acc.id);
-        savedOnlineMap[acc.id] = found ? found.balance : '';
-      });
-      setOnlineBalancesInput(savedOnlineMap);
-      setClosedBy(existingClosingForActiveDate.closedBy || 'Counter Cashier');
-      setClosingNotes(existingClosingForActiveDate.notes || '');
-      setIsUnlockedForEdit(true);
-      showToast(`Closing for ${activeDate} unlocked for editing`, 'info');
-    }
+    setConfirmUnlockOpen(true);
   };
 
   // Ensure newly added digital accounts appear cleanly in input map
@@ -329,14 +339,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
     setIsAccountModalOpen(false);
   };
 
-  const handleFinalizeClosing = () => {
-    if (totalPhysicalCash === 0 && totalOnlineCounted === 0) {
-      const confirmZero = window.confirm(
-        'Both Physical Cash and Digital Accounts total 0. Are you sure you want to save this closing?'
-      );
-      if (!confirmZero) return;
-    }
-
+  const commitFinalClosing = () => {
     const now = new Date();
     const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 
@@ -385,8 +388,17 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
     });
 
     setIsUnlockedForEdit(false);
+    setConfirmZeroClosingOpen(false);
     resetEntryBoxes();
     showToast(`Daily Closing for ${activeDate} saved! Entry boxes cleared for next closing.`, 'success');
+  };
+
+  const handleFinalizeClosing = () => {
+    if (totalPhysicalCash === 0 && totalOnlineCounted === 0) {
+      setConfirmZeroClosingOpen(true);
+      return;
+    }
+    commitFinalClosing();
   };
 
   const generateWhatsAppClosingText = (record: DailyClosingRecord): string => {
@@ -461,12 +473,21 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
     }
 
     const now = new Date();
+    const todayYmd = getLocalYmd(now);
+    const parseRecordLocalMs = (ymd: string) => {
+      const p = (ymd || '').split('-').map(Number);
+      if (p.length === 3 && !isNaN(p[0]) && !isNaN(p[1]) && !isNaN(p[2])) {
+        return new Date(p[0], p[1] - 1, p[2], 12, 0, 0, 0);
+      }
+      return new Date(ymd);
+    };
     return closings.filter(record => {
       if (historyFilter === 'all') return true;
-      if (historyFilter === 'daily') return record.date === now.toISOString().substring(0, 10);
-      if (historyFilter === 'weekly') return new Date(record.date).getTime() >= Date.now() - 7 * 86400000;
-      if (historyFilter === 'monthly') return new Date(record.date).getTime() >= Date.now() - 30 * 86400000;
-      if (historyFilter === 'yearly') return new Date(record.date).getFullYear() === now.getFullYear();
+      if (historyFilter === 'daily') return record.date === todayYmd;
+      const recDate = parseRecordLocalMs(record.date);
+      if (historyFilter === 'weekly') return recDate.getTime() >= Date.now() - 7 * 86400000;
+      if (historyFilter === 'monthly') return recDate.getTime() >= Date.now() - 30 * 86400000;
+      if (historyFilter === 'yearly') return recDate.getFullYear() === now.getFullYear();
       return true;
     });
   }, [data.dailyClosings, historyFilter, filterDate]);
@@ -1761,6 +1782,30 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
           }
         }}
         onClose={() => setClosingToDelete(null)}
+      />
+
+      {/* Re-open Finalized Closing Confirmation Modal */}
+      <ConfirmModal
+        isOpen={confirmUnlockOpen}
+        title="Re-open Closing Record"
+        message={`Re-open closing for ${activeDate}? This will load saved counts for editing.`}
+        confirmText="Re-open & Edit"
+        cancelText="Cancel"
+        isDestructive={false}
+        onConfirm={executeUnlockExistingClosing}
+        onClose={() => setConfirmUnlockOpen(false)}
+      />
+
+      {/* Confirm Zero Closing Save Modal */}
+      <ConfirmModal
+        isOpen={confirmZeroClosingOpen}
+        title="Save Zero Closing?"
+        message="Both Physical Cash and Digital Accounts total 0. Are you sure you want to save this closing?"
+        confirmText="Save Anyway"
+        cancelText="Cancel"
+        isDestructive={false}
+        onConfirm={commitFinalClosing}
+        onClose={() => setConfirmZeroClosingOpen(false)}
       />
     </div>
   );

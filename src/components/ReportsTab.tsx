@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useToast } from './Toast';
 import { getEffectiveSaleFigures } from '../utils/profitCalculator';
+import { getInventoryItemValuation } from '../utils/inventoryValuation';
 import { RolePermissions } from '../types';
 
 interface ReportsTabProps {
@@ -151,12 +152,14 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
     if (dateFilterMode === 'custom') {
       if (!customStartDate && !customEndDate) return true;
       if (customStartDate) {
-        const start = new Date(customStartDate);
+        const parts = customStartDate.split('-').map(Number);
+        const start = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0) : new Date(customStartDate);
         start.setHours(0, 0, 0, 0);
         if (d < start) return false;
       }
       if (customEndDate) {
-        const end = new Date(customEndDate);
+        const parts = customEndDate.split('-').map(Number);
+        const end = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2], 23, 59, 59, 999) : new Date(customEndDate);
         end.setHours(23, 59, 59, 999);
         if (d > end) return false;
       }
@@ -217,19 +220,22 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
   }, [filteredExpenses]);
 
   const netProfit = grossProfit - totalExpenses;
-  const netMarginPercent = totalSalesRevenue > 0 ? Math.round((netProfit / totalSalesRevenue) * 100) : 0;
+  const netMarginPercent = netSalesRevenue > 0 ? Math.round((netProfit / netSalesRevenue) * 100) : 0;
 
-  // 3. Stock Calculations
+  // 3. Stock Calculations (active non-archived, variant-weighted)
   const stockValuationCost = useMemo(() => {
-    return data.inventory.reduce((acc, i) => acc + i.costPrice * i.qty, 0);
+    return (data.inventory || []).reduce((acc, i) => acc + getInventoryItemValuation(i).costValue, 0);
   }, [data.inventory]);
 
   const stockValuationRetail = useMemo(() => {
-    return data.inventory.reduce((acc, i) => acc + i.salePrice * i.qty, 0);
+    return (data.inventory || []).reduce((acc, i) => acc + getInventoryItemValuation(i).retailValue, 0);
   }, [data.inventory]);
 
   const totalStockUnits = useMemo(() => {
-    return data.inventory.reduce((acc, i) => acc + i.qty, 0);
+    return (data.inventory || []).reduce(
+      (acc, i) => (i.status === 'ARCHIVED' ? acc : acc + Math.max(0, Number(i.qty) || 0)),
+      0
+    );
   }, [data.inventory]);
 
   // 4. Khata Receivables Calculations
@@ -1636,24 +1642,27 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                             </td>
                           </tr>
                         ) : (
-                          filteredReportInventory.map(item => (
-                            <tr key={item.id} className="table-row-hover">
-                              <td className="py-2 px-3 font-bold text-slate-900">{item.name}</td>
-                              <td className="py-2 px-3 text-slate-500">{item.category}</td>
-                              <td className="py-2 px-3 text-center tabular-nums font-bold">
-                                <span className={item.qty <= 1 ? 'text-rose-600 font-bold' : ''}>{item.qty}</span>
-                              </td>
-                              <td className="py-2 px-3 text-right tabular-nums">
-                                {canViewFinancials ? `${currency} ${item.costPrice.toLocaleString()}` : '••••'}
-                              </td>
-                              <td className="py-2 px-3 text-right tabular-nums font-bold">
-                                {currency} {item.salePrice.toLocaleString()}
-                              </td>
-                              <td className="py-2 px-3 text-right tabular-nums font-extrabold text-indigo-700">
-                                {canViewFinancials ? `${currency} ${(item.costPrice * item.qty).toLocaleString()}` : '••••'}
-                              </td>
-                            </tr>
-                          ))
+                          filteredReportInventory.map(item => {
+                            const val = getInventoryItemValuation(item);
+                            return (
+                              <tr key={item.id} className="table-row-hover">
+                                <td className="py-2 px-3 font-bold text-slate-900">{item.name}</td>
+                                <td className="py-2 px-3 text-slate-500">{item.category}</td>
+                                <td className="py-2 px-3 text-center tabular-nums font-bold">
+                                  <span className={item.qty <= 1 ? 'text-rose-600 font-bold' : ''}>{item.qty}</span>
+                                </td>
+                                <td className="py-2 px-3 text-right tabular-nums">
+                                  {canViewFinancials ? `${currency} ${item.costPrice.toLocaleString()}` : '••••'}
+                                </td>
+                                <td className="py-2 px-3 text-right tabular-nums font-bold">
+                                  {currency} {item.salePrice.toLocaleString()}
+                                </td>
+                                <td className="py-2 px-3 text-right tabular-nums font-extrabold text-indigo-700">
+                                  {canViewFinancials ? `${currency} ${val.costValue.toLocaleString()}` : '••••'}
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>
@@ -2100,16 +2109,18 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                     </tr>
                   ))
                 ) : activeReportModal === 'inventory' ? (
-                  data.inventory.map(i => (
-                    <tr key={i.id}>
-                      <td style={{ padding: '6px', borderBottom: '1px solid #ddd' }}>
-                        {i.name} ({i.category}) - Qty: {i.qty}
-                      </td>
-                      <td style={{ padding: '6px', borderBottom: '1px solid #ddd', textAlign: 'right', fontWeight: 'bold' }}>
-                        {currency} {(i.costPrice * i.qty).toLocaleString()}
-                      </td>
-                    </tr>
-                  ))
+                  (data.inventory || [])
+                    .filter(i => i.status !== 'ARCHIVED')
+                    .map(i => (
+                      <tr key={i.id}>
+                        <td style={{ padding: '6px', borderBottom: '1px solid #ddd' }}>
+                          {i.name} ({i.category}) - Qty: {i.qty}
+                        </td>
+                        <td style={{ padding: '6px', borderBottom: '1px solid #ddd', textAlign: 'right', fontWeight: 'bold' }}>
+                          {currency} {getInventoryItemValuation(i).costValue.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))
                 ) : activeReportModal === 'khata' ? (
                   data.khata.map(c => (
                     <tr key={c.id}>
