@@ -171,7 +171,12 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   const [selectedProductDetails, setSelectedProductDetails] = useState<InventoryItem | null>(null);
   const [variantPickerItem, setVariantPickerItem] = useState<InventoryItem | null>(null);
   const [copiedImei, setCopiedImei] = useState<string | null>(null);
-  const [duplicateScanAlert, setDuplicateScanAlert] = useState<{ title: string; detail: string } | null>(null);
+  const [duplicateScanAlert, setDuplicateScanAlert] = useState<{
+    title: string;
+    detail: string;
+    invoiceNo?: string;
+    searchedCode?: string;
+  } | null>(null);
   const [unadjustedPriceAlert, setUnadjustedPriceAlert] = useState<{
     itemName: string;
     variantLabel?: string;
@@ -185,6 +190,8 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     variantLabel?: string;
     unitPrice?: number;
   } | null>(null);
+  const [isTopCartStripHidden, setIsTopCartStripHidden] = useState<boolean>(false);
+  const [highlightedInvoiceNo, setHighlightedInvoiceNo] = useState<string | null>(null);
 
   const playAlertTone = () => {
     try {
@@ -285,9 +292,57 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   const [posSubTab, setPosSubTab] = useState<'billing' | 'history'>('billing');
   const [isSaleDatePickerOpen, setIsSaleDatePickerOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
-  const [historyRange, setHistoryRange] = useState<'today' | 'weekly' | 'monthly' | 'yearly' | 'custom'>('today');
+  const [historyRange, setHistoryRange] = useState<'today' | 'weekly' | 'monthly' | 'yearly' | 'all' | 'custom'>('today');
   const [historyStartDate, setHistoryStartDate] = useState(() => formatLocalYmd(new Date()));
   const [historyEndDate, setHistoryEndDate] = useState(() => formatLocalYmd(new Date()));
+
+  const openSoldInvoiceInHistory = (invoiceNo?: string, imeiOrCode?: string) => {
+    const cleanInv = (invoiceNo || '').trim().toLowerCase();
+    const cleanCode = (imeiOrCode || '').trim().toLowerCase();
+    const cleanCodeAlnum = cleanCode.replace(/[^0-9a-zA-Z]/g, '');
+
+    let matchedSale: SaleRecord | undefined;
+    if (cleanInv) {
+      matchedSale = (sales || []).find(s => s.invNo.trim().toLowerCase() === cleanInv);
+    }
+    if (!matchedSale && cleanCode) {
+      matchedSale = (sales || []).find(s => {
+        if (s.status === 'CANCELLED') return false;
+        if (s.invNo.trim().toLowerCase() === cleanCode) return true;
+        return (s.items || []).some(si =>
+          extractItemImeis(si).some(im => {
+            const imLow = im.trim().toLowerCase();
+            return imLow === cleanCode || (cleanCodeAlnum && imLow.replace(/[^0-9a-zA-Z]/g, '') === cleanCodeAlnum);
+          })
+        );
+      });
+    }
+    if (!matchedSale && cleanCode) {
+      const matchedRec = (imeiRecords || []).find(r => {
+        const rLow = (r.imei || '').trim().toLowerCase();
+        return rLow === cleanCode || (cleanCodeAlnum && rLow.replace(/[^0-9a-zA-Z]/g, '') === cleanCodeAlnum);
+      });
+      if (matchedRec?.invoiceNo) {
+        matchedSale = (sales || []).find(
+          s => s.invNo.trim().toLowerCase() === matchedRec.invoiceNo!.trim().toLowerCase()
+        );
+      }
+    }
+
+    const targetInvNo = matchedSale?.invNo || invoiceNo || '';
+    setDuplicateScanAlert(null);
+    setPosSubTab('history');
+    setHistoryRange('all');
+    setHistorySearch(targetInvNo || imeiOrCode || '');
+    setHighlightedInvoiceNo(targetInvNo || null);
+
+    setTimeout(() => {
+      if (targetInvNo) {
+        const el = document.getElementById(`sale-card-${targetInvNo}`);
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 150);
+  };
 
   const last7DaysOptions = useMemo(() => {
     const countsByYmd = new Map<string, number>();
@@ -320,64 +375,122 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     return list;
   }, [sales]);
 
-  // Compute filtered historical sales list
-  const filteredSales = useMemo(() => {
-    return (sales || []).filter(sale => {
-      // 1. Date Range Filter
+  const imeiByInvoiceMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const rec of imeiRecords || []) {
+      if (!rec.invoiceNo || !rec.imei) continue;
+      const key = rec.invoiceNo.trim().toLowerCase();
+      const arr = map.get(key) || [];
+      arr.push(rec.imei);
+      map.set(key, arr);
+    }
+    return map;
+  }, [imeiRecords]);
+
+  // Compute filtered historical sales list (auto-expands beyond active date range for IMEI / invoice searches)
+  const { filteredSales, historyExpandedToAllDates } = useMemo(() => {
+    const q = historySearch.trim();
+    const qLow = q.toLowerCase();
+    const qClean = qLow.replace(/^#/, '');
+    const qAlnum = qClean.replace(/[^0-9a-zA-Z]/g, '');
+
+    const matchesRange = (sale: SaleRecord): boolean => {
+      if (historyRange === 'all') return true;
       const saleDate = new Date(sale.date);
       const now = new Date();
-      
-      let inRange = false;
       if (historyRange === 'today') {
-        inRange = saleDate.toDateString() === now.toDateString();
-      } else if (historyRange === 'weekly') {
+        return saleDate.toDateString() === now.toDateString();
+      }
+      if (historyRange === 'weekly') {
         const oneWeekAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7, 0, 0, 0, 0);
-        inRange = saleDate >= oneWeekAgo;
-      } else if (historyRange === 'monthly') {
+        return saleDate >= oneWeekAgo;
+      }
+      if (historyRange === 'monthly') {
         const oneMonthAgo = new Date();
         oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
-        inRange = saleDate >= oneMonthAgo;
-      } else if (historyRange === 'yearly') {
+        return saleDate >= oneMonthAgo;
+      }
+      if (historyRange === 'yearly') {
         const oneYearAgo = new Date();
         oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
-        inRange = saleDate >= oneYearAgo;
-      } else if (historyRange === 'custom') {
-        const startParts = parseLocalYmdParts(historyStartDate);
-        const endParts = parseLocalYmdParts(historyEndDate);
-        const start = startParts
-          ? new Date(startParts[0], startParts[1] - 1, startParts[2], 0, 0, 0, 0)
-          : new Date(historyStartDate);
-        const end = endParts
-          ? new Date(endParts[0], endParts[1] - 1, endParts[2], 23, 59, 59, 999)
-          : new Date(historyEndDate);
-        if (!startParts) start.setHours(0, 0, 0, 0);
-        if (!endParts) end.setHours(23, 59, 59, 999);
-        inRange = saleDate >= start && saleDate <= end;
+        return saleDate >= oneYearAgo;
       }
+      const startParts = parseLocalYmdParts(historyStartDate);
+      const endParts = parseLocalYmdParts(historyEndDate);
+      const start = startParts
+        ? new Date(startParts[0], startParts[1] - 1, startParts[2], 0, 0, 0, 0)
+        : new Date(historyStartDate);
+      const end = endParts
+        ? new Date(endParts[0], endParts[1] - 1, endParts[2], 23, 59, 59, 999)
+        : new Date(historyEndDate);
+      if (!startParts) start.setHours(0, 0, 0, 0);
+      if (!endParts) end.setHours(23, 59, 59, 999);
+      return saleDate >= start && saleDate <= end;
+    };
 
-      if (!inRange) return false;
+    const matchesQuery = (sale: SaleRecord): { matched: boolean; exactPriority: number } => {
+      if (!q) return { matched: true, exactPriority: 0 };
 
-      // 2. Intelligent Search Filter (customer, phone, invoice, items, barcodes, IMEIs)
-      const q = historySearch.trim();
-      if (!q) return true;
-
-      const itemNamesAndSpecs = sale.items
+      const linkedRecordImeis = imeiByInvoiceMap.get(sale.invNo.trim().toLowerCase()) || [];
+      const allSaleImeis: string[] = [...linkedRecordImeis];
+      const itemNamesAndSpecs = (sale.items || [])
         .map(si => {
-          const itemImeis = si.imeis || (si.imei ? [si.imei] : []);
+          const itemImeis = extractItemImeis(si);
+          allSaleImeis.push(...itemImeis);
           const matchedInventoryItem = inventory.find(
             i => i.name.toLowerCase() === si.name.toLowerCase() || i.id === si.id
           );
-          return `${si.name} ${si.variantLabel || ''} ${itemImeis.join(' ')} ${matchedInventoryItem?.barcode || ''}`;
+          return `${si.name} ${si.variantLabel || ''} ${si.barcode || ''} ${itemImeis.join(' ')} ${matchedInventoryItem?.barcode || ''}`;
         })
         .join(' ');
 
-      return smartMatch(
+      const invLow = sale.invNo.trim().toLowerCase();
+      if (invLow === qClean || invLow.includes(qClean)) {
+        return { matched: true, exactPriority: invLow === qClean ? 3 : 2 };
+      }
+      if (
+        qAlnum.length >= 6 &&
+        allSaleImeis.some(im => {
+          const imAlnum = im.trim().toLowerCase().replace(/[^0-9a-zA-Z]/g, '');
+          return imAlnum === qAlnum || imAlnum.includes(qAlnum);
+        })
+      ) {
+        return { matched: true, exactPriority: 3 };
+      }
+
+      const smartOk = smartMatch(
         q,
         [sale.invNo, sale.custName, sale.custPhone, sale.retailerShopName],
-        [itemNamesAndSpecs, sale.notes]
+        [itemNamesAndSpecs, linkedRecordImeis.join(' '), sale.notes]
       );
+      return { matched: smartOk, exactPriority: smartOk ? 1 : 0 };
+    };
+
+    const allScored = (sales || [])
+      .map(sale => ({ sale, ...matchesQuery(sale) }))
+      .filter(entry => entry.matched);
+
+    const isCodeOrInvoiceQuery =
+      Boolean(q) && (/\d{6,}/.test(q) || /inv/i.test(q) || q.startsWith('#'));
+
+    let finalList = allScored.filter(entry => matchesRange(entry.sale));
+    let expandedToAllDates = false;
+
+    if (q && (isCodeOrInvoiceQuery || finalList.length === 0) && allScored.length > 0 && historyRange !== 'all') {
+      finalList = allScored;
+      expandedToAllDates = true;
+    }
+
+    finalList.sort((a, b) => {
+      if (b.exactPriority !== a.exactPriority) return b.exactPriority - a.exactPriority;
+      return new Date(b.sale.date).getTime() - new Date(a.sale.date).getTime();
     });
-  }, [sales, historyRange, historyStartDate, historyEndDate, historySearch, inventory]);
+
+    return {
+      filteredSales: finalList.map(entry => entry.sale),
+      historyExpandedToAllDates: expandedToAllDates,
+    };
+  }, [sales, historyRange, historyStartDate, historyEndDate, historySearch, inventory, imeiByInvoiceMap]);
 
   const [shareModalSale, setShareModalSale] = useState<SaleRecord | null>(null);
 
@@ -1164,6 +1277,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       }
     });
       const addedImei = specificImei || (itemImeis.length > 0 ? itemImeis[0] : undefined);
+      setIsTopCartStripHidden(false);
       highlightScannedProductInCatalog(item, addedImei, effectiveVariant, getItemUnitPrice({ salePrice, wholesalePrice }));
       showToast(
         specificImei
@@ -1182,6 +1296,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     variant?: MobileVariant,
     unitPrice?: number
   ) => {
+    setIsTopCartStripHidden(false);
     setLastScannedItem({
       itemId: item.id,
       variantId: variant?.id || (variant ? getVariantLabel(variant) : undefined),
@@ -1262,16 +1377,39 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       return true;
     }
 
-    const reportRejectedScan = (title: string, detail: string) => {
+    const reportRejectedScan = (
+      title: string,
+      detail: string,
+      soldAction?: { invoiceNo?: string; searchedCode?: string }
+    ) => {
       playErrorAlertFeedback();
-      setDuplicateScanAlert({ title, detail });
+      setDuplicateScanAlert({
+        title,
+        detail,
+        invoiceNo: soldAction?.invoiceNo,
+        searchedCode: soldAction?.searchedCode,
+      });
       if (duplicateAlertTimerRef.current) {
         clearTimeout(duplicateAlertTimerRef.current);
       }
-      duplicateAlertTimerRef.current = setTimeout(() => {
-        setDuplicateScanAlert(null);
-      }, 5500);
-      showToast(`⚠️ ${title} — ${detail}`, 'error');
+      const hasSoldJump = Boolean(soldAction?.invoiceNo || soldAction?.searchedCode);
+      duplicateAlertTimerRef.current = setTimeout(
+        () => {
+          setDuplicateScanAlert(null);
+        },
+        hasSoldJump ? 10_000 : 5500
+      );
+      showToast(
+        `⚠️ ${title} — ${detail}`,
+        'error',
+        hasSoldJump
+          ? {
+              actionLabel: soldAction?.invoiceNo ? `#${soldAction.invoiceNo} Dekhein` : 'Invoice Dekhein',
+              durationMs: 6500,
+              onClick: () => openSoldInvoiceInHistory(soldAction?.invoiceNo, soldAction?.searchedCode),
+            }
+          : undefined
+      );
       clearAndFocusSearch();
     };
 
@@ -1322,7 +1460,8 @@ const PosTabComponent: React.FC<PosTabProps> = ({
         if (lookup.isSold && !lookup.inActiveStock) {
           reportRejectedScan(
             'Pehle Hi Sale Ho Chuka Hai',
-            `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`
+            `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`,
+            { invoiceNo: lookup.invoiceNo, searchedCode: clean }
           );
           return true;
         }
@@ -1353,7 +1492,8 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       if (lookup.isSold && !lookup.inActiveStock) {
         reportRejectedScan(
           'Pehle Hi Sale Ho Chuka Hai',
-          `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`
+          `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`,
+          { invoiceNo: lookup.invoiceNo, searchedCode: clean }
         );
         return true;
       }
@@ -2464,27 +2604,57 @@ const PosTabComponent: React.FC<PosTabProps> = ({
             <div className="lg:col-span-7 flex flex-col lg:min-h-0 lg:sticky lg:top-0 lg:max-h-[calc(100dvh-9rem)] space-y-2.5 sm:space-y-3">
               {/* Frosted Search & Category Filter Dock */}
               <div className="ios-liquid-surface rounded-2xl p-2.5 sm:p-3 space-y-2 shrink-0 sticky top-0 z-20 lg:static">
-                {duplicateScanAlert && (
-                  <div className="bg-rose-50/95 border border-rose-300 text-rose-900 rounded-xl px-3 py-2 flex items-start justify-between gap-2 shadow-xs animate-in fade-in">
-                    <div className="flex items-start gap-2 min-w-0">
-                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                      <div className="text-xs min-w-0">
-                        <p className="font-black text-rose-800 leading-tight">{duplicateScanAlert.title}</p>
-                        <p className="text-[11px] font-semibold text-rose-700 mt-0.5 leading-snug">
-                          {duplicateScanAlert.detail}
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setDuplicateScanAlert(null)}
-                      className="p-1 text-rose-500 hover:text-rose-800 rounded-lg cursor-pointer shrink-0"
-                      title="Dismiss Alert"
+                {duplicateScanAlert && (() => {
+                  const canJumpToInvoice = Boolean(
+                    duplicateScanAlert.invoiceNo || duplicateScanAlert.searchedCode
+                  );
+                  return (
+                    <div
+                      onClick={
+                        canJumpToInvoice
+                          ? () =>
+                              openSoldInvoiceInHistory(
+                                duplicateScanAlert.invoiceNo,
+                                duplicateScanAlert.searchedCode
+                              )
+                          : undefined
+                      }
+                      className={`bg-rose-50/95 border border-rose-300 text-rose-900 rounded-xl px-3 py-2 flex items-start justify-between gap-2 shadow-xs animate-in fade-in ${
+                        canJumpToInvoice
+                          ? 'cursor-pointer hover:bg-rose-100/90 active:scale-[0.99] transition'
+                          : ''
+                      }`}
                     >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
+                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div className="text-xs min-w-0 flex-1">
+                          <p className="font-black text-rose-800 leading-tight">{duplicateScanAlert.title}</p>
+                          <p className="text-[11px] font-semibold text-rose-700 mt-0.5 leading-snug">
+                            {duplicateScanAlert.detail}
+                          </p>
+                          {canJumpToInvoice && (
+                            <span className="inline-flex items-center gap-1 mt-1.5 px-2.5 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-black shadow-2xs">
+                              {duplicateScanAlert.invoiceNo
+                                ? `Invoice #${duplicateScanAlert.invoiceNo} Dekhein →`
+                                : 'History Mein Invoice Dekhein →'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation();
+                          setDuplicateScanAlert(null);
+                        }}
+                        className="p-1 text-rose-500 hover:text-rose-800 rounded-lg cursor-pointer shrink-0"
+                        title="Dismiss Alert"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
 
                 <div className="relative flex items-center">
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -2535,76 +2705,96 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                   </div>
                 </div>
 
-                {/* Top Live Scan / Add Confirmation Strip (Instant visibility on Mobile Preview without opening Cart) */}
-                {lastScannedItem && (() => {
-                  const scannedObj = activeInventory.find(i => i.id === lastScannedItem.itemId);
-                  if (!scannedObj) return null;
-                  const matchingCartItems = cart.filter(
-                    c =>
-                      c.id === scannedObj.id &&
-                      (!lastScannedItem.variantId || (c.selectedVariantId || '') === lastScannedItem.variantId)
-                  );
-                  const addedVariantQty = matchingCartItems.reduce((sum, c) => sum + c.cartQty, 0);
-                  const totalProductQtyInCart = cart
-                    .filter(c => c.id === scannedObj.id)
-                    .reduce((sum, c) => sum + c.cartQty, 0);
-                  const displayPrice =
-                    lastScannedItem.unitPrice !== undefined
-                      ? lastScannedItem.unitPrice
-                      : getItemUnitPrice(scannedObj);
-
-                  return (
-                    <div className="bg-emerald-50/95 border border-emerald-400/80 rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 shadow-xs">
-                      <div className="flex items-start gap-2 min-w-0">
-                        <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-black text-emerald-950 text-xs truncate">
-                              {scannedObj.name}
-                            </span>
-                            {totalProductQtyInCart > 0 && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9.5px] font-black tabular-nums shrink-0">
-                                In Cart: {addedVariantQty > 0 ? addedVariantQty : totalProductQtyInCart}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1.5 flex-wrap mt-0.5 text-[10.5px] font-bold text-emerald-800">
-                            <span className="px-1.5 py-0.5 rounded bg-white/90 border border-emerald-200 text-emerald-900">
-                              {lastScannedItem.variantLabel || scannedObj.category || 'Standard'}
-                            </span>
-                            <span className="tabular-nums font-black text-emerald-700">
-                              {currency} {Number(displayPrice || 0).toLocaleString()}
-                            </span>
-                            {lastScannedItem.imei && (
-                              <span className="tabular-nums font-semibold text-emerald-700 truncate">
-                                • IMEI: {lastScannedItem.imei}
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                {/* Top Live Added / Scanned Products Strip — shows ALL added products with Name & Amount */}
+                {cart.length > 0 && !isTopCartStripHidden && (
+                  <div className="bg-emerald-50/95 border border-emerald-400/80 rounded-xl p-2 shadow-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <CheckCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span className="text-[11px] font-black text-emerald-950 truncate">
+                          Added Products ({totalCartItems})
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-black tabular-nums shrink-0">
+                          {currency} {grandTotal.toLocaleString()}
+                        </span>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        {cart.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setIsMobileCartOpen(true)}
-                            className="lg:hidden px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold cursor-pointer transition whitespace-nowrap"
-                          >
-                            Cart ({cart.reduce((s, c) => s + c.cartQty, 0)})
-                          </button>
-                        )}
                         <button
                           type="button"
-                          onClick={() => setLastScannedItem(null)}
-                          className="p-1 text-emerald-600 hover:text-emerald-900 rounded-lg cursor-pointer"
-                          title="Dismiss"
+                          onClick={() => setIsMobileCartOpen(true)}
+                          className="lg:hidden px-2 py-0.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[10px] font-extrabold cursor-pointer transition whitespace-nowrap"
+                        >
+                          Open Cart
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsTopCartStripHidden(true)}
+                          className="p-0.5 text-emerald-700 hover:text-emerald-950 rounded cursor-pointer"
+                          title="Minimize"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
-                  );
-                })()}
+
+                    <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                      {[...cart].reverse().map((c, revIdx) => {
+                        const unitPrice = getItemUnitPrice(c);
+                        const lineAmount = unitPrice * c.cartQty;
+                        const isNewest =
+                          lastScannedItem?.itemId === c.id &&
+                          (!lastScannedItem.variantId ||
+                            (c.selectedVariantId || '') === lastScannedItem.variantId);
+                        const lineImeis = extractItemImeis({
+                          imei: c.imei,
+                          selectedImeis: c.selectedImeis,
+                        });
+                        return (
+                          <div
+                            key={`${c.id}_${c.selectedVariantId || 'base'}_${revIdx}`}
+                            onClick={() => setIsMobileCartOpen(true)}
+                            className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-xs cursor-pointer transition ${
+                              isNewest
+                                ? 'bg-white border-emerald-400 shadow-2xs'
+                                : 'bg-white/80 border-emerald-200/80 hover:bg-white'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-extrabold text-slate-900 text-[11.5px] truncate">
+                                  {c.name}
+                                </span>
+                                {c.selectedVariantLabel && (
+                                  <span className="px-1.5 py-0.2 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[9.5px] font-bold shrink-0">
+                                    {c.selectedVariantLabel}
+                                  </span>
+                                )}
+                                <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 text-[9.5px] font-black tabular-nums shrink-0">
+                                  ×{c.cartQty}
+                                </span>
+                              </div>
+                              {lineImeis.length > 0 && (
+                                <p className="text-[9.5px] font-semibold text-emerald-700 tabular-nums truncate mt-0.5">
+                                  IMEI: {lineImeis.join(', ')}
+                                </p>
+                              )}
+                            </div>
+                            <div className="text-right shrink-0">
+                              <span className="font-black text-emerald-800 text-[11.5px] tabular-nums block">
+                                {currency} {lineAmount.toLocaleString()}
+                              </span>
+                              {c.cartQty > 1 && (
+                                <span className="text-[9px] text-slate-500 font-semibold tabular-nums block">
+                                  @{currency} {unitPrice.toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* Category Chips */}
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 touch-pan-x max-w-full">
@@ -2923,18 +3113,21 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                 </div>
 
                 <div className="md:col-span-6 flex items-center gap-1 overflow-x-auto no-scrollbar justify-start md:justify-end">
-                  {(['today', 'weekly', 'monthly', 'yearly', 'custom'] as const).map(range => (
+                  {(['today', 'weekly', 'monthly', 'yearly', 'all', 'custom'] as const).map(range => (
                     <button
                       key={range}
                       type="button"
-                      onClick={() => setHistoryRange(range)}
+                      onClick={() => {
+                        setHistoryRange(range);
+                        setHighlightedInvoiceNo(null);
+                      }}
                       className={`px-2.5 py-1 rounded-xl text-[10.5px] sm:text-xs font-extrabold uppercase tracking-wider transition cursor-pointer shrink-0 h-7.5 sm:h-8 inline-flex items-center ${
                         historyRange === range
                           ? 'bg-blue-600 text-white shadow-sm'
                           : 'bg-white/75 border border-slate-200/70 text-slate-600 hover:text-slate-900 hover:bg-white'
                       }`}
                     >
-                      {range}
+                      {range === 'all' ? 'All' : range}
                     </button>
                   ))}
                 </div>
@@ -2964,9 +3157,16 @@ const PosTabComponent: React.FC<PosTabProps> = ({
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
-                <p className="text-[11px] sm:text-xs text-slate-500 font-medium">
-                  Showing <strong className="text-slate-800">{filteredSales.length}</strong> invoices
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-[11px] sm:text-xs text-slate-500 font-medium">
+                    Showing <strong className="text-slate-800">{filteredSales.length}</strong> invoices
+                  </p>
+                  {historyExpandedToAllDates && (
+                    <span className="px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-bold">
+                      All Dates se match dikhaya gaya
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -3036,15 +3236,21 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                   const isCancelled = sale.status === 'CANCELLED';
                   const salePrevBal = Math.max(0, sale.previousBalance || 0);
                   const saleCombined = sale.grandTotal + salePrevBal;
+                  const isHighlighted =
+                    Boolean(highlightedInvoiceNo) &&
+                    sale.invNo.trim().toLowerCase() === highlightedInvoiceNo!.trim().toLowerCase();
                   return (
                     <div
                       key={sale.invNo}
+                      id={`sale-card-${sale.invNo}`}
                       className={`ios-liquid-tile rounded-2xl p-3 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-2.5 sm:gap-4 ${
-                        isCancelled
-                          ? '!border-red-300/80 !bg-red-50/55'
-                          : sale.invoiceType === 'credit'
-                            ? '!border-purple-200/80 hover:!border-purple-400'
-                            : 'hover:!border-blue-400'
+                        isHighlighted
+                          ? '!ring-2 !ring-blue-500 !border-blue-500 !bg-blue-50/45 shadow-md'
+                          : isCancelled
+                            ? '!border-red-300/80 !bg-red-50/55'
+                            : sale.invoiceType === 'credit'
+                              ? '!border-purple-200/80 hover:!border-purple-400'
+                              : 'hover:!border-blue-400'
                       }`}
                     >
                       <div className="space-y-1.5 min-w-0 flex-1">
@@ -3083,27 +3289,28 @@ const PosTabComponent: React.FC<PosTabProps> = ({
 
                         <div className="bg-slate-50/70 border border-slate-200/60 p-2 sm:p-2.5 rounded-xl space-y-1 max-w-2xl">
                           <div className="divide-y divide-slate-200/60">
-                            {sale.items.map((it, idx) => (
-                              <div key={idx} className="py-0.5 text-[11px] sm:text-xs flex flex-wrap items-center justify-between gap-1.5">
-                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                                  <span className="font-bold text-slate-800 truncate">{it.name}</span>
-                                  <span className="font-semibold text-slate-400 text-[10px]">x{it.qty}</span>
-                                  {(it.returnedQty || 0) > 0 && (
-                                    <span className="text-[10px] font-bold text-amber-700">
-                                      (Returned{it.returnReason ? `: ${it.returnReason}` : ''})
-                                    </span>
-                                  )}
+                            {sale.items.map((it, idx) => {
+                              const lineImeis = extractItemImeis(it);
+                              return (
+                                <div key={idx} className="py-0.5 text-[11px] sm:text-xs flex flex-wrap items-center justify-between gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                    <span className="font-bold text-slate-800 truncate">{it.name}</span>
+                                    <span className="font-semibold text-slate-400 text-[10px]">x{it.qty}</span>
+                                    {(it.returnedQty || 0) > 0 && (
+                                      <span className="text-[10px] font-bold text-amber-700">
+                                        (Returned{it.returnReason ? `: ${it.returnReason}` : ''})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1 text-[10px] tabular-nums text-slate-500">
+                                    {it.barcode && <span>#{it.barcode}</span>}
+                                    {lineImeis.length > 0 && (
+                                      <span className="text-blue-700 font-semibold">{lineImeis.join(', ')}</span>
+                                    )}
+                                  </div>
                                 </div>
-                                <div className="flex flex-wrap items-center gap-1 text-[10px] tabular-nums text-slate-500">
-                                  {it.barcode && <span>#{it.barcode}</span>}
-                                  {it.imeis && it.imeis.length > 0 ? (
-                                    <span className="text-blue-700 font-semibold">{it.imeis.join(', ')}</span>
-                                  ) : it.imei ? (
-                                    <span className="text-blue-700 font-semibold">{it.imei}</span>
-                                  ) : null}
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
 
@@ -4029,6 +4236,10 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                 valid: false,
                 errorTitle: 'Pehle Hi Sale Ho Chuka Hai',
                 errorMessage: `Yeh IMEI (${clean}) pehle hi sale ho chuka hai${lookup.invoiceNo ? ` (#${lookup.invoiceNo})` : ''}!`,
+                actionLabel: lookup.invoiceNo
+                  ? `Bill #${lookup.invoiceNo} Dekhein →`
+                  : 'Sold Invoice Dekhein →',
+                onAction: () => openSoldInvoiceInHistory(lookup.invoiceNo, clean),
               };
             }
             if (!lookup.inActiveStock) {
@@ -4073,6 +4284,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
               showToast(`Product Scanned: ${code}`, 'info');
             }
           } else {
+            setHistoryRange('all');
             setHistorySearch(code);
             showToast(`Invoice Code Scanned: ${code}`, 'success');
           }

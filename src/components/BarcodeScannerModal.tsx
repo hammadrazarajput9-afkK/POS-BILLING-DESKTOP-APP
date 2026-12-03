@@ -26,6 +26,8 @@ export type BarcodeScanValidationResult =
       valid: boolean;
       errorTitle?: string;
       errorMessage?: string;
+      actionLabel?: string;
+      onAction?: () => void;
     };
 
 interface BarcodeScannerModalProps {
@@ -97,7 +99,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const [scannedHistory, setScannedHistory] = useState<string[]>([]);
   const [detectedFlash, setDetectedFlash] = useState<string | null>(null);
   const [lockingCode, setLockingCode] = useState<string | null>(null);
-  const [scanError, setScanError] = useState<{ title?: string; message: string } | null>(null);
+  const [scanError, setScanError] = useState<{
+    title?: string;
+    message: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
   const [focusTapPos, setFocusTapPos] = useState<{ x: number; y: number } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -196,13 +203,15 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         typeof res === 'object' && res.errorMessage
           ? res.errorMessage
           : `Yeh IMEI / Code (${candidate}) hamare software record mein nahi hai!`;
-      setScanError({ title: titleText, message: msgText });
+      const actionLabel = typeof res === 'object' ? res.actionLabel : undefined;
+      const onAction = typeof res === 'object' ? res.onAction : undefined;
+      setScanError({ title: titleText, message: msgText, actionLabel, onAction });
       if (scanErrorTimerRef.current !== null) {
         window.clearTimeout(scanErrorTimerRef.current);
       }
       scanErrorTimerRef.current = window.setTimeout(() => {
         if (isMountedRef.current) setScanError(null);
-      }, 3600);
+      }, onAction ? 6500 : 3600);
       return false;
     },
     [validateCode]
@@ -924,21 +933,43 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           )}
           {/* Rejected / Not-Found Validation Banner */}
           {scanError && (
-            <div className="absolute top-2.5 left-2.5 right-2.5 z-20 bg-rose-600/95 border border-rose-300/60 text-white rounded-xl px-3 py-2 shadow-xl flex items-start justify-between gap-2 backdrop-blur-sm">
-              <div className="flex items-start gap-2 min-w-0">
+            <div
+              onClick={
+                scanError.onAction
+                  ? () => {
+                      const fn = scanError.onAction;
+                      setScanError(null);
+                      onClose();
+                      fn?.();
+                    }
+                  : undefined
+              }
+              className={`absolute top-2.5 left-2.5 right-2.5 z-20 bg-rose-600/95 border border-rose-300/60 text-white rounded-xl px-3 py-2 shadow-xl flex items-start justify-between gap-2 backdrop-blur-sm ${
+                scanError.onAction ? 'cursor-pointer hover:bg-rose-600' : ''
+              }`}
+            >
+              <div className="flex items-start gap-2 min-w-0 flex-1">
                 <AlertCircle className="w-4 h-4 text-white shrink-0 mt-0.5" />
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   {scanError.title && (
                     <p className="text-[11px] font-black leading-tight">{scanError.title}</p>
                   )}
                   <p className="text-[10.5px] font-semibold text-rose-50 leading-snug break-all">
                     {scanError.message}
                   </p>
+                  {scanError.onAction && (
+                    <span className="inline-flex items-center gap-1 mt-1.5 px-2.5 py-0.5 rounded-lg bg-white text-rose-700 text-[10px] font-black shadow-xs">
+                      {scanError.actionLabel || 'Invoice Dekhein →'}
+                    </span>
+                  )}
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setScanError(null)}
+                onClick={e => {
+                  e.stopPropagation();
+                  setScanError(null);
+                }}
                 className="p-0.5 text-rose-100 hover:text-white rounded cursor-pointer shrink-0"
               >
                 <X className="w-3.5 h-3.5" />

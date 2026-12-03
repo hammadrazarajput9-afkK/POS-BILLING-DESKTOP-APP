@@ -168,12 +168,20 @@ export function distributeImeiInput({
 export function extractItemImeis(item: {
   imei?: string;
   imeis?: string[];
+  selectedImeis?: string[];
   variants?: { imeis?: string[] }[];
 }): string[] {
   const result = new Set<string>();
 
   if (Array.isArray(item.imeis)) {
     for (const im of item.imeis) {
+      const clean = (im || '').toString().trim();
+      if (clean) result.add(clean);
+    }
+  }
+
+  if (Array.isArray(item.selectedImeis)) {
+    for (const im of item.selectedImeis) {
       const clean = (im || '').toString().trim();
       if (clean) result.add(clean);
     }
@@ -1241,17 +1249,34 @@ export function lookupCodeInSoftwareRecords({
     return Boolean(cleanAlnum && cAlnum && cAlnum === cleanAlnum);
   };
 
+  const activeSoldMap = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+  const soldEntry = activeSoldMap.get(clean) || (cleanAlnum ? activeSoldMap.get(cleanAlnum) : undefined);
+
   // 1. Active & Archived inventory (IMEIs or barcode)
+  let inactiveInventoryMatch: SoftwareCodeLookupResult | null = null;
   for (const item of inventory) {
     const itemImeis = extractItemImeis(item);
     if (itemImeis.some(im => matchesToken(im))) {
-      return {
-        exists: true,
-        inActiveStock: item.status !== 'ARCHIVED' && (Number(item.qty) || 0) > 0,
-        isSold: false,
-        matchSource: 'inventory',
-        matchedName: item.name,
-      };
+      const inStock = item.status !== 'ARCHIVED' && (Number(item.qty) || 0) > 0;
+      if (inStock) {
+        return {
+          exists: true,
+          inActiveStock: true,
+          isSold: false,
+          matchSource: 'inventory',
+          matchedName: item.name,
+        };
+      }
+      if (!inactiveInventoryMatch) {
+        inactiveInventoryMatch = {
+          exists: true,
+          inActiveStock: false,
+          isSold: Boolean(soldEntry),
+          matchSource: 'inventory',
+          matchedName: item.name,
+          invoiceNo: soldEntry?.invoiceNo,
+        };
+      }
     }
     if (matchesToken(item.barcode)) {
       return {
@@ -1264,16 +1289,14 @@ export function lookupCodeInSoftwareRecords({
     }
   }
 
-  // 2. Active sales & sold IMEI map
-  const activeSoldMap = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
-  const soldEntry = activeSoldMap.get(clean) || (cleanAlnum ? activeSoldMap.get(cleanAlnum) : undefined);
-
+  // 2. Active sales & sold IMEI map (prefer non-cancelled active sale matching sold IMEI)
   for (const sale of sales) {
+    if (sale.status === 'CANCELLED') continue;
     if (matchesToken(sale.invNo) || matchesToken(`#${sale.invNo}`)) {
       return {
         exists: true,
         inActiveStock: false,
-        isSold: sale.status !== 'CANCELLED',
+        isSold: true,
         matchSource: 'sales',
         matchedName: sale.custName,
         invoiceNo: sale.invNo,
@@ -1284,10 +1307,10 @@ export function lookupCodeInSoftwareRecords({
         return {
           exists: true,
           inActiveStock: false,
-          isSold: Boolean(soldEntry),
+          isSold: Boolean(soldEntry) || true,
           matchSource: 'sales',
           matchedName: si.name,
-          invoiceNo: sale.invNo,
+          invoiceNo: soldEntry?.invoiceNo || sale.invNo,
         };
       }
     }
@@ -1304,6 +1327,37 @@ export function lookupCodeInSoftwareRecords({
         matchedName: rec.productName,
         invoiceNo: soldEntry?.invoiceNo || rec.invoiceNo,
       };
+    }
+  }
+
+  if (inactiveInventoryMatch) {
+    return inactiveInventoryMatch;
+  }
+
+  // Fallback: check cancelled sales only if no active stock/sale/imeiRecord matched
+  for (const sale of sales) {
+    if (sale.status !== 'CANCELLED') continue;
+    if (matchesToken(sale.invNo) || matchesToken(`#${sale.invNo}`)) {
+      return {
+        exists: true,
+        inActiveStock: false,
+        isSold: false,
+        matchSource: 'sales',
+        matchedName: sale.custName,
+        invoiceNo: sale.invNo,
+      };
+    }
+    for (const si of sale.items || []) {
+      if (extractItemImeis(si).some(im => matchesToken(im)) || matchesToken(si.barcode)) {
+        return {
+          exists: true,
+          inActiveStock: false,
+          isSold: Boolean(soldEntry),
+          matchSource: 'sales',
+          matchedName: si.name,
+          invoiceNo: soldEntry?.invoiceNo || sale.invNo,
+        };
+      }
     }
   }
 
@@ -1326,6 +1380,7 @@ export function lookupCodeInSoftwareRecords({
           isSold: Boolean(soldEntry),
           matchSource: 'purchases',
           matchedName: pi.name,
+          invoiceNo: soldEntry?.invoiceNo,
         };
       }
     }
