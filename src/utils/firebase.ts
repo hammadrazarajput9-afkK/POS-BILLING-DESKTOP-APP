@@ -2,6 +2,7 @@ import { initializeApp, getApps, getApp, FirebaseApp, setLogLevel, onLog } from 
 import {
   initializeFirestore,
   memoryLocalCache,
+  terminate,
   Firestore,
   doc,
   getDocFromServer,
@@ -21,14 +22,13 @@ export { firebaseConfig };
 // Initialize Firebase App instance singleton
 export const app: FirebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Initialize Cloud Firestore with memory cache + forced long polling:
-// Our app persists 100% of store data & pending write queues in FMZ_POS_LOCAL_DATABASE (IndexedDB),
-// so memoryLocalCache eliminates stale SDK write-queue deadlocks & 130+ MB duplicate browser storage.
-export const db: Firestore = initializeFirestore(
+// Initialize Cloud Firestore with memory cache + auto-detect long polling:
+// Auto-detect avoids forced long-polling watch-stream targetId mismatches (ca9/b815) while keeping proxy fallback.
+export let db: Firestore = initializeFirestore(
   app,
   {
     localCache: memoryLocalCache(),
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
   },
   (firebaseConfig as any).firestoreDatabaseId
 );
@@ -60,7 +60,27 @@ async function clearLegacyFirestoreIndexedDB(): Promise<void> {
 clearLegacyFirestoreIndexedDB().catch(() => {});
 
 // Initialize Firebase Auth instance
-export const auth: Auth = getAuth(app);
+export let auth: Auth = getAuth(app);
+
+const firestoreResetListeners: Array<() => void> = [];
+
+export function subscribeFirestoreReset(listener: () => void): () => void {
+  firestoreResetListeners.push(listener);
+  return () => {
+    const idx = firestoreResetListeners.indexOf(listener);
+    if (idx >= 0) firestoreResetListeners.splice(idx, 1);
+  };
+}
+
+export function isFirestoreInternalAssertionError(error: unknown): boolean {
+  if (!error) return false;
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    msg.includes('INTERNAL ASSERTION FAILED') ||
+    msg.includes('Unexpected state (ID: ca9)') ||
+    msg.includes('Unexpected state (ID: b815)')
+  );
+}
 
 // Skill Error Handler Definition
 export enum OperationType {
@@ -423,6 +443,70 @@ export function subscribeQuotaState(listener: (isExceeded: boolean) => void): ()
 }
 
 let anonAuthPromise: Promise<User | null> | null = null;
+let firestoreRecoveryPromise: Promise<boolean> | null = null;
+let lastFirestoreRecoveryAt = 0;
+let recoveryAppCounter = 0;
+
+/**
+ * Rebuilds a clean Firestore + Auth client singleton when Firebase SDK hits a fatal
+ * internal watch-state assertion (ID: ca9 / b815), without reloading the page or reading historical docs.
+ */
+export async function recoverCorruptedFirestoreInstance(): Promise<boolean> {
+  if (firestoreRecoveryPromise) {
+    return firestoreRecoveryPromise;
+  }
+  const now = Date.now();
+  if (now - lastFirestoreRecoveryAt < 8000) {
+    return false;
+  }
+  lastFirestoreRecoveryAt = now;
+
+  firestoreRecoveryPromise = (async () => {
+    try {
+      const oldDb = db;
+      await Promise.race([
+        terminate(oldDb).catch(() => {}),
+        new Promise<void>(resolve => setTimeout(resolve, 1500)),
+      ]);
+
+      recoveryAppCounter += 1;
+      const recoveryAppName = `fmz-recovery-${Date.now()}-${recoveryAppCounter}`;
+      const recoveryApp = initializeApp(firebaseConfig, recoveryAppName);
+      const nextDb = initializeFirestore(
+        recoveryApp,
+        {
+          localCache: memoryLocalCache(),
+          experimentalAutoDetectLongPolling: true,
+        },
+        (firebaseConfig as any).firestoreDatabaseId
+      );
+      const nextAuth = getAuth(recoveryApp);
+
+      db = nextDb;
+      auth = nextAuth;
+      anonAuthPromise = null;
+
+      await ensureAnonymousAuth();
+      enableNetwork(db).catch(() => {});
+      setLastCloudError(null);
+      firestoreResetListeners.forEach(l => {
+        try {
+          l();
+        } catch {
+          // ignore listener reset errors
+        }
+      });
+      return true;
+    } catch (err) {
+      console.warn('Firestore recovery warning:', err);
+      return false;
+    } finally {
+      firestoreRecoveryPromise = null;
+    }
+  })();
+
+  return firestoreRecoveryPromise;
+}
 
 /**
  * Ensures Firebase Anonymous Authentication is signed in silently at app start
@@ -548,6 +632,8 @@ onLog(
       console.error(`[${now}]  ${log.type}:`, ...log.args);
       if (isQuotaError(log.message)) {
         setQuotaExceededFlag(true, log.message);
+      } else if (isFirestoreInternalAssertionError(log.message)) {
+        recoverCorruptedFirestoreInstance().catch(() => {});
       }
     }
   },

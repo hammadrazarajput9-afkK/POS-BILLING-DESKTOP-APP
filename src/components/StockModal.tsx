@@ -482,13 +482,14 @@ export const StockModal: React.FC<StockModalProps> = ({
                 ...v,
                 note: v.note || '',
                 condition: v.condition || editItem.condition || '',
-                costPrice: v.autoCostPrice ? '' : v.costPrice,
-                wholesalePrice: v.autoWholesalePrice
-                  ? ''
-                  : v.wholesalePrice !== undefined
-                  ? v.wholesalePrice
-                  : '',
-                salePrice: v.autoSalePrice ? '' : v.salePrice,
+                costPrice: v.autoCostPrice && !(Number(v.costPrice) > 0) ? '' : v.costPrice,
+                wholesalePrice:
+                  v.autoWholesalePrice && !(Number(v.wholesalePrice) > 0)
+                    ? ''
+                    : v.wholesalePrice !== undefined
+                    ? v.wholesalePrice
+                    : '',
+                salePrice: v.autoSalePrice && !(Number(v.salePrice) > 0) ? '' : v.salePrice,
                 imeis: targetVQty === 0 ? [] : paddedVImeis.slice(0, Math.max(targetVQty, unsoldVImeis.length)),
               };
             })
@@ -571,9 +572,9 @@ export const StockModal: React.FC<StockModalProps> = ({
               ...v,
               note: v.note || '',
               condition: v.condition || '',
-              costPrice: v.autoCostPrice ? '' : v.costPrice,
-              wholesalePrice: v.autoWholesalePrice ? '' : v.wholesalePrice,
-              salePrice: v.autoSalePrice ? '' : v.salePrice,
+              costPrice: v.autoCostPrice && !(Number(v.costPrice) > 0) ? '' : v.costPrice,
+              wholesalePrice: v.autoWholesalePrice && !(Number(v.wholesalePrice) > 0) ? '' : v.wholesalePrice,
+              salePrice: v.autoSalePrice && !(Number(v.salePrice) > 0) ? '' : v.salePrice,
               imeis: [...(v.imeis || [''])],
             }))
           );

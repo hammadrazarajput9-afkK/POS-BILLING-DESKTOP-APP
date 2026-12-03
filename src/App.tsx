@@ -609,12 +609,14 @@ function AppContent() {
           if (
             recon.recoveredUnits > 0 ||
             recon.activatedCount > 0 ||
-            recon.cleanedSoldUnits > 0
+            recon.cleanedSoldUnits > 0 ||
+            recon.healedPriceCount > 0
           ) {
             const parts: string[] = [];
             if (recon.recoveredUnits > 0) parts.push(`${recon.recoveredUnits} unit(s) synced`);
             if (recon.activatedCount > 0) parts.push(`${recon.activatedCount} archived product(s) restored`);
             if (recon.cleanedSoldUnits > 0) parts.push(`${recon.cleanedSoldUnits} sold item(s) removed from inventory`);
+            if (recon.healedPriceCount > 0) parts.push(`${recon.healedPriceCount} price(s) synced`);
             showToast(`Inventory sync: ${parts.join(', ')}!`, 'success');
           }
         }
@@ -1554,18 +1556,20 @@ function AppContent() {
         recoveredPurchasesCount > 0 ||
         recon.recoveredUnits > 0 ||
         recon.activatedCount > 0 ||
-        recon.cleanedSoldUnits > 0
+        recon.cleanedSoldUnits > 0 ||
+        recon.healedPriceCount > 0
       ) {
         const parts: string[] = [];
         if (recoveredPurchasesCount > 0) parts.push(`${recoveredPurchasesCount} bill(s)`);
         if (recon.recoveredUnits > 0) parts.push(`${recon.recoveredUnits} stock unit(s) synced to Inventory`);
         if (recon.activatedCount > 0) parts.push(`${recon.activatedCount} archived product(s) restored`);
         if (recon.cleanedSoldUnits > 0) parts.push(`${recon.cleanedSoldUnits} sold item(s) cleaned from Inventory`);
+        if (recon.healedPriceCount > 0) parts.push(`${recon.healedPriceCount} price(s) synced`);
         showToast(`Recovered & synced: ${parts.join(', ')}!`, 'success');
       } else {
         showToast('Deep scan complete — all available Stock Inward records are already loaded.', 'info');
       }
-      return recoveredPurchasesCount + recon.recoveredUnits + recon.activatedCount + recon.cleanedSoldUnits;
+      return recoveredPurchasesCount + recon.recoveredUnits + recon.activatedCount + recon.cleanedSoldUnits + recon.healedPriceCount;
     } catch (err) {
       console.warn('Recovery scan warning:', err);
       showToast('Could not complete cloud recovery scan', 'warning');
@@ -2042,6 +2046,7 @@ function AppContent() {
     defaultCategory: string
   ): { nextList: InventoryItem[]; changedItem: InventoryItem; imeiEntry: { id: string; name: string; category?: string; imei?: string; imeis?: string[] } } => {
     const norm = (s?: string) => (s || '').trim().toLowerCase();
+    const normSpec = (s?: string) => (s || '').trim().toLowerCase().replace(/\s+/g, '');
     const splitImeis = (imeis?: string[], imei?: string) =>
       Array.from(
         new Set([
@@ -2126,13 +2131,13 @@ function AppContent() {
 
       // Automatically sync old stock's Sale & Wholesale prices to new stock's prices (for all categories EXCEPT Used Android)
       if (updatedVariants && shouldSyncOldPrices && (hasNewSale || hasNewWholesale)) {
-        const incomingRam = norm(purchaseItem.ram);
-        const incomingStorage = norm(purchaseItem.storage);
+        const incomingRam = normSpec(purchaseItem.ram);
+        const incomingStorage = normSpec(purchaseItem.storage);
         const hasIncomingMemSpec = Boolean(incomingRam || incomingStorage);
 
         updatedVariants = updatedVariants.map(v => {
-          const vRam = norm(v.ram);
-          const vSto = norm(v.storage);
+          const vRam = normSpec(v.ram);
+          const vSto = normSpec(v.storage);
           const specMatches =
             !hasIncomingMemSpec ||
             (!vRam && !vSto) ||
@@ -2152,9 +2157,9 @@ function AppContent() {
       if (updatedVariants) {
         const vIdx = updatedVariants.findIndex(v => {
           const specsMatch =
-            norm(v.ram) === norm(purchaseItem.ram) &&
-            norm(v.storage) === norm(purchaseItem.storage) &&
-            norm(v.color) === norm(purchaseItem.color);
+            normSpec(v.ram) === normSpec(purchaseItem.ram) &&
+            normSpec(v.storage) === normSpec(purchaseItem.storage) &&
+            normSpec(v.color) === normSpec(purchaseItem.color);
           if (!specsMatch) return false;
 
           const vCost = v.costPrice !== '' && v.costPrice !== undefined ? Number(v.costPrice) : existing.costPrice;
@@ -2204,16 +2209,30 @@ function AppContent() {
       }
 
       const shouldKeepExistingTopPrices = existing.qty > 0;
-      const nextTopSale = !shouldKeepExistingTopPrices
+      let nextTopSale = !shouldKeepExistingTopPrices
         ? resolvedBatchSale
-        : shouldSyncOldPrices && hasNewSale
+        : (shouldSyncOldPrices || Number(existing.salePrice || 0) <= 0) && hasNewSale
         ? pSaleInput!
         : existing.salePrice;
-      const nextTopWholesale = !shouldKeepExistingTopPrices
+      let nextTopWholesale = !shouldKeepExistingTopPrices
         ? pWholesale
-        : shouldSyncOldPrices && hasNewWholesale
+        : (shouldSyncOldPrices || Number(existing.wholesalePrice || 0) <= 0) && hasNewWholesale
         ? pWholesale!
         : existing.wholesalePrice;
+
+      if (updatedVariants && updatedVariants.length === 1) {
+        const onlyVar = updatedVariants[0];
+        if (Number(nextTopSale || 0) <= 0 && Number(onlyVar.salePrice || 0) > 0) {
+          nextTopSale = Number(onlyVar.salePrice);
+        }
+        if (
+          Number(nextTopWholesale || 0) <= 0 &&
+          onlyVar.wholesalePrice !== undefined &&
+          Number(onlyVar.wholesalePrice) > 0
+        ) {
+          nextTopWholesale = Number(onlyVar.wholesalePrice);
+        }
+      }
 
       const updatedQty = Math.max(0, Number(existing.qty) || 0) + addQty;
       const updatedItem: InventoryItem = {
@@ -2336,6 +2355,7 @@ function AppContent() {
     recoveredUnits: number;
     activatedCount: number;
     cleanedSoldUnits: number;
+    healedPriceCount: number;
     tombstonesChanged: boolean;
   } => {
     const parseMsLocal = (val?: string): number => {
@@ -2368,6 +2388,41 @@ function AppContent() {
     const purchases = sourceData.supplierPurchases || [];
 
     if (purchases.length === 0) {
+      let emptyPathHealed = 0;
+      workingInventory = workingInventory.map(inv => {
+        if (inv.status === 'ARCHIVED' || !inv.variants || inv.variants.length !== 1) return inv;
+        const v0 = inv.variants[0];
+        const topS = Number(inv.salePrice) || 0;
+        const vS = Number(v0.salePrice) || 0;
+        const topW = Number(inv.wholesalePrice) || 0;
+        const vW = Number(v0.wholesalePrice) || 0;
+        if (
+          (topS > 0 && vS <= 0) ||
+          (vS > 0 && topS <= 0) ||
+          (topW > 0 && vW <= 0) ||
+          (vW > 0 && topW <= 0)
+        ) {
+          const syncedInv: InventoryItem = {
+            ...inv,
+            salePrice: topS > 0 ? topS : vS,
+            wholesalePrice: topW > 0 ? topW : vW > 0 ? vW : inv.wholesalePrice,
+            variants: [
+              {
+                ...v0,
+                salePrice: vS > 0 ? vS : topS,
+                wholesalePrice: vW > 0 ? vW : topW > 0 ? topW : v0.wholesalePrice,
+                autoSalePrice: vS > 0 ? v0.autoSalePrice : false,
+                autoWholesalePrice: vW > 0 ? v0.autoWholesalePrice : false,
+              },
+            ],
+            updatedAt: now,
+          };
+          changedItemsMap.set(syncedInv.id, syncedInv);
+          emptyPathHealed++;
+          return syncedInv;
+        }
+        return inv;
+      });
       const changedImeis = diffChangedImeiRecords(sourceData.imeiRecords || [], nextImeiRecords);
       const changedItems = Array.from(changedItemsMap.values());
       if (changedItems.length === 0 && changedImeis.length === 0) {
@@ -2379,6 +2434,7 @@ function AppContent() {
           recoveredUnits: 0,
           activatedCount: 0,
           cleanedSoldUnits: 0,
+          healedPriceCount: 0,
           tombstonesChanged: false,
         };
       }
@@ -2395,6 +2451,7 @@ function AppContent() {
         recoveredUnits: 0,
         activatedCount: 0,
         cleanedSoldUnits,
+        healedPriceCount: emptyPathHealed,
         tombstonesChanged: false,
       };
     }
@@ -2599,6 +2656,225 @@ function AppContent() {
       writeReconciledNonImeiSet(storeId, reconciledNonImeiSet);
     }
 
+    // Pass 3: Idempotent Missing/Zero Price Healing from Active Stock Inward & Single-Variant Sync
+    // Fixes any product/variant stuck with <= 0 price when its active Stock Inward bill (or top/single variant) already has > 0 price.
+    let healedPriceCount = 0;
+    const normSpec = (s?: string) => (s || '').trim().toLowerCase().replace(/\s+/g, '');
+
+    const healInventoryPricesFromPurchase = (
+      inv: InventoryItem,
+      pSale: number,
+      pWholesale: number,
+      purchaseItem: PurchaseItem,
+      unsoldImeiLowSet: Set<string>
+    ): InventoryItem | null => {
+      if (inv.status === 'ARCHIVED') return null;
+      if ((Number(inv.qty) || 0) <= 0 && extractItemImeis(inv).length === 0) return null;
+
+      let mutated = false;
+      let nextTopSale = inv.salePrice;
+      let nextTopWholesale = inv.wholesalePrice;
+      let nextVariants = inv.variants;
+
+      const isUsed = isUsedCategory(purchaseItem.category || inv.category);
+      const pRam = normSpec(purchaseItem.ram);
+      const pStorage = normSpec(purchaseItem.storage);
+      const pColor = normSpec(purchaseItem.color);
+      const hasPColor = Boolean(pColor);
+
+      if (inv.variants && inv.variants.length > 0) {
+        const anyVarHasUnsoldImei =
+          unsoldImeiLowSet.size > 0 &&
+          inv.variants.some(v =>
+            (v.imeis || []).some(im => unsoldImeiLowSet.has(im.trim().toLowerCase()))
+          );
+        const hasExactColorMatch =
+          hasPColor &&
+          inv.variants.some(
+            v =>
+              (!pRam || !normSpec(v.ram) || normSpec(v.ram) === pRam) &&
+              (!pStorage || !normSpec(v.storage) || normSpec(v.storage) === pStorage) &&
+              normSpec(v.color) === pColor
+          );
+
+        const updatedVars = inv.variants.map(v => {
+          const vImeis = Array.isArray(v.imeis)
+            ? v.imeis.map(im => im.trim().toLowerCase()).filter(Boolean)
+            : [];
+          const imeiMatch = unsoldImeiLowSet.size > 0 && vImeis.some(im => unsoldImeiLowSet.has(im));
+
+          let specMatch = false;
+          if (!isUsed) {
+            const vRam = normSpec(v.ram);
+            const vStorage = normSpec(v.storage);
+            const vColor = normSpec(v.color);
+            const memMatches =
+              (!pRam && !pStorage) ||
+              (!vRam && !vStorage) ||
+              (vRam === pRam && vStorage === pStorage);
+            const colorMatches =
+              !hasExactColorMatch || !hasPColor || !vColor || vColor === pColor;
+            specMatch = memMatches && colorMatches;
+          }
+
+          const isMatch = anyVarHasUnsoldImei
+            ? imeiMatch
+            : isUsed
+            ? inv.variants!.length === 1
+            : specMatch;
+          if (!isMatch) return v;
+
+          const hasStockInVar = (Number(v.qty) || 0) > 0 || vImeis.length > 0;
+          if (!hasStockInVar && inv.variants!.length > 1) return v;
+
+          let varChanged = false;
+          let vSale = v.salePrice;
+          let vWholesale = v.wholesalePrice;
+          let vAutoSale = v.autoSalePrice;
+          let vAutoWs = v.autoWholesalePrice;
+
+          if (pSale > 0 && !(Number(v.salePrice) > 0)) {
+            vSale = pSale;
+            vAutoSale = false;
+            varChanged = true;
+          }
+          if (pWholesale > 0 && !(Number(v.wholesalePrice) > 0)) {
+            vWholesale = pWholesale;
+            vAutoWs = false;
+            varChanged = true;
+          }
+
+          if (!varChanged) return v;
+          mutated = true;
+          return {
+            ...v,
+            salePrice: vSale,
+            wholesalePrice: vWholesale,
+            autoSalePrice: vAutoSale,
+            autoWholesalePrice: vAutoWs,
+          };
+        });
+
+        if (mutated) {
+          nextVariants = updatedVars;
+        }
+      }
+
+      if (pSale > 0 && !(Number(inv.salePrice) > 0)) {
+        nextTopSale = pSale;
+        mutated = true;
+      }
+      if (pWholesale > 0 && !(Number(inv.wholesalePrice) > 0)) {
+        nextTopWholesale = pWholesale;
+        mutated = true;
+      }
+
+      if (!mutated) return null;
+      return {
+        ...inv,
+        salePrice: nextTopSale,
+        wholesalePrice: nextTopWholesale,
+        variants: nextVariants,
+        updatedAt: now,
+      };
+    };
+
+    const imeiToInvIdx = new Map<string, number>();
+    workingInventory.forEach((inv, idx) => {
+      if (inv.status === 'ARCHIVED') return;
+      extractItemImeis(inv).forEach(im => {
+        const low = im.toLowerCase();
+        if (!imeiToInvIdx.has(low)) imeiToInvIdx.set(low, idx);
+      });
+    });
+
+    const healedIdsInPass3 = new Set<string>();
+    for (const p of activePurchases) {
+      for (const purchaseItem of p.items || []) {
+        const pSale = Number(purchaseItem.salePrice) > 0 ? Number(purchaseItem.salePrice) : 0;
+        const pWholesale =
+          purchaseItem.wholesalePrice !== undefined && Number(purchaseItem.wholesalePrice) > 0
+            ? Number(purchaseItem.wholesalePrice)
+            : 0;
+        if (pSale <= 0 && pWholesale <= 0) continue;
+
+        const pImeis = extractItemImeis(purchaseItem);
+        const unsoldImeiLowSet = new Set(
+          pImeis.map(im => im.toLowerCase()).filter(low => !soldImeiSet.has(low))
+        );
+
+        const targetInvIndices = new Set<number>();
+        if (pImeis.length > 0) {
+          unsoldImeiLowSet.forEach(low => {
+            const idx = imeiToInvIdx.get(low);
+            if (idx !== undefined) targetInvIndices.add(idx);
+          });
+          if (targetInvIndices.size === 0 && unsoldImeiLowSet.size > 0 && !isUsedCategory(purchaseItem.category)) {
+            const mIdx = findPurchaseInventoryMatchIndex(workingInventory, purchaseItem);
+            if (mIdx >= 0) targetInvIndices.add(mIdx);
+          }
+        } else if (!isUsedCategory(purchaseItem.category)) {
+          const mIdx = findPurchaseInventoryMatchIndex(workingInventory, purchaseItem);
+          if (mIdx >= 0) targetInvIndices.add(mIdx);
+        }
+
+        targetInvIndices.forEach(invIdx => {
+          const curInv = workingInventory[invIdx];
+          if (!curInv) return;
+          const healed = healInventoryPricesFromPurchase(
+            curInv,
+            pSale,
+            pWholesale,
+            purchaseItem,
+            unsoldImeiLowSet
+          );
+          if (healed) {
+            workingInventory[invIdx] = healed;
+            changedItemsMap.set(healed.id, healed);
+            healedIdsInPass3.add(healed.id);
+          }
+        });
+      }
+    }
+
+    // Internal single-variant <-> top-level consistency sync (for manual or single-variant stock)
+    workingInventory = workingInventory.map(inv => {
+      if (inv.status === 'ARCHIVED' || !inv.variants || inv.variants.length !== 1) return inv;
+      const v0 = inv.variants[0];
+      const topS = Number(inv.salePrice) || 0;
+      const vS = Number(v0.salePrice) || 0;
+      const topW = Number(inv.wholesalePrice) || 0;
+      const vW = Number(v0.wholesalePrice) || 0;
+      if (
+        (topS > 0 && vS <= 0) ||
+        (vS > 0 && topS <= 0) ||
+        (topW > 0 && vW <= 0) ||
+        (vW > 0 && topW <= 0)
+      ) {
+        const syncedInv: InventoryItem = {
+          ...inv,
+          salePrice: topS > 0 ? topS : vS,
+          wholesalePrice: topW > 0 ? topW : vW > 0 ? vW : inv.wholesalePrice,
+          variants: [
+            {
+              ...v0,
+              salePrice: vS > 0 ? vS : topS,
+              wholesalePrice: vW > 0 ? vW : topW > 0 ? topW : v0.wholesalePrice,
+              autoSalePrice: vS > 0 ? v0.autoSalePrice : false,
+              autoWholesalePrice: vW > 0 ? v0.autoWholesalePrice : false,
+            },
+          ],
+          updatedAt: now,
+        };
+        changedItemsMap.set(syncedInv.id, syncedInv);
+        healedIdsInPass3.add(syncedInv.id);
+        return syncedInv;
+      }
+      return inv;
+    });
+
+    healedPriceCount = healedIdsInPass3.size;
+
     imeiRegGroups.forEach(group => {
       nextImeiRecords = recordImeisAvailable({
         items: group.entries,
@@ -2621,6 +2897,7 @@ function AppContent() {
         recoveredUnits: 0,
         activatedCount: 0,
         cleanedSoldUnits: 0,
+        healedPriceCount: 0,
         tombstonesChanged: false,
       };
     }
@@ -2640,6 +2917,7 @@ function AppContent() {
       recoveredUnits,
       activatedCount,
       cleanedSoldUnits,
+      healedPriceCount,
       tombstonesChanged,
     };
   };
@@ -3155,11 +3433,85 @@ function AppContent() {
         const unsoldNewImeis = pImeis.filter(im => !soldImeiSet.has(im.toLowerCase()));
 
         if (unchangedMatchedNewIndices.has(idx)) {
-          // Skip untouched inventory items completely; only pass IMEIs if billNo/partyName header changed
-          if (billHeaderChanged && unsoldNewImeis.length > 0) {
-            const existingIdx = findOldItemInventoryIdx(updatedInventory, purchaseItem);
-            if (existingIdx >= 0) {
-              const existingInv = updatedInventory[existingIdx];
+          const existingIdx = findOldItemInventoryIdx(updatedInventory, purchaseItem);
+          if (existingIdx >= 0) {
+            const existingInv = updatedInventory[existingIdx];
+            const pSale = Number(purchaseItem.salePrice) > 0 ? Number(purchaseItem.salePrice) : 0;
+            const pWs =
+              purchaseItem.wholesalePrice !== undefined && Number(purchaseItem.wholesalePrice) > 0
+                ? Number(purchaseItem.wholesalePrice)
+                : 0;
+
+            // Even on an unchanged bill row, heal Inventory if it still has <= 0 sale/wholesale price while this bill has > 0
+            if ((pSale > 0 || pWs > 0) && existingInv.status !== 'ARCHIVED') {
+              const normSp = (s?: string) => (s || '').trim().toLowerCase().replace(/\s+/g, '');
+              const pRam = normSp(purchaseItem.ram);
+              const pSto = normSp(purchaseItem.storage);
+              const pCol = normSp(purchaseItem.color);
+              const unsoldLowSet = new Set(unsoldNewImeis.map(i => i.toLowerCase()));
+              let invPriceMutated = false;
+              let nextVariants = existingInv.variants;
+
+              if (existingInv.variants && existingInv.variants.length > 0) {
+                const anyVarHasImei =
+                  unsoldLowSet.size > 0 &&
+                  existingInv.variants.some(v =>
+                    (v.imeis || []).some(im => unsoldLowSet.has(im.trim().toLowerCase()))
+                  );
+                const hasColorMatch =
+                  Boolean(pCol) &&
+                  existingInv.variants.some(
+                    v =>
+                      (!pRam || !normSp(v.ram) || normSp(v.ram) === pRam) &&
+                      (!pSto || !normSp(v.storage) || normSp(v.storage) === pSto) &&
+                      normSp(v.color) === pCol
+                  );
+                nextVariants = existingInv.variants.map(v => {
+                  const vImeiMatch =
+                    unsoldLowSet.size > 0 &&
+                    (v.imeis || []).some(im => unsoldLowSet.has(im.trim().toLowerCase()));
+                  const vSpecMatch =
+                    !isUsedCategory(purchaseItem.category || existingInv.category) &&
+                    ((!pRam && !pSto) ||
+                      (!normSp(v.ram) && !normSp(v.storage)) ||
+                      (normSp(v.ram) === pRam && normSp(v.storage) === pSto)) &&
+                    (!hasColorMatch || !pCol || !normSp(v.color) || normSp(v.color) === pCol);
+                  const matched = anyVarHasImei
+                    ? vImeiMatch
+                    : existingInv.variants!.length === 1 || vSpecMatch;
+                  if (!matched) return v;
+                  const healSale = pSale > 0 && !(Number(v.salePrice) > 0);
+                  const healWs = pWs > 0 && !(Number(v.wholesalePrice) > 0);
+                  if (!healSale && !healWs) return v;
+                  invPriceMutated = true;
+                  return {
+                    ...v,
+                    salePrice: healSale ? pSale : v.salePrice,
+                    wholesalePrice: healWs ? pWs : v.wholesalePrice,
+                    autoSalePrice: healSale ? false : v.autoSalePrice,
+                    autoWholesalePrice: healWs ? false : v.autoWholesalePrice,
+                  };
+                });
+              }
+
+              const healTopSale = pSale > 0 && !(Number(existingInv.salePrice) > 0);
+              const healTopWs = pWs > 0 && !(Number(existingInv.wholesalePrice) > 0);
+              if (invPriceMutated || healTopSale || healTopWs) {
+                const healedInv: InventoryItem = {
+                  ...existingInv,
+                  salePrice: healTopSale ? pSale : existingInv.salePrice,
+                  wholesalePrice: healTopWs ? pWs : existingInv.wholesalePrice,
+                  variants: nextVariants,
+                  updatedAt: now,
+                };
+                updatedInventory = updatedInventory.map((inv, invI) =>
+                  invI === existingIdx ? healedInv : inv
+                );
+                changedInventoryMap.set(healedInv.id, healedInv);
+              }
+            }
+
+            if (billHeaderChanged && unsoldNewImeis.length > 0) {
               itemsToRegisterImeis.push({
                 id: existingInv.id,
                 name: existingInv.name,

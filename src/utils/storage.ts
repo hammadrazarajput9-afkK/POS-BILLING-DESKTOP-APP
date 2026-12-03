@@ -30,6 +30,9 @@ import {
   handleFirestoreError,
   OperationType,
   isQuotaError,
+  isFirestoreInternalAssertionError,
+  recoverCorruptedFirestoreInstance,
+  subscribeFirestoreReset,
   setQuotaExceededFlag,
   getQuotaExceededFlag,
   ensureAnonymousAuth,
@@ -1567,16 +1570,9 @@ async function executeDocWriteOrQueue(params: {
     return;
   }
 
-  try {
+  const performDirectDocWrite = async () => {
     const user = await ensureAnonymousAuth();
-    if (!user) {
-      await enqueuePendingWrite({
-        ...safeParams,
-        lastError: getLastCloudError() || 'Firebase Auth unavailable — queued locally',
-      });
-      return;
-    }
-
+    if (!user) return false;
     const segments = safeParams.path.split('/').filter(Boolean);
     const ref = doc(db, ...(segments as [string, ...string[]]));
 
@@ -1596,10 +1592,43 @@ async function executeDocWriteOrQueue(params: {
         safeParams.merge === false ? setDoc(ref, payload) : setDoc(ref, payload, { merge: true });
       await awaitWriteWithQuotaAndTimeout(writeOp);
     }
+    return true;
+  };
+
+  try {
+    const wrote = await performDirectDocWrite();
+    if (!wrote) {
+      await enqueuePendingWrite({
+        ...safeParams,
+        lastError: getLastCloudError() || 'Firebase Auth unavailable — queued locally',
+      });
+      return;
+    }
     recordCloudWrite(1);
     setLastCloudError(null);
     notifySyncStatusListeners();
   } catch (err) {
+    if (isFirestoreInternalAssertionError(err)) {
+      const recovered = await recoverCorruptedFirestoreInstance();
+      if (recovered) {
+        try {
+          const retried = await performDirectDocWrite();
+          if (retried) {
+            recordCloudWrite(1);
+            setLastCloudError(null);
+            notifySyncStatusListeners();
+            return;
+          }
+        } catch {
+          // fall through to local queue with friendly note
+        }
+      }
+      await enqueuePendingWrite({
+        ...safeParams,
+        lastError: 'Cloud connection refreshed — queued locally for sync',
+      });
+      return;
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     if (isQuotaError(err)) {
       setQuotaExceededFlag(true, err, 'write');
@@ -1612,6 +1641,8 @@ async function executeDocWriteOrQueue(params: {
     });
   }
 }
+
+let assertionRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 export async function processPendingWritesQueue(
   options?: { manualRetry?: boolean }
@@ -1631,6 +1662,7 @@ export async function processPendingWritesQueue(
 
   let processed = 0;
   let failed = 0;
+  let assertionRecoveryTriggered = false;
 
   try {
     const rawOps = await getPendingWrites();
@@ -1663,10 +1695,15 @@ export async function processPendingWritesQueue(
     for (const op of ops) {
       const lowerErr = (op.lastError || '').toLowerCase();
       const canAutoHealSizeError = lowerErr.includes('exceeds the maximum allowed size');
+      const isRecoverableAssertionNote =
+        lowerErr.includes('internal assertion failed') ||
+        lowerErr.includes('unexpected state (id:') ||
+        lowerErr.includes('cloud connection refreshed');
       // On automatic 30s background retries, skip ops that failed 5+ times with non-transient errors until manual retry
       if (
         !isManual &&
         !canAutoHealSizeError &&
+        !isRecoverableAssertionNote &&
         (op.retryCount || 0) >= 5 &&
         op.lastError &&
         !isNeutralQueueNote(op.lastError) &&
@@ -1807,6 +1844,18 @@ export async function processPendingWritesQueue(
           setQuotaExceededFlag(true, batchErr, 'write');
           break;
         }
+        if (isFirestoreInternalAssertionError(batchErr)) {
+          await recoverCorruptedFirestoreInstance();
+          assertionRecoveryTriggered = true;
+          await updatePendingOpsBatchInIDB(
+            chunk.map(op => ({
+              ...op,
+              retryCount: op.retryCount || 0,
+              lastError: 'Cloud connection refreshed — retrying sync',
+            }))
+          );
+          break;
+        }
         // Isolate if 1 bad op broke a multi-op batch, but abort quickly if network itself is timing out
         if (chunk.length > 1) {
           const failedUpdates: PendingWriteOp[] = [];
@@ -1822,11 +1871,21 @@ export async function processPendingWritesQueue(
               consecutiveNetworkTimeouts = 0;
             } catch (singleErr) {
               failed++;
-              const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr);
               if (isQuotaError(singleErr)) {
                 setQuotaExceededFlag(true, singleErr, 'write');
                 break;
               }
+              if (isFirestoreInternalAssertionError(singleErr)) {
+                await recoverCorruptedFirestoreInstance();
+                assertionRecoveryTriggered = true;
+                failedUpdates.push({
+                  ...op,
+                  retryCount: op.retryCount || 0,
+                  lastError: 'Cloud connection refreshed — retrying sync',
+                });
+                break;
+              }
+              const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr);
               if (errMsg.toLowerCase().includes('timed out')) {
                 consecutiveNetworkTimeouts++;
               }
@@ -1841,6 +1900,7 @@ export async function processPendingWritesQueue(
           if (failedUpdates.length > 0) {
             await updatePendingOpsBatchInIDB(failedUpdates);
           }
+          if (assertionRecoveryTriggered) break;
         } else {
           failed++;
           const op = chunk[0];
@@ -2013,6 +2073,18 @@ export async function processPendingWritesQueue(
         processed++;
       } catch (err) {
         failed++;
+        if (isFirestoreInternalAssertionError(err)) {
+          await recoverCorruptedFirestoreInstance();
+          assertionRecoveryTriggered = true;
+          await updatePendingOpsBatchInIDB([
+            {
+              ...op,
+              retryCount: op.retryCount || 0,
+              lastError: 'Cloud connection refreshed — retrying sync',
+            },
+          ]);
+          break;
+        }
         const errMsg = err instanceof Error ? err.message : String(err);
         await updatePendingOpsBatchInIDB([
           {
@@ -2037,6 +2109,12 @@ export async function processPendingWritesQueue(
   } finally {
     isQueueFlushing = false;
     notifySyncStatusListeners();
+    if (assertionRecoveryTriggered && !assertionRetryTimer && !getQuotaExceededFlag()) {
+      assertionRetryTimer = setTimeout(() => {
+        assertionRetryTimer = null;
+        processPendingWritesQueue({ manualRetry: true }).catch(() => {});
+      }, 1500);
+    }
   }
 
   return { processed, failed };
@@ -2336,6 +2414,14 @@ export async function saveSaleAtomic(
     setLastCloudError(null);
     notifySyncStatusListeners();
   } catch (err) {
+    if (isFirestoreInternalAssertionError(err)) {
+      recoverCorruptedFirestoreInstance().catch(() => {});
+      await updatePendingWritesErrorByRefs(
+        preQueuedRefs,
+        'Cloud connection refreshed — queued for sync'
+      );
+      return;
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     if (isQuotaError(err)) {
       setQuotaExceededFlag(true, err, 'write');
@@ -2803,6 +2889,11 @@ export async function savePurchasesLedgerBatchToFirestore(
     }
     setLastCloudError(null);
   } catch (err) {
+    if (isFirestoreInternalAssertionError(err)) {
+      recoverCorruptedFirestoreInstance().catch(() => {});
+      await enqueuePendingWritesBatch(buildQueued('Cloud connection refreshed — queued for sync'), true);
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'write');
     else setLastCloudError(`Purchases ledger batch sync failed: ${msg}`);
@@ -2858,6 +2949,11 @@ export async function saveImeiRecordsBatchToFirestore(
     }
     setLastCloudError(null);
   } catch (err) {
+    if (isFirestoreInternalAssertionError(err)) {
+      recoverCorruptedFirestoreInstance().catch(() => {});
+      await enqueuePendingWritesBatch(buildQueued('Cloud connection refreshed — queued for sync'), true);
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'write');
     else setLastCloudError(`IMEI batch sync failed: ${msg}`);
@@ -2989,14 +3085,26 @@ export function subscribeToStoreRootConfig(
   onUpdate: (updatedRoot: Partial<AppData>) => void
 ): () => void {
   const storeId = toValidFirestoreDocId(targetStoreId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
-  const rootDocRef = doc(db, STORES_COLLECTION, storeId);
   let active = true;
   let unsub: (() => void) | null = null;
   let attachInFlight = false;
+  let resetTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const detachRoot = () => {
+    if (unsub) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+      unsub = null;
+    }
+  };
 
   const attachRootListener = () => {
     if (!active || unsub || attachInFlight || getQuotaExceededFlag()) return;
     attachInFlight = true;
+    const rootDocRef = doc(db, STORES_COLLECTION, storeId);
     ensureAnonymousAuth()
       .then((user) => {
         attachInFlight = false;
@@ -3041,16 +3149,13 @@ export function subscribeToStoreRootConfig(
             onUpdate(patch);
           },
           (err) => {
-            if (unsub) {
-              try {
-                unsub();
-              } catch {
-                // ignore
-              }
-              unsub = null;
-            }
+            detachRoot();
             if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'read');
-            else setLastCloudError(`Root config listener error: ${err.message}`);
+            else if (isFirestoreInternalAssertionError(err)) {
+              recoverCorruptedFirestoreInstance().catch(() => {});
+            } else {
+              setLastCloudError(`Root config listener error: ${err.message}`);
+            }
             console.warn(`Real-time root config subscription warning for store [${storeId}]:`, err);
           }
         );
@@ -3064,11 +3169,22 @@ export function subscribeToStoreRootConfig(
   const unsubQuota = subscribeQuotaState((exceeded) => {
     if (!exceeded) attachRootListener();
   });
+  const unsubReset = subscribeFirestoreReset(() => {
+    detachRoot();
+    if (!active) return;
+    if (resetTimer) clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => {
+      resetTimer = null;
+      attachRootListener();
+    }, 1500);
+  });
 
   return () => {
     active = false;
+    if (resetTimer) clearTimeout(resetTimer);
     unsubQuota();
-    if (unsub) unsub();
+    unsubReset();
+    detachRoot();
   };
 }
 
@@ -3103,6 +3219,19 @@ export function subscribeToStoreFullData(
 
   let subListenersAttached = false;
   let attachInFlight = false;
+  let reattachTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const detachSubListeners = () => {
+    subListenersAttached = false;
+    unsubs.slice(1).forEach(u => {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    });
+    unsubs.length = 1;
+  };
 
   const attachSubListeners = () => {
     if (!active || subListenersAttached || attachInFlight || getQuotaExceededFlag()) return;
@@ -3183,16 +3312,11 @@ export function subscribeToStoreFullData(
               },
               (err) => {
                 if (isQuotaError(err)) {
-                  subListenersAttached = false;
-                  unsubs.slice(1).forEach(u => {
-                    try {
-                      u();
-                    } catch {
-                      // ignore
-                    }
-                  });
-                  unsubs.length = 1;
+                  detachSubListeners();
                   setQuotaExceededFlag(true, err, 'read');
+                } else if (isFirestoreInternalAssertionError(err)) {
+                  detachSubListeners();
+                  recoverCorruptedFirestoreInstance().catch(() => {});
                 } else {
                   setLastCloudError(`Listener error (${subCol}): ${err.message}`);
                 }
@@ -3211,13 +3335,28 @@ export function subscribeToStoreFullData(
       });
   };
 
+  const scheduleReattachSubListeners = (delayMs = 1500) => {
+    if (!active) return;
+    if (reattachTimer) clearTimeout(reattachTimer);
+    reattachTimer = setTimeout(() => {
+      reattachTimer = null;
+      attachSubListeners();
+    }, delayMs);
+  };
+
   attachSubListeners();
   const unsubQuota = subscribeQuotaState((exceeded) => {
-    if (!exceeded) attachSubListeners();
+    if (!exceeded) scheduleReattachSubListeners(600);
+  });
+  const unsubReset = subscribeFirestoreReset(() => {
+    detachSubListeners();
+    scheduleReattachSubListeners(1500);
   });
 
   const handleOnlineReconnect = () => {
-    attachSubListeners();
+    if (!subListenersAttached) {
+      scheduleReattachSubListeners(1200);
+    }
   };
   if (typeof window !== 'undefined') {
     window.addEventListener('online', handleOnlineReconnect);
@@ -3225,7 +3364,9 @@ export function subscribeToStoreFullData(
 
   return () => {
     active = false;
+    if (reattachTimer) clearTimeout(reattachTimer);
     unsubQuota();
+    unsubReset();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', handleOnlineReconnect);
     }

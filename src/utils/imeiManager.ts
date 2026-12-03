@@ -282,16 +282,18 @@ export function getActiveSoldImeiMap({
   sales?: SaleRecord[];
   salesReturns?: SalesReturnRecord[];
 }): Map<string, { invoiceNo?: string; soldDate?: string }> {
+  const normInv = (s?: string) => (s || '').trim().replace(/^#+/, '').toLowerCase();
+
   const cancelledInvSet = new Set<string>();
   for (const sale of sales) {
     if (sale.status === 'CANCELLED' && sale.invNo) {
-      cancelledInvSet.add(sale.invNo.trim().toLowerCase());
+      cancelledInvSet.add(normInv(sale.invNo));
     }
   }
 
-  // Track returned IMEIs by specific original invoice AND latest return timestamp per IMEI
+  // Track returned IMEIs by specific original invoice AND latest unlinked return timestamp per IMEI
   const returnedInvImeiSet = new Set<string>();
-  const latestReturnTimeByImei = new Map<string, number>();
+  const latestUnlinkedReturnTimeByImei = new Map<string, number>();
 
   const parseTime = (iso?: string): number => {
     if (!iso) return 0;
@@ -299,19 +301,32 @@ export function getActiveSoldImeiMap({
     return Number.isNaN(ms) ? 0 : ms;
   };
 
+  const parseReturnTime = (returnDate?: string, updatedAt?: string): number => {
+    const rMs = parseTime(returnDate);
+    const uMs = parseTime(updatedAt);
+    if (!rMs) return uMs;
+    if (returnDate && !returnDate.includes('T') && uMs > 0) {
+      const rDay = new Date(rMs).toISOString().slice(0, 10);
+      const uDay = new Date(uMs).toISOString().slice(0, 10);
+      if (rDay === uDay) return uMs;
+    }
+    return rMs;
+  };
+
   for (const ret of salesReturns) {
-    const retTime = Math.max(parseTime(ret.returnDate), parseTime(ret.updatedAt));
-    const origInvLower = (ret.originalInvNo || '').trim().toLowerCase();
+    const retTime = parseReturnTime(ret.returnDate, ret.updatedAt);
+    const origInvLower = normInv(ret.originalInvNo);
     for (const retItem of ret.items || []) {
       const retItemImeis = extractItemImeis(retItem);
       for (const im of retItemImeis) {
         const lower = im.toLowerCase();
         if (origInvLower) {
           returnedInvImeiSet.add(`${origInvLower}:::${lower}`);
-        }
-        const prevT = latestReturnTimeByImei.get(lower) ?? -1;
-        if (retTime >= prevT) {
-          latestReturnTimeByImei.set(lower, retTime);
+        } else {
+          const prevT = latestUnlinkedReturnTimeByImei.get(lower) ?? -1;
+          if (retTime >= prevT) {
+            latestUnlinkedReturnTimeByImei.set(lower, retTime);
+          }
         }
       }
     }
@@ -320,13 +335,13 @@ export function getActiveSoldImeiMap({
   // Scan active (non-cancelled) sales and keep only the latest UN-RETURNED sale per IMEI
   const latestActiveSaleByImei = new Map<
     string,
-    { invoiceNo: string; soldDate?: string; time: number }
+    { invoiceNo: string; normInvNo: string; soldDate?: string; time: number }
   >();
 
   for (const sale of sales) {
     if (sale.status === 'CANCELLED') continue;
     const saleTime = parseTime(sale.date);
-    const invLower = (sale.invNo || '').trim().toLowerCase();
+    const invLower = normInv(sale.invNo);
 
     for (const soldItem of sale.items || []) {
       const itemRetImeis = new Set(
@@ -339,18 +354,13 @@ export function getActiveSoldImeiMap({
       const soldItemImeis = extractItemImeis(soldItem);
       for (const im of soldItemImeis) {
         const lower = im.toLowerCase();
-        const returnedForThisInv = invLower && returnedInvImeiSet.has(`${invLower}:::${lower}`);
-        const latestRetT = latestReturnTimeByImei.get(lower);
+        const returnedForThisInv = Boolean(invLower && returnedInvImeiSet.has(`${invLower}:::${lower}`));
+        const unlinkedRetT = latestUnlinkedReturnTimeByImei.get(lower);
         const returnedInline = isItemFullyReturned || itemRetImeis.has(lower);
-        const returnedLater =
-          latestRetT !== undefined &&
-          (invLower ? returnedForThisInv || latestRetT > saleTime : latestRetT >= saleTime);
+        const returnedLaterUnlinked =
+          unlinkedRetT !== undefined && (invLower ? unlinkedRetT > saleTime : unlinkedRetT >= saleTime);
 
-        if (returnedInline || returnedForThisInv || returnedLater) {
-          // If inline sale item says it was returned, also record return time if missing
-          if ((returnedInline || returnedForThisInv) && latestRetT === undefined) {
-            latestReturnTimeByImei.set(lower, parseTime(soldItem.returnedAt || sale.updatedAt || sale.date));
-          }
+        if (returnedInline || returnedForThisInv || returnedLaterUnlinked) {
           continue;
         }
 
@@ -358,6 +368,7 @@ export function getActiveSoldImeiMap({
         if (!prev || saleTime >= prev.time) {
           latestActiveSaleByImei.set(lower, {
             invoiceNo: sale.invNo,
+            normInvNo: invLower,
             soldDate: sale.date,
             time: saleTime,
           });
@@ -380,19 +391,18 @@ export function getActiveSoldImeiMap({
   for (const rec of imeiRecords) {
     const lower = (rec.imei || '').trim().toLowerCase();
     if (!lower) continue;
-    const recInvLower = (rec.invoiceNo || '').trim().toLowerCase();
+    const recInvLower = normInv(rec.invoiceNo);
     const recTime = parseTime(rec.updatedAt || rec.soldDate);
     const activeSale = latestActiveSaleByImei.get(lower);
 
     if (rec.status === 'SOLD') {
       const wasCancelled = Boolean(recInvLower && cancelledInvSet.has(recInvLower));
       const wasReturnedForInv = Boolean(recInvLower && returnedInvImeiSet.has(`${recInvLower}:::${lower}`));
-      const latestRetT = latestReturnTimeByImei.get(lower);
-      const wasReturnedAfter = latestRetT !== undefined && latestRetT >= recTime;
+      const unlinkedRetT = latestUnlinkedReturnTimeByImei.get(lower);
+      const wasReturnedUnlinked = unlinkedRetT !== undefined && unlinkedRetT >= recTime;
 
-      if (wasCancelled || wasReturnedForInv || wasReturnedAfter) {
-        // Only keep sold if a newer un-returned sale exists
-        if (activeSale && (!latestRetT || activeSale.time > latestRetT)) {
+      if (wasCancelled || wasReturnedForInv || wasReturnedUnlinked) {
+        if (activeSale && (!unlinkedRetT || activeSale.time > unlinkedRetT)) {
           soldImeis.set(lower, {
             invoiceNo: activeSale.invoiceNo,
             soldDate: activeSale.soldDate,
@@ -408,11 +418,16 @@ export function getActiveSoldImeiMap({
       }
     } else {
       // rec.status is AVAILABLE / RETURNED
-      // Note: An AVAILABLE record (e.g. from Stock Inward edit, sync, or backdated sale) must NEVER
-      // erase a verified un-returned active sale in `sales`. Only an explicit RETURNED record strictly
-      // newer than `activeSale.time` (or absence of any active sale) clears the sold flag.
+      // Active un-returned sales in `sales` remain authoritative; a RETURNED record from an older invoice
+      // (or a sync-updated timestamp) must never wipe out a newer un-returned sale.
       if (activeSale) {
-        if (rec.status === 'RETURNED' && recTime > activeSale.time) {
+        const sameInvoiceOrUnlinked = !recInvLower || recInvLower === activeSale.normInvNo;
+        const soldTimeForRec = parseTime(rec.soldDate);
+        const recReturnedSameSale =
+          rec.status === 'RETURNED' &&
+          sameInvoiceOrUnlinked &&
+          (recInvLower === activeSale.normInvNo || (soldTimeForRec > 0 && soldTimeForRec >= activeSale.time));
+        if (recReturnedSameSale) {
           soldImeis.delete(lower);
         } else {
           soldImeis.set(lower, {

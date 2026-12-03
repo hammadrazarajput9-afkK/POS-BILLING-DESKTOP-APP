@@ -1113,12 +1113,35 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   };
 
   const getVariantPricing = (item: InventoryItem, v?: MobileVariant) => {
+    const isSingleOrNoVariantList = !item.variants || item.variants.length <= 1;
     const hasExplicitCost = v && v.costPrice !== undefined && v.costPrice !== '' && Number(v.costPrice) > 0;
-    const hasExplicitSale = v && v.salePrice !== undefined && v.salePrice !== '';
-    const hasExplicitWholesale = v && v.wholesalePrice !== undefined && v.wholesalePrice !== '';
+    const hasExplicitSale =
+      v &&
+      v.salePrice !== undefined &&
+      v.salePrice !== '' &&
+      (Number(v.salePrice) > 0 || !isSingleOrNoVariantList);
+    const hasExplicitWholesale =
+      v &&
+      v.wholesalePrice !== undefined &&
+      v.wholesalePrice !== '' &&
+      (Number(v.wholesalePrice) > 0 || !isSingleOrNoVariantList);
+    const fallbackVarSale = item.variants?.find(vr => Number(vr.salePrice || 0) > 0)?.salePrice;
+    const fallbackVarWholesale = item.variants?.find(vr => Number(vr.wholesalePrice || 0) > 0)?.wholesalePrice;
     const costPrice = hasExplicitCost ? Number(v!.costPrice) : item.costPrice;
-    const salePrice = hasExplicitSale ? Number(v!.salePrice) : item.salePrice;
-    const wholesalePrice = hasExplicitWholesale ? Number(v!.wholesalePrice) : item.wholesalePrice;
+    const salePrice = hasExplicitSale
+      ? Number(v!.salePrice)
+      : Number(item.salePrice || 0) > 0 || !v
+      ? item.salePrice
+      : fallbackVarSale !== undefined && fallbackVarSale !== ''
+      ? Number(fallbackVarSale)
+      : item.salePrice;
+    const wholesalePrice = hasExplicitWholesale
+      ? Number(v!.wholesalePrice)
+      : Number(item.wholesalePrice || 0) > 0 || !v
+      ? item.wholesalePrice
+      : fallbackVarWholesale !== undefined && fallbackVarWholesale !== ''
+      ? Number(fallbackVarWholesale)
+      : item.wholesalePrice;
     return { costPrice, salePrice, wholesalePrice };
   };
 

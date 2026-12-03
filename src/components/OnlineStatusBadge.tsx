@@ -29,6 +29,8 @@ import {
 import {
   setQuotaExceededFlag,
   setLastCloudError,
+  isFirestoreInternalAssertionError,
+  recoverCorruptedFirestoreInstance,
   FIREBASE_FREE_DAILY_WRITES_LIMIT,
   FIREBASE_FREE_DAILY_READS_LIMIT,
   formatTimeUntilQuotaReset,
@@ -93,6 +95,9 @@ function formatFriendlyErrorHint(err?: string, byteSize?: number): string | unde
   }
   if (lower.includes('timed out')) {
     return 'Internet slow hone ki wajah se server reply time out hua — dobara koshish hogi.';
+  }
+  if (lower.includes('internal assertion failed') || lower.includes('unexpected state (id:')) {
+    return 'Firestore browser connection temporarily reset ho raha hai — "Retry now" dabayein, pending entries auto-sync ho jayengi.';
   }
   if (lower.includes('permission') || lower.includes('unauthenticated')) {
     return 'Cloud permission ya login session verify nahi ho saka.';
@@ -387,16 +392,23 @@ export const OnlineStatusBadge: React.FC<OnlineStatusBadgeProps> = ({
     setRetrying(true);
     try {
       const hadPendingBefore = status.pendingCount > 0;
+      const hadAssertionErr =
+        isFirestoreInternalAssertionError(status.lastError) ||
+        status.pendingOps.some(op => isFirestoreInternalAssertionError(op.lastError));
       setQuotaExceededFlag(false);
       setLastCloudError(null);
+      if (hadAssertionErr) {
+        await recoverCorruptedFirestoreInstance();
+      }
       const flushRes = await processPendingWritesQueue({ manualRetry: true });
       const snapAfter = getSyncStatusSnapshot();
-      // Only pull server data when queue flushed cleanly & quota is healthy so retries don't burn reads
+      // Only run parity check when there were no pending writes before Retry (avoids burning reads after flushing queue)
       if (
         onRefreshData &&
+        !hadPendingBefore &&
         !snapAfter.isQuotaExceeded &&
         flushRes.failed === 0 &&
-        (snapAfter.pendingCount === 0 || !hadPendingBefore)
+        snapAfter.pendingCount === 0
       ) {
         await Promise.resolve(onRefreshData());
       }
