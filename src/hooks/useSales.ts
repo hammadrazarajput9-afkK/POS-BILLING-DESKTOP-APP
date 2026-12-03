@@ -783,6 +783,28 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
       }
 
       const finalQty = Math.max(0, invItem.qty + origQty - newQty);
+      const normImeisKey = (arr?: string[]) =>
+        (arr || []).map(x => x.trim().toLowerCase()).filter(Boolean).sort().join('|');
+      const variantsChanged = Boolean(
+        invItem.variants &&
+          updatedVariants &&
+          invItem.variants.some((v, idx) => {
+            const nv = updatedVariants![idx];
+            if (!nv) return true;
+            const curVQ = v.qty === '' || v.qty === undefined ? (v.imeis || []).filter(Boolean).length : Number(v.qty) || 0;
+            const nxtVQ = nv.qty === '' || nv.qty === undefined ? (nv.imeis || []).filter(Boolean).length : Number(nv.qty) || 0;
+            return curVQ !== nxtVQ || normImeisKey(v.imeis) !== normImeisKey(nv.imeis);
+          })
+      );
+      const itemActuallyChanged =
+        finalQty !== invItem.qty ||
+        normImeisKey(currentImeis) !== normImeisKey(remainingImeis) ||
+        variantsChanged;
+
+      if (!itemActuallyChanged) {
+        return invItem;
+      }
+
       const nextItem = {
         ...invItem,
         qty: finalQty,
@@ -803,11 +825,16 @@ export function useSales({ data, setData, logActivity, showToast }: UseSalesProp
       return nextItem;
     });
 
-    // 2. Revert original invoice IMEIs back to AVAILABLE, then mark updated invoice IMEIs SOLD
+    // 2. Revert ONLY original invoice IMEIs removed from the updated invoice back to AVAILABLE, then mark updated invoice IMEIs SOLD
+    const newSaleImeiSet = new Set(
+      saleWithTs.items.flatMap(si => extractItemImeis(si)).map(im => im.toLowerCase())
+    );
     const revertedImeis = (data.imeiRecords || []).map(rec => {
+      const low = rec.imei.toLowerCase();
+      if (newSaleImeiSet.has(low)) return rec;
       const wasInOrigSale = origSale.items.some(si => {
         const soldImeis = extractItemImeis(si);
-        return soldImeis.some(im => im.toLowerCase() === rec.imei.toLowerCase());
+        return soldImeis.some(im => im.toLowerCase() === low);
       });
       if (wasInOrigSale) {
         return {

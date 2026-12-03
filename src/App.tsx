@@ -3015,6 +3015,33 @@ function AppContent() {
       }
     });
 
+    const normImeisSorted = (it: PurchaseItem) =>
+      extractItemImeis(it).map(x => x.trim().toLowerCase()).sort().join('|');
+    const arePurchaseLinesEquivalent = (a: PurchaseItem, b: PurchaseItem): boolean =>
+      normMatch(a.name) === normMatch(b.name) &&
+      normMatch(a.category) === normMatch(b.category) &&
+      (Number(a.qty) || 0) === (Number(b.qty) || 0) &&
+      (Number(a.costPrice) || 0) === (Number(b.costPrice) || 0) &&
+      (Number(a.salePrice) || 0) === (Number(b.salePrice) || 0) &&
+      (Number(a.wholesalePrice) || 0) === (Number(b.wholesalePrice) || 0) &&
+      normMatch(a.ram) === normMatch(b.ram) &&
+      normMatch(a.storage) === normMatch(b.storage) &&
+      normMatch(a.color) === normMatch(b.color) &&
+      normMatch(a.barcode) === normMatch(b.barcode) &&
+      normMatch(a.note) === normMatch(b.note) &&
+      normImeisSorted(a) === normImeisSorted(b);
+
+    const unchangedMatchedOldIndices = new Set<number>();
+    const unchangedMatchedNewIndices = new Set<number>();
+    if (autoAddToInventory) {
+      matchedOldIdxForNewIdx.forEach((oldIdx, newIdx) => {
+        if (arePurchaseLinesEquivalent(oldPurchase.items[oldIdx], updatedPurchase.items[newIdx])) {
+          unchangedMatchedOldIndices.add(oldIdx);
+          unchangedMatchedNewIndices.add(newIdx);
+        }
+      });
+    }
+
     const soldDeductionByOldIdx = new Map<number, number>();
     const matchedUsedInvIdByOldIdx = new Map<number, string>();
 
@@ -3039,8 +3066,10 @@ function AppContent() {
       return -1;
     };
 
-    // 1. Roll back ONLY unsold purchase units & IMEIs from inventory (variant-aware)
+    // 1. Roll back ONLY changed or removed unsold purchase units & IMEIs from inventory (variant-aware)
     oldPurchase.items.forEach((oldItem, oldIdx) => {
+      if (unchangedMatchedOldIndices.has(oldIdx)) return;
+
       const oldImeis = extractItemImeis(oldItem);
       const preMatchIdx = findOldItemInventoryIdx(updatedInventory, oldItem);
       if (preMatchIdx >= 0 && isUsedCategory(oldItem.category)) {
@@ -3093,24 +3122,56 @@ function AppContent() {
       }
     });
 
+    // Only remove IMEIs from imeiRecords that were actually removed from this bill
+    const allUnsoldNewImeiSet = new Set<string>();
+    updatedPurchase.items.forEach(pItem => {
+      extractItemImeis(pItem).forEach(im => {
+        const low = im.toLowerCase();
+        if (!soldImeiSet.has(low)) allUnsoldNewImeiSet.add(low);
+      });
+    });
+    const reallyRemovedImeis = unsoldOldImeisAll.filter(im => !allUnsoldNewImeiSet.has(im.toLowerCase()));
+
     const nextImeiRecords = recordImeisReversed({
       purchaseBillNo: oldPurchase.billNo,
-      reversedImeis: unsoldOldImeisAll,
+      reversedImeis: reallyRemovedImeis,
       existingImeiRecords: preRepair.imeiRecords,
       preserveSoldRecords: true,
       activeSoldImeiSet: soldImeiSet,
+      onlyRemoveReversedImeis: autoAddToInventory,
     });
 
     const itemsToRegisterImeis: { id: string; name: string; category?: string; imei?: string; imeis?: string[] }[] = [];
     const defaultCat = baseData.categories?.[0] || 'Android Mobile';
+    const billHeaderChanged =
+      (oldPurchase.billNo || '') !== (updatedPurchase.billNo || '') ||
+      (oldPurchase.partyName || '') !== (updatedPurchase.partyName || '');
 
     if (autoAddToInventory) {
       const reconciledNonImeiSet = readReconciledNonImeiSet(DEFAULT_STORE_ID);
       let nonImeiMutated = false;
       updatedPurchase.items.forEach((purchaseItem, idx) => {
-        const matchedOldIdx = matchedOldIdxForNewIdx.get(idx);
         const pImeis = extractItemImeis(purchaseItem);
         const unsoldNewImeis = pImeis.filter(im => !soldImeiSet.has(im.toLowerCase()));
+
+        if (unchangedMatchedNewIndices.has(idx)) {
+          // Skip untouched inventory items completely; only pass IMEIs if billNo/partyName header changed
+          if (billHeaderChanged && unsoldNewImeis.length > 0) {
+            const existingIdx = findOldItemInventoryIdx(updatedInventory, purchaseItem);
+            if (existingIdx >= 0) {
+              const existingInv = updatedInventory[existingIdx];
+              itemsToRegisterImeis.push({
+                id: existingInv.id,
+                name: existingInv.name,
+                category: existingInv.category,
+                imeis: unsoldNewImeis,
+              });
+            }
+          }
+          return;
+        }
+
+        const matchedOldIdx = matchedOldIdxForNewIdx.get(idx);
         const soldImeisInNewCount = pImeis.length - unsoldNewImeis.length;
         const soldFromMatchedOld = matchedOldIdx !== undefined ? soldDeductionByOldIdx.get(matchedOldIdx) || 0 : 0;
         const soldCountInLine =
@@ -3229,23 +3290,56 @@ function AppContent() {
       purchaseParty: updatedPurchase.partyName,
     });
 
-    const oldSignatures = new Set(
-      oldPurchase.items.map(it => `${oldPurchase.date}|${it.name} (${oldPurchase.partyName})|${it.qty}|${it.costPrice}`)
-    );
-    const filteredOldLedger = (baseData.purchasesLedger || []).filter(
-      entry => !oldSignatures.has(`${entry.date}|${entry.itemTitle}|${entry.qty}|${entry.costPrice}`)
-    );
-    const newLedgerEntries = updatedPurchase.items.map(item => ({
-      id: generateEntityId('PL'),
-      date: updatedPurchase.date,
-      updatedAt: now,
-      itemTitle: `${item.name} (${updatedPurchase.partyName})`,
-      qty: item.qty,
-      costPrice: item.costPrice,
-      total: item.costPrice * item.qty,
-    }));
+    // Preserve existing purchasesLedger entries (and IDs) for unchanged items; only write changed/new ledger lines
+    const baseLedger = baseData.purchasesLedger || [];
+    const consumedLedgerIds = new Set<string>();
+    const matchedLedgerByOldIdx = new Map<number, (typeof baseLedger)[number]>();
+    oldPurchase.items.forEach((oldIt, oldIdx) => {
+      const sig = `${oldPurchase.date}|${oldIt.name} (${oldPurchase.partyName})|${oldIt.qty}|${oldIt.costPrice}`;
+      const match = baseLedger.find(
+        entry =>
+          !consumedLedgerIds.has(entry.id) &&
+          `${entry.date}|${entry.itemTitle}|${entry.qty}|${entry.costPrice}` === sig
+      );
+      if (match) {
+        consumedLedgerIds.add(match.id);
+        matchedLedgerByOldIdx.set(oldIdx, match);
+      }
+    });
 
-    const syncedLedger = [...newLedgerEntries, ...filteredOldLedger];
+    const filteredOldLedger = baseLedger.filter(entry => !consumedLedgerIds.has(entry.id));
+    const changedLedgerEntries: (typeof baseLedger)[number][] = [];
+    const nextBillLedgerEntries = updatedPurchase.items.map((item, newIdx) => {
+      const title = `${item.name} (${updatedPurchase.partyName})`;
+      const total = item.costPrice * item.qty;
+      const matchedOldIdx = matchedOldIdxForNewIdx.get(newIdx);
+      const prevEntry = matchedOldIdx !== undefined ? matchedLedgerByOldIdx.get(matchedOldIdx) : undefined;
+
+      if (
+        prevEntry &&
+        prevEntry.date === updatedPurchase.date &&
+        prevEntry.itemTitle === title &&
+        Number(prevEntry.qty) === Number(item.qty) &&
+        Number(prevEntry.costPrice) === Number(item.costPrice) &&
+        Number(prevEntry.total) === Number(total)
+      ) {
+        return prevEntry;
+      }
+
+      const nextEntry = {
+        id: prevEntry?.id || generateEntityId('PL'),
+        date: updatedPurchase.date,
+        updatedAt: now,
+        itemTitle: title,
+        qty: item.qty,
+        costPrice: item.costPrice,
+        total,
+      };
+      changedLedgerEntries.push(nextEntry);
+      return nextEntry;
+    });
+
+    const syncedLedger = [...nextBillLedgerEntries, ...filteredOldLedger];
 
     setData(prev => ({
       ...prev,
@@ -3283,8 +3377,8 @@ function AppContent() {
       }, DEFAULT_STORE_ID).catch(() => {});
     }
     savePurchaseToFirestore(updatedPurchase, DEFAULT_STORE_ID).catch(() => {});
-    if (newLedgerEntries.length > 0) {
-      savePurchasesLedgerBatchToFirestore(newLedgerEntries, DEFAULT_STORE_ID).catch(() => {});
+    if (changedLedgerEntries.length > 0) {
+      savePurchasesLedgerBatchToFirestore(changedLedgerEntries, DEFAULT_STORE_ID).catch(() => {});
     }
     const changedUpdateImeis = diffChangedImeiRecords(baseData.imeiRecords || [], syncedImeis);
     if (changedUpdateImeis.length > 0) {

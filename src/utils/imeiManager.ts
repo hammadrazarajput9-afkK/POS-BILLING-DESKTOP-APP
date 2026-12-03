@@ -665,15 +665,25 @@ export function recordImeisSold({
       );
 
       if (existingIdx >= 0) {
-        updatedRecords[existingIdx] = {
-          ...updatedRecords[existingIdx],
-          status: 'SOLD',
-          invoiceNo: sale.invNo,
-          soldDate: sale.date || now,
-          customerName: sale.custName,
-          customerPhone: sale.custPhone,
-          updatedAt: now,
-        };
+        const cur = updatedRecords[existingIdx];
+        const nextSoldDate = sale.date || cur.soldDate || now;
+        const alreadyMatches =
+          cur.status === 'SOLD' &&
+          (cur.invoiceNo || '') === (sale.invNo || '') &&
+          (cur.soldDate || '') === nextSoldDate &&
+          (cur.customerName || '') === (sale.custName || '') &&
+          (cur.customerPhone || '') === (sale.custPhone || '');
+        if (!alreadyMatches) {
+          updatedRecords[existingIdx] = {
+            ...cur,
+            status: 'SOLD',
+            invoiceNo: sale.invNo,
+            soldDate: nextSoldDate,
+            customerName: sale.custName,
+            customerPhone: sale.custPhone,
+            updatedAt: now,
+          };
+        }
       } else {
         const matchedInv = inventory.find(i => i.id === soldItem.id);
         updatedRecords.push({
@@ -722,18 +732,31 @@ export function recordImeisAvailable({
       );
 
       if (existingIdx >= 0) {
-        // If it was previously returned or available, update product link
-        if (updatedRecords[existingIdx].status !== 'SOLD') {
-          updatedRecords[existingIdx] = {
-            ...updatedRecords[existingIdx],
-            productId: item.id,
-            productName: item.name,
-            category: item.category || updatedRecords[existingIdx].category,
-            status: 'AVAILABLE',
-            purchaseBillNo: purchaseBillNo || updatedRecords[existingIdx].purchaseBillNo,
-            purchaseParty: purchaseParty || updatedRecords[existingIdx].purchaseParty,
-            updatedAt: now,
-          };
+        // If it was previously returned or available, update product link ONLY when fields actually changed
+        const cur = updatedRecords[existingIdx];
+        if (cur.status !== 'SOLD') {
+          const nextCat = item.category || cur.category;
+          const nextBill = purchaseBillNo || cur.purchaseBillNo;
+          const nextParty = purchaseParty || cur.purchaseParty;
+          const alreadyMatches =
+            cur.status === 'AVAILABLE' &&
+            cur.productId === item.id &&
+            cur.productName === item.name &&
+            (cur.category || '') === (nextCat || '') &&
+            (cur.purchaseBillNo || '') === (nextBill || '') &&
+            (cur.purchaseParty || '') === (nextParty || '');
+          if (!alreadyMatches) {
+            updatedRecords[existingIdx] = {
+              ...cur,
+              productId: item.id,
+              productName: item.name,
+              category: nextCat,
+              status: 'AVAILABLE',
+              purchaseBillNo: nextBill,
+              purchaseParty: nextParty,
+              updatedAt: now,
+            };
+          }
         }
       } else {
         updatedRecords.push({
@@ -810,13 +833,20 @@ export function recordImeisReturned({
     );
 
     if (existingIdx >= 0) {
-      updatedRecords[existingIdx] = {
-        ...updatedRecords[existingIdx],
-        status: 'AVAILABLE',
-        productId,
-        productName,
-        updatedAt: now,
-      };
+      const cur = updatedRecords[existingIdx];
+      if (
+        cur.status !== 'AVAILABLE' ||
+        cur.productId !== productId ||
+        cur.productName !== productName
+      ) {
+        updatedRecords[existingIdx] = {
+          ...cur,
+          status: 'AVAILABLE',
+          productId,
+          productName,
+          updatedAt: now,
+        };
+      }
     } else {
       updatedRecords.push({
         id: 'IMEI-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
@@ -1398,12 +1428,14 @@ export function recordImeisReversed({
   existingImeiRecords = [],
   preserveSoldRecords = false,
   activeSoldImeiSet,
+  onlyRemoveReversedImeis = false,
 }: {
   purchaseBillNo: string;
   reversedImeis: string[];
   existingImeiRecords?: ImeiRecord[];
   preserveSoldRecords?: boolean;
   activeSoldImeiSet?: Set<string>;
+  onlyRemoveReversedImeis?: boolean;
 }): ImeiRecord[] {
   const cleanReversed = new Set(reversedImeis.map(i => i.toLowerCase().trim()).filter(Boolean));
   return existingImeiRecords.filter(rec => {
@@ -1414,7 +1446,7 @@ export function recordImeisReversed({
     if (cleanReversed.has(low)) {
       return false;
     }
-    if (rec.purchaseBillNo === purchaseBillNo && rec.status === 'AVAILABLE') {
+    if (!onlyRemoveReversedImeis && rec.purchaseBillNo === purchaseBillNo && rec.status === 'AVAILABLE') {
       return false;
     }
     return true;
@@ -1444,17 +1476,17 @@ export function diffChangedImeiRecords(
       continue;
     }
     if (
+      (prev.imei || '').trim().toLowerCase() !== (next.imei || '').trim().toLowerCase() ||
       prev.status !== next.status ||
-      prev.updatedAt !== next.updatedAt ||
-      prev.invoiceNo !== next.invoiceNo ||
-      prev.soldDate !== next.soldDate ||
-      prev.customerName !== next.customerName ||
-      prev.customerPhone !== next.customerPhone ||
-      prev.purchaseBillNo !== next.purchaseBillNo ||
-      prev.purchaseParty !== next.purchaseParty ||
+      (prev.invoiceNo || '') !== (next.invoiceNo || '') ||
+      (prev.soldDate || '') !== (next.soldDate || '') ||
+      (prev.customerName || '') !== (next.customerName || '') ||
+      (prev.customerPhone || '') !== (next.customerPhone || '') ||
+      (prev.purchaseBillNo || '') !== (next.purchaseBillNo || '') ||
+      (prev.purchaseParty || '') !== (next.purchaseParty || '') ||
       prev.productId !== next.productId ||
       prev.productName !== next.productName ||
-      prev.category !== next.category
+      (prev.category || '') !== (next.category || '')
     ) {
       changed.push(next);
     }
