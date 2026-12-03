@@ -78,6 +78,10 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
   const { showToast } = useToast();
 
   const [searchQuery, setSearchQuery] = useState('');
+  const scanDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+  }, []);
   const [selectedSale, setSelectedSale] = useState<SaleRecord | null>(initialSale);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
 
@@ -587,28 +591,41 @@ export const SalesReturnModal: React.FC<SalesReturnModalProps> = ({
                     value={searchQuery}
                     onChange={e => {
                       const nextVal = e.target.value;
-                      const trimmed = nextVal.trim();
-                      if (/^\d{14,17}$/.test(trimmed)) {
-                        const lookup = lookupCodeInSoftwareRecords({
-                          code: trimmed,
-                          inventory,
-                          imeiRecords,
-                          sales,
-                          salesReturns,
-                        });
-                        if (!lookup.exists) {
-                          playErrorAlertFeedback();
-                          showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
-                          setSearchQuery('');
-                          return;
-                        }
+                      if (scanDebounceRef.current) {
+                        clearTimeout(scanDebounceRef.current);
+                        scanDebounceRef.current = null;
                       }
                       setSearchQuery(nextVal);
+                      const trimmed = nextVal.trim();
+                      if (/^\d{15,17}$/.test(trimmed)) {
+                        scanDebounceRef.current = setTimeout(() => {
+                          scanDebounceRef.current = null;
+                          const lookup = lookupCodeInSoftwareRecords({
+                            code: trimmed,
+                            inventory,
+                            imeiRecords,
+                            sales,
+                            salesReturns,
+                          });
+                          if (!lookup.exists) {
+                            playErrorAlertFeedback();
+                            showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                            setSearchQuery('');
+                          }
+                        }, 160);
+                      }
                     }}
                     onKeyDown={e => {
-                      if (e.key === 'Enter' && searchQuery.trim()) {
-                        e.preventDefault();
-                        handleScanCodeInReturn(searchQuery);
+                      if (e.key === 'Enter') {
+                        if (scanDebounceRef.current) {
+                          clearTimeout(scanDebounceRef.current);
+                          scanDebounceRef.current = null;
+                        }
+                        const trimmed = e.currentTarget.value.trim();
+                        if (trimmed) {
+                          e.preventDefault();
+                          handleScanCodeInReturn(trimmed);
+                        }
                       }
                     }}
                     placeholder="Search or scan Invoice #, IMEI, Barcode, or Customer..."

@@ -234,6 +234,10 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
     }
   };
   const [search, setSearch] = useState('');
+  const scanDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
+  }, []);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'REVERSED' | 'PAID' | 'DUE'>('ALL');
   const [dateFilter, setDateFilter] = useState('');
   const [inwardTab, setInwardTab] = useState<'suppliers' | 'bills' | 'due'>('suppliers');
@@ -1838,29 +1842,39 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
             value={search}
             onChange={e => {
               const nextVal = e.target.value;
-              const trimmed = nextVal.trim();
-              if (/^\d{14,17}$/.test(trimmed)) {
-                const lookup = lookupCodeInSoftwareRecords({
-                  code: trimmed,
-                  inventory,
-                  imeiRecords,
-                  sales,
-                  supplierPurchases: purchases,
-                  salesReturns,
-                });
-                if (!lookup.exists) {
-                  playErrorAlertFeedback();
-                  showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
-                  setSearch('');
-                  return;
-                }
+              if (scanDebounceRef.current) {
+                clearTimeout(scanDebounceRef.current);
+                scanDebounceRef.current = null;
               }
               setSearch(nextVal);
+              const trimmed = nextVal.trim();
+              if (/^\d{15,17}$/.test(trimmed)) {
+                scanDebounceRef.current = setTimeout(() => {
+                  scanDebounceRef.current = null;
+                  const lookup = lookupCodeInSoftwareRecords({
+                    code: trimmed,
+                    inventory,
+                    imeiRecords,
+                    sales,
+                    supplierPurchases: purchases,
+                    salesReturns,
+                  });
+                  if (!lookup.exists) {
+                    playErrorAlertFeedback();
+                    showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                    setSearch('');
+                  }
+                }, 160);
+              }
             }}
             onKeyDown={e => {
-              if (e.key === 'Enter' && search.trim()) {
-                const trimmed = search.trim();
-                if (/^\d{8,17}$/.test(trimmed)) {
+              if (e.key === 'Enter') {
+                if (scanDebounceRef.current) {
+                  clearTimeout(scanDebounceRef.current);
+                  scanDebounceRef.current = null;
+                }
+                const trimmed = e.currentTarget.value.trim();
+                if (trimmed && /^\d{8,17}$/.test(trimmed)) {
                   const lookup = lookupCodeInSoftwareRecords({
                     code: trimmed,
                     inventory,

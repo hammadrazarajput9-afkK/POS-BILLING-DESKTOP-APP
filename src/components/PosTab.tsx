@@ -183,6 +183,8 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     reason: string;
   } | null>(null);
   const duplicateAlertTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const posScanDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const historyScanDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [lastScannedItem, setLastScannedItem] = useState<{
     itemId: string;
     variantId?: string;
@@ -192,6 +194,13 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   } | null>(null);
   const [isTopCartStripHidden, setIsTopCartStripHidden] = useState<boolean>(false);
   const [highlightedInvoiceNo, setHighlightedInvoiceNo] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (posScanDebounceRef.current) clearTimeout(posScanDebounceRef.current);
+      if (historyScanDebounceRef.current) clearTimeout(historyScanDebounceRef.current);
+    };
+  }, []);
 
   const playAlertTone = () => {
     try {
@@ -1473,7 +1482,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
       }
     }
 
-    if (source === 'scanner' || (source === 'typing' && /^\d{14,17}$/.test(clean))) {
+    if (source === 'scanner' || (source === 'typing' && /^\d{15,17}$/.test(clean))) {
       const lookup = lookupCodeInSoftwareRecords({
         code: clean,
         inventory,
@@ -2664,16 +2673,33 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                     value={search}
                     onChange={e => {
                       const nextVal = e.target.value;
-                      if (nextVal.trim().length >= 8) {
-                        const consumed = handleScanOrQuickMatch(nextVal, 'typing');
-                        if (consumed) return;
+                      if (posScanDebounceRef.current) {
+                        clearTimeout(posScanDebounceRef.current);
+                        posScanDebounceRef.current = null;
                       }
                       setSearch(nextVal);
+                      const trimmed = nextVal.trim();
+                      if (trimmed.length >= 8) {
+                        posScanDebounceRef.current = setTimeout(() => {
+                          posScanDebounceRef.current = null;
+                          const latest = (searchInputRef.current?.value ?? nextVal).trim();
+                          if (latest.length >= 8) {
+                            handleScanOrQuickMatch(latest, 'typing');
+                          }
+                        }, 160);
+                      }
                     }}
                     onKeyDown={e => {
-                      if (e.key === 'Enter' && search.trim()) {
-                        e.preventDefault();
-                        handleScanOrQuickMatch(search, 'enter');
+                      if (e.key === 'Enter') {
+                        const latest = e.currentTarget.value.trim();
+                        if (posScanDebounceRef.current) {
+                          clearTimeout(posScanDebounceRef.current);
+                          posScanDebounceRef.current = null;
+                        }
+                        if (latest) {
+                          e.preventDefault();
+                          handleScanOrQuickMatch(latest, 'enter');
+                        }
                       }
                     }}
                     placeholder="Scan IMEI / barcode or search product..."
@@ -3035,29 +3061,39 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                     value={historySearch}
                     onChange={e => {
                       const nextVal = e.target.value;
-                      const trimmed = nextVal.trim();
-                      if (/^\d{14,17}$/.test(trimmed)) {
-                        const lookup = lookupCodeInSoftwareRecords({
-                          code: trimmed,
-                          inventory,
-                          imeiRecords,
-                          sales,
-                          supplierPurchases,
-                          salesReturns,
-                        });
-                        if (!lookup.exists) {
-                          playErrorAlertFeedback();
-                          showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
-                          setHistorySearch('');
-                          return;
-                        }
+                      if (historyScanDebounceRef.current) {
+                        clearTimeout(historyScanDebounceRef.current);
+                        historyScanDebounceRef.current = null;
                       }
                       setHistorySearch(nextVal);
+                      const trimmed = nextVal.trim();
+                      if (/^\d{15,17}$/.test(trimmed)) {
+                        historyScanDebounceRef.current = setTimeout(() => {
+                          historyScanDebounceRef.current = null;
+                          const lookup = lookupCodeInSoftwareRecords({
+                            code: trimmed,
+                            inventory,
+                            imeiRecords,
+                            sales,
+                            supplierPurchases,
+                            salesReturns,
+                          });
+                          if (!lookup.exists) {
+                            playErrorAlertFeedback();
+                            showToast(`Yeh IMEI (${trimmed}) hamare record mein nahi hai!`, 'error');
+                            setHistorySearch('');
+                          }
+                        }, 160);
+                      }
                     }}
                     onKeyDown={e => {
-                      if (e.key === 'Enter' && historySearch.trim()) {
-                        const trimmed = historySearch.trim();
-                        if (/^\d{8,17}$/.test(trimmed)) {
+                      if (e.key === 'Enter') {
+                        if (historyScanDebounceRef.current) {
+                          clearTimeout(historyScanDebounceRef.current);
+                          historyScanDebounceRef.current = null;
+                        }
+                        const trimmed = e.currentTarget.value.trim();
+                        if (trimmed && /^\d{8,17}$/.test(trimmed)) {
                           const low = trimmed.toLowerCase();
                           const matchesSaleDirect = (sales || []).some(
                             s =>
