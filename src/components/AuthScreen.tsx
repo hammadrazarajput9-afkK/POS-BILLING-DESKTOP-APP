@@ -19,7 +19,13 @@ import {
 import { UserAccount, UserRole, ShopSettings } from '../types';
 import { useToast } from './Toast';
 import { generateTotpSetup, verifyTotpCode, TotpSetupResult } from '../utils/totp';
-import { saveUserToFirestore, fetchLiveUsersFromFirestore } from '../utils/storage';
+import {
+  DEFAULT_STORE_ID,
+  USERS_LAST_SYNC_STORAGE_KEY,
+  saveUserToFirestore,
+  fetchLiveUsersFromFirestore,
+} from '../utils/storage';
+import { getCachedUsersFromIndexedDB } from '../utils/idbMigration';
 import { getQuotaExceededFlag } from '../utils/firebase';
 
 interface AuthScreenProps {
@@ -50,41 +56,60 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   useEffect(() => {
     let isMounted = true;
-    const USERS_SYNC_TS_KEY = 'MOBILE_POS_USERS_LAST_SYNC_AT';
-    let recentlySynced = false;
-    try {
-      const lastTs = Number(localStorage.getItem(USERS_SYNC_TS_KEY) || '0');
-      if (existingUsers.length > 0 && Number.isFinite(lastTs) && Date.now() - lastTs < 12 * 60 * 60 * 1000) {
-        recentlySynced = true;
-      }
-    } catch {
-      // ignore
-    }
-    if (recentlySynced || getQuotaExceededFlag()) {
-      return () => {
-        isMounted = false;
-      };
-    }
 
-    setIsCheckingCloud(true);
-    fetchLiveUsersFromFirestore()
-      .then((live) => {
-        if (isMounted) {
-          setIsCheckingCloud(false);
-          if (live && live.length > 0) {
-            try {
-              localStorage.setItem(USERS_SYNC_TS_KEY, String(Date.now()));
-            } catch {
-              // ignore
-            }
-            setCloudUsers(live);
-            if (onSyncUsers) onSyncUsers(live);
+    const hydrateUsersSafely = async () => {
+      // 1. Always inspect IndexedDB offline storage BEFORE touching Cloud Firestore
+      const idbUsers = await getCachedUsersFromIndexedDB(DEFAULT_STORE_ID).catch(() => [] as UserAccount[]);
+      if (!isMounted) return;
+
+      if (idbUsers.length > 0) {
+        setCloudUsers(idbUsers);
+        if (onSyncUsers) onSyncUsers(idbUsers);
+        try {
+          if (!localStorage.getItem(USERS_LAST_SYNC_STORAGE_KEY)) {
+            localStorage.setItem(USERS_LAST_SYNC_STORAGE_KEY, String(Date.now()));
           }
+        } catch {
+          // ignore
         }
-      })
-      .catch(() => {
+        return;
+      }
+
+      let recentlySynced = false;
+      try {
+        const lastTs = Number(localStorage.getItem(USERS_LAST_SYNC_STORAGE_KEY) || '0');
+        if (existingUsers.length > 0 && Number.isFinite(lastTs) && Date.now() - lastTs < 12 * 60 * 60 * 1000) {
+          recentlySynced = true;
+        }
+      } catch {
+        // ignore
+      }
+      if (recentlySynced || existingUsers.length > 0 || getQuotaExceededFlag()) {
+        return;
+      }
+
+      // 2. Only fetch users from Firestore when both memory and IndexedDB have zero cached users
+      setIsCheckingCloud(true);
+      try {
+        const live = await fetchLiveUsersFromFirestore();
+        if (!isMounted) return;
+        setIsCheckingCloud(false);
+        if (live && live.length > 0) {
+          try {
+            localStorage.setItem(USERS_LAST_SYNC_STORAGE_KEY, String(Date.now()));
+          } catch {
+            // ignore
+          }
+          setCloudUsers(live);
+          if (onSyncUsers) onSyncUsers(live);
+        }
+      } catch {
         if (isMounted) setIsCheckingCloud(false);
-      });
+      }
+    };
+
+    hydrateUsersSafely();
+
     return () => {
       isMounted = false;
     };
@@ -247,7 +272,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     let salesmanUser = findSalesmanInPool(pool);
     let adminUser = findAdminInPool(pool);
 
-    // Only block on Firestore fetch if user wasn't matched in already-loaded pool
+    // Check IndexedDB first, and only block on Firestore fetch if user is still missing
+    if ((activeTab === 'salesman' && !salesmanUser) || (activeTab !== 'salesman' && !adminUser)) {
+      const idbUsers = await getCachedUsersFromIndexedDB(DEFAULT_STORE_ID).catch(() => [] as UserAccount[]);
+      if (idbUsers.length > 0) {
+        const mergedMap = new Map<string, UserAccount>();
+        pool.forEach(u => u && u.id && mergedMap.set(u.id, u));
+        idbUsers.forEach(u => u && u.id && mergedMap.set(u.id, u));
+        pool = Array.from(mergedMap.values());
+        setCloudUsers(idbUsers);
+        if (onSyncUsers) onSyncUsers(pool);
+        salesmanUser = findSalesmanInPool(pool);
+        adminUser = findAdminInPool(pool);
+      }
+    }
+
     if ((activeTab === 'salesman' && !salesmanUser) || (activeTab !== 'salesman' && !adminUser)) {
       setIsCheckingCloud(true);
       const liveUsers = await fetchLiveUsersFromFirestore();

@@ -64,10 +64,16 @@ import {
   clearOfflineSaleJournal,
   enqueuePreservedLocalSalesIfMissingFromCloud,
   pruneAndDeduplicatePendingWrites,
+  registerInFlightCloudSync,
+  unregisterInFlightCloudSync,
   toValidFirestoreDocId,
   CollectionDeltaEvent,
   DEFAULT_STORE_ID,
 } from './utils/storage';
+import {
+  runStructuralIdbMigration,
+  markCloudBootstrapCompleted,
+} from './utils/idbMigration';
 import { getQuotaExceededFlag, getDailyCloudUsage } from './utils/firebase';
 import {
   recordImeisReversed,
@@ -301,6 +307,7 @@ function AppContent() {
 
   // Safe Schema Migration and Firebase Synchronization on Mount (No Risky Data Wipe!)
   const isInitialSyncDoneRef = useRef(false);
+  const skipImmediateLoginParityRef = useRef(false);
 
   const computeLocalBrandLogosHash = useCallback((settings?: ShopSettings): string => {
     if (!settings) return '';
@@ -468,42 +475,60 @@ function AppContent() {
   );
 
   useEffect(() => {
+    let cancelled = false;
     // Check if an active authenticated user session exists (e.g., across refreshes)
     const sessionUser = getSavedSessionUser();
     setActiveStoreId(DEFAULT_STORE_ID);
 
-    migrateAndInitializeData(updatedData => {
-      const canonicalized = canonicalizeUsedCategoriesData(updatedData);
-      const cleanData = canonicalized.changed ? canonicalized.nextData : updatedData;
-      setData(prev => {
-        const activeSessionUser = getSavedSessionUser();
-        if (!activeSessionUser) {
-          return {
-            ...cleanData,
-            currentUser: undefined,
-            currentRole: 'admin',
-          };
+    (async () => {
+      const migration = await runStructuralIdbMigration(DEFAULT_STORE_ID, {
+        authenticatedUser: sessionUser || undefined,
+      }).catch(() => null);
+      if (cancelled) return;
+
+      await migrateAndInitializeData(
+        updatedData => {
+          if (cancelled) return;
+          const canonicalized = canonicalizeUsedCategoriesData(updatedData);
+          const cleanData = canonicalized.changed ? canonicalized.nextData : updatedData;
+          setData(prev => {
+            const activeSessionUser = getSavedSessionUser();
+            if (!activeSessionUser) {
+              return {
+                ...cleanData,
+                currentUser: undefined,
+                currentRole: 'admin',
+              };
+            }
+            const activeUser =
+              prev.currentUser && prev.currentUser.id === activeSessionUser.id
+                ? prev.currentUser
+                : activeSessionUser;
+            return {
+              ...cleanData,
+              currentUser: activeUser,
+              currentRole: activeUser.role || 'admin',
+            };
+          });
+          isInitialSyncDoneRef.current = true;
+          pruneAndDeduplicatePendingWrites(cleanData).catch(() => {});
+          if (sessionUser) {
+            hydrateMissingMediaInBackground(cleanData, DEFAULT_STORE_ID);
+          }
+        },
+        DEFAULT_STORE_ID,
+        {
+          preMigratedData: migration?.mergedLocalData,
+          skipCloudIfUnauthenticated: !sessionUser,
+          skipCloudIfBaselineExists: true,
+          skipSubcollectionsIfRecentMs: 10 * 60 * 1000,
         }
-        const activeUser =
-          prev.currentUser && prev.currentUser.id === activeSessionUser.id
-            ? prev.currentUser
-            : activeSessionUser;
-        return {
-          ...cleanData,
-          currentUser: activeUser,
-          currentRole: activeUser.role || 'admin',
-        };
-      });
-      isInitialSyncDoneRef.current = true;
-      pruneAndDeduplicatePendingWrites(cleanData).catch(() => {});
-      if (sessionUser) {
-        hydrateMissingMediaInBackground(cleanData, DEFAULT_STORE_ID);
-      }
-    }, DEFAULT_STORE_ID, {
-      skipCloudIfUnauthenticated: !sessionUser,
-      skipCloudIfBaselineExists: true,
-      skipSubcollectionsIfRecentMs: 10 * 60 * 1000,
-    });
+      );
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [hydrateMissingMediaInBackground]);
 
   // Safeguard: Ensure active role is never on restricted tabs & desktop never stays on mobile 'home'
@@ -670,6 +695,10 @@ function AppContent() {
   // Quota-safe bi-directional Cloud parity check (10 count reads normally; one-time V2 full verification)
   useEffect(() => {
     if (!isAuthenticated) return;
+    if (skipImmediateLoginParityRef.current) {
+      skipImmediateLoginParityRef.current = false;
+      return;
+    }
     let cancelled = false;
     const activeSid = DEFAULT_STORE_ID;
     const timer = window.setTimeout(() => {
@@ -4067,40 +4096,78 @@ function AppContent() {
               users: syncedUsers,
             }));
           }}
-          onAuthSuccess={(user, rememberMe = true) => {
+          onAuthSuccess={async (user, rememberMe = true) => {
             const activeStoreId = DEFAULT_STORE_ID;
             setActiveStoreId(activeStoreId);
             saveCurrentSession(user, rememberMe);
+            skipImmediateLoginParityRef.current = true;
 
-            const initialPerms = getEffectiveRolePermissions(
-              user.role,
-              dataRef.current.settings?.salesmanPermissions
-            );
-            setActiveTab(window.innerWidth < 1024 ? 'home' : getFirstAllowedDesktopTab(initialPerms));
+            // 1. Run structural IndexedDB migration & persistence check BEFORE setting currentUser
+            //    so live cloud listeners / parity checks NEVER fire before IDB & cursor are verified.
+            const migration = await runStructuralIdbMigration(activeStoreId, {
+              currentState: dataRef.current,
+              authenticatedUser: user,
+            }).catch(() => null);
 
-            // 1. Open app IMMEDIATELY (<50ms) using already-mounted / local cached store data
-            const localStoreData = loadStoredData(activeStoreId);
-            const hasLocalStoreData =
-              (localStoreData.inventory?.length || 0) > 0 ||
-              (localStoreData.sales?.length || 0) > 0 ||
-              (localStoreData.khata?.length || 0) > 0 ||
-              (dataRef.current.inventory?.length || 0) > 0 ||
-              (dataRef.current.sales?.length || 0) > 0;
+            const baseStoreData = migration?.mergedLocalData || loadStoredData(activeStoreId);
+            const hasOfflineData =
+              Boolean(migration?.hasPersistentOfflineData) ||
+              (baseStoreData.inventory?.length || 0) > 0 ||
+              (baseStoreData.sales?.length || 0) > 0 ||
+              (baseStoreData.khata?.length || 0) > 0;
 
-            // Ensure monotonic baseline cursor is set BEFORE setData enables live listeners,
-            // so returning devices NEVER trigger unbounded collection reads on login.
-            if (hasLocalStoreData && !getStoreSyncBaselineIso(activeStoreId)) {
+            if (hasOfflineData && !getStoreSyncBaselineIso(activeStoreId)) {
               const derived =
-                deriveCursorFromLocalData(dataRef.current) ||
-                deriveCursorFromLocalData(localStoreData) ||
+                migration?.derivedBaselineIso ||
+                deriveCursorFromLocalData(baseStoreData) ||
                 new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
               setStoreSyncBaselineIso(activeStoreId, derived);
             }
 
+            // Ensure authenticated user record exists in local pool; sync to Firestore ONLY if missing/changed
+            const poolUsers =
+              (migration?.cachedUsers && migration.cachedUsers.length > 0 ? migration.cachedUsers : null) ||
+              (baseStoreData.users && baseStoreData.users.length > 0 ? baseStoreData.users : null) ||
+              dataRef.current.users ||
+              [];
+            const knownUser = poolUsers.find(u => u.id === user.id);
+            const userNeedsCloudSync =
+              !knownUser ||
+              knownUser.storeId !== activeStoreId ||
+              knownUser.password !== user.password ||
+              knownUser.role !== user.role ||
+              knownUser.is2faEnabled !== user.is2faEnabled ||
+              knownUser.totpSecret !== user.totpSecret;
+
+            const shouldBootstrapCloud =
+              !hasOfflineData &&
+              migration?.syncDecision !== 'skip_cloud_full_sync' &&
+              !getStoreSyncBaselineIso(activeStoreId);
+
+            // 2. If genuinely new device (empty IndexedDB), register the single-flight bootstrap promise
+            //    BEFORE mounting authenticated listeners so subscribeToStoreFullData waits for maxServerDocMs cursor.
+            const bootstrapPromise = shouldBootstrapCloud
+              ? loadAppDataFromFirestoreWithMeta(activeStoreId, {
+                  skipSubcollectionsIfRecentMs: 10 * 60 * 1000,
+                })
+              : null;
+
+            if (bootstrapPromise) {
+              registerInFlightCloudSync(activeStoreId, bootstrapPromise);
+            }
+
+            // 3. Unlock authenticated UI with verified IndexedDB data immediately
+            const initialPerms = getEffectiveRolePermissions(
+              user.role,
+              baseStoreData.settings?.salesmanPermissions
+            );
+            setActiveTab(window.innerWidth < 1024 ? 'home' : getFirstAllowedDesktopTab(initialPerms));
+
             setData(prev => {
-              const base = (prev.inventory && prev.inventory.length > 0) || (prev.sales && prev.sales.length > 0)
-                ? mergeAppData(localStoreData, prev)
-                : localStoreData;
+              const base =
+                (prev.inventory && prev.inventory.length > 0) || (prev.sales && prev.sales.length > 0)
+                  ? mergeAppData(baseStoreData, prev)
+                  : baseStoreData;
               const currentUsers = (base.users || []).filter(
                 u => u && u.id && (u.role !== 'admin' || u.id === user.id)
               );
@@ -4113,108 +4180,66 @@ function AppContent() {
                 currentRole: user.role,
               };
             });
+            isInitialSyncDoneRef.current = true;
 
-            // 2. Immediately rehydrate full images & offline data from IndexedDB right after login
-            //    and only check cloud user sync / initial full load if IndexedDB also lacks data.
+            // Flush any queued offline writes cleanly & rehydrate locally cached media
             processPendingWritesQueue().catch(() => {});
-            loadFromIndexedDB(activeStoreId)
-              .then(idbData => {
-                if (idbData) {
-                  setData(prev => {
-                    const merged = mergeAppData(prev, idbData);
-                    return {
-                      ...merged,
-                      currentUser: prev.currentUser || user,
-                      currentRole: prev.currentRole || user.role,
-                    };
-                  });
-                  hydrateMissingMediaInBackground(idbData, activeStoreId);
+            hydrateMissingMediaInBackground(baseStoreData, activeStoreId);
+
+            if (userNeedsCloudSync) {
+              saveUserToFirestore(user, activeStoreId).catch(() => {});
+            }
+
+            // 4. Returning device with persistent IndexedDB data: skip full cloud fetch completely
+            if (!bootstrapPromise) {
+              return;
+            }
+
+            // 5. Genuine new device: await single registered bootstrap & stamp IDB migration receipt
+            try {
+              const pendingOps = await getPendingWrites().catch(() => []);
+              const { data: remoteData, fromServer, isFullSnapshot } = await bootstrapPromise;
+              if (remoteData) {
+                const baseSnap = dataRef.current;
+                const preMerged =
+                  pendingOps.length === 0 && fromServer && isFullSnapshot
+                    ? reconcileWithAuthoritativeCloud(baseSnap, remoteData as AppData)
+                    : mergeAppData(baseSnap, remoteData);
+
+                const rUsers = (preMerged.users || []).filter(
+                  u => u && u.id && (u.role !== 'admin' || u.id === user.id)
+                );
+                const rUpdatedUsers = rUsers.some(u => u.id === user.id) ? rUsers : [user, ...rUsers];
+                const finalBootstrapData: AppData = {
+                  ...preMerged,
+                  users: rUpdatedUsers,
+                  currentUser: user,
+                  currentRole: user.role,
+                };
+
+                setData(prev => ({
+                  ...finalBootstrapData,
+                  currentUser: prev.currentUser || user,
+                  currentRole: prev.currentRole || user.role,
+                }));
+
+                await markCloudBootstrapCompleted(activeStoreId, finalBootstrapData);
+                hydrateMissingMediaInBackground(finalBootstrapData, activeStoreId);
+
+                if (fromServer && isFullSnapshot) {
+                  enqueuePreservedLocalSalesIfMissingFromCloud(
+                    finalBootstrapData,
+                    remoteData,
+                    activeStoreId
+                  ).catch(() => {});
                 }
-
-                const idbHasRecords =
-                  Boolean(idbData) &&
-                  ((idbData?.inventory?.length || 0) > 0 ||
-                    (idbData?.sales?.length || 0) > 0 ||
-                    (idbData?.khata?.length || 0) > 0);
-
-                if (idbHasRecords && !getStoreSyncBaselineIso(activeStoreId)) {
-                  const derived =
-                    deriveCursorFromLocalData(idbData) ||
-                    new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
-                  setStoreSyncBaselineIso(activeStoreId, derived);
-                }
-
-                // Sync user record ONLY when none of local memory/localStorage/IDB already has matching user
-                const poolUsers =
-                  (idbData?.users && idbData.users.length > 0 ? idbData.users : null) ||
-                  (dataRef.current.users && dataRef.current.users.length > 0 ? dataRef.current.users : null) ||
-                  localStoreData.users ||
-                  [];
-                const knownUser = poolUsers.find(u => u.id === user.id);
-                const userNeedsCloudSync =
-                  !knownUser ||
-                  knownUser.storeId !== activeStoreId ||
-                  knownUser.password !== user.password ||
-                  knownUser.role !== user.role ||
-                  knownUser.is2faEnabled !== user.is2faEnabled ||
-                  knownUser.totpSecret !== user.totpSecret;
-                if (userNeedsCloudSync) {
-                  saveUserToFirestore(user, activeStoreId).catch(() => {});
-                }
-
-                // 3. Background hydration from Cloud Firestore ONLY on truly empty first-time device sync
-                if (!hasLocalStoreData && !idbHasRecords && !getStoreSyncBaselineIso(activeStoreId)) {
-                  (async () => {
-                    try {
-                      const pendingOps = await getPendingWrites();
-                      const { data: remoteData, fromServer, isFullSnapshot } =
-                        await loadAppDataFromFirestoreWithMeta(activeStoreId, {
-                          skipSubcollectionsIfRecentMs: 10 * 60 * 1000,
-                        });
-                      if (remoteData) {
-                        const preMerged =
-                          pendingOps.length === 0 && fromServer && isFullSnapshot
-                            ? reconcileWithAuthoritativeCloud(dataRef.current, remoteData as AppData)
-                            : mergeAppData(dataRef.current, remoteData);
-
-                        setData(prev => {
-                          const merged =
-                            pendingOps.length === 0 && fromServer && isFullSnapshot
-                              ? reconcileWithAuthoritativeCloud(prev, remoteData as AppData)
-                              : mergeAppData(prev, remoteData);
-
-                          const rUsers = (merged.users || []).filter(
-                            u => u && u.id && (u.role !== 'admin' || u.id === user.id)
-                          );
-                          const rUpdatedUsers = rUsers.some(u => u.id === user.id)
-                            ? rUsers
-                            : [user, ...rUsers];
-
-                          const finalData: AppData = {
-                            ...merged,
-                            users: rUpdatedUsers,
-                            currentUser: prev.currentUser || user,
-                            currentRole: prev.currentRole || user.role,
-                          };
-                          saveStoredData(finalData, activeStoreId);
-                          return finalData;
-                        });
-                        if (fromServer && isFullSnapshot) {
-                          enqueuePreservedLocalSalesIfMissingFromCloud(
-                            preMerged,
-                            remoteData,
-                            activeStoreId
-                          ).catch(() => {});
-                        }
-                        pruneAndDeduplicatePendingWrites(preMerged).catch(() => {});
-                      }
-                    } catch (err) {
-                      console.warn('Background remote load on auth notice:', err);
-                    }
-                  })();
-                }
-              })
-              .catch(() => {});
+                pruneAndDeduplicatePendingWrites(finalBootstrapData).catch(() => {});
+              }
+            } catch (err) {
+              console.warn('Background remote load on auth notice:', err);
+            } finally {
+              unregisterInFlightCloudSync(activeStoreId, bootstrapPromise);
+            }
           }}
           settings={data.settings}
         />

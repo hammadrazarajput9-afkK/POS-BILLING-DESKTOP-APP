@@ -128,14 +128,32 @@ export function getLocalStorageKey(storeId?: string): string {
   return `MOBILE_POS_STORE_${sid}_V10`;
 }
 
-const SYNC_BASELINE_PREFIX = 'MOBILE_POS_CLOUD_SYNC_CURSOR_';
-const MIGRATION_DONE_PREFIX = 'MOBILE_POS_MIGRATION_DONE_';
-const MEDIA_HASH_CACHE_PREFIX = 'MOBILE_POS_UPLOADED_MEDIA_HASHES_';
-const MEDIA_OFFLOAD_DONE_PREFIX = 'MOBILE_POS_MEDIA_OFFLOADED_V1_';
-const PARITY_V2_DONE_PREFIX = 'MOBILE_POS_PARITY_REPAIR_V2_';
+export const SYNC_BASELINE_PREFIX = 'MOBILE_POS_CLOUD_SYNC_CURSOR_';
+export const MIGRATION_DONE_PREFIX = 'MOBILE_POS_MIGRATION_DONE_';
+export const MEDIA_HASH_CACHE_PREFIX = 'MOBILE_POS_UPLOADED_MEDIA_HASHES_';
+export const MEDIA_OFFLOAD_DONE_PREFIX = 'MOBILE_POS_MEDIA_OFFLOADED_V1_';
+export const PARITY_V2_DONE_PREFIX = 'MOBILE_POS_PARITY_REPAIR_V2_';
+export const USERS_LAST_SYNC_STORAGE_KEY = 'MOBILE_POS_USERS_LAST_SYNC_AT';
 const SYNC_CURSOR_OVERLAP_MS = 3 * 60 * 1000; // 3-minute overlap protects against device clock skew & boundary writes
 const inFlightCloudSyncByStore = new Map<string, Promise<unknown>>();
 const inFlightMediaFetchMap = new Map<string, Promise<string | null>>();
+
+export function registerInFlightCloudSync(storeId: string, promise: Promise<unknown>): void {
+  const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  inFlightCloudSyncByStore.set(sid, promise);
+}
+
+export function unregisterInFlightCloudSync(storeId: string, promise: Promise<unknown>): void {
+  const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  if (inFlightCloudSyncByStore.get(sid) === promise) {
+    inFlightCloudSyncByStore.delete(sid);
+  }
+}
+
+export function getInFlightCloudSync(storeId: string): Promise<unknown> | undefined {
+  const sid = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  return inFlightCloudSyncByStore.get(sid);
+}
 let inFlightBrandLogosFetch: Promise<{
   logo?: string;
   shopLogo?: string;
@@ -500,7 +518,7 @@ const ALL_TOMBSTONE_KEYS: SyncCollectionKey[] = [
   'activities',
 ];
 
-function parseTimeMs(val?: string): number {
+export function parseTimeMs(val?: string): number {
   if (!val) return 0;
   const t = Date.parse(val);
   return Number.isFinite(t) ? t : 0;
@@ -913,16 +931,17 @@ export function toValidFirestoreDocId(rawId: string | undefined, fallbackPrefix 
 
 // ==================== INDEXEDDB + PENDING WRITES QUEUE + DAILY BACKUPS ====================
 
-const IDB_NAME = 'FMZ_POS_LOCAL_DATABASE';
-const IDB_STORE_NAME = 'store_data';
-const IDB_PENDING_WRITES_STORE = 'pending_writes';
-const IDB_BACKUPS_STORE = 'backups';
-const IDB_MEDIA_CACHE_STORE = 'media_cache';
-const IDB_VERSION = 3;
+export const IDB_NAME = 'FMZ_POS_LOCAL_DATABASE';
+export const IDB_STORE_NAME = 'store_data';
+export const IDB_PENDING_WRITES_STORE = 'pending_writes';
+export const IDB_BACKUPS_STORE = 'backups';
+export const IDB_MEDIA_CACHE_STORE = 'media_cache';
+export const IDB_MIGRATION_META_STORE = 'migration_meta';
+export const IDB_VERSION = 4;
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
 
-function getIDB(): Promise<IDBPDatabase> {
+export function getIDB(): Promise<IDBPDatabase> {
   if (!dbPromise) {
     dbPromise = openDB(IDB_NAME, IDB_VERSION, {
       upgrade(database) {
@@ -937,6 +956,9 @@ function getIDB(): Promise<IDBPDatabase> {
         }
         if (!database.objectStoreNames.contains(IDB_MEDIA_CACHE_STORE)) {
           database.createObjectStore(IDB_MEDIA_CACHE_STORE, { keyPath: 'id' });
+        }
+        if (!database.objectStoreNames.contains(IDB_MIGRATION_META_STORE)) {
+          database.createObjectStore(IDB_MIGRATION_META_STORE, { keyPath: 'id' });
         }
       },
     });
@@ -3561,7 +3583,17 @@ export function subscribeToStoreFullData(
     waitForPendingInit
       .catch(() => {})
       .then(() => hydrateSyncBaselineFromIDB(storeId))
-      .then(() => ensureAnonymousAuth())
+      .then(async (hydratedCursor) => {
+        if (!hydratedCursor && !getDeltaCursorIso(storeId)) {
+          // Last-resort check against persistent IndexedDB records before falling back to a default window
+          const idbData = await loadFromIndexedDB(storeId).catch(() => null);
+          const derived = idbData ? deriveCursorFromLocalData(idbData) : null;
+          if (derived) {
+            setStoreSyncBaselineIso(storeId, derived);
+          }
+        }
+        return ensureAnonymousAuth();
+      })
       .then((user) => {
         attachInFlight = false;
         if (!active || !user || subListenersAttached || getQuotaExceededFlag()) return;
@@ -4792,7 +4824,7 @@ export function clearOfflineSaleJournal(storeId?: string): void {
   }
 }
 
-function applyOfflineJournalToData(data: AppData, storeId?: string): AppData {
+export function applyOfflineJournalToData(data: AppData, storeId?: string): AppData {
   const journal = readOfflineSaleJournal(storeId);
   if (journal.sales.length === 0 && Object.keys(journal.inventoryPatches).length === 0) {
     return data;
@@ -4980,7 +5012,7 @@ function stripLargePayloadForLocalStorage(data: AppData): AppData {
   };
 }
 
-function safeSetLocalStorage(key: string, data: AppData): void {
+export function safeSetLocalStorage(key: string, data: AppData): void {
   try {
     const sanitized = stripLargePayloadForLocalStorage(data);
     localStorage.setItem(key, JSON.stringify(sanitized));
@@ -5794,6 +5826,7 @@ export async function migrateAndInitializeData(
   targetStoreId?: string,
   options?: {
     currentState?: AppData;
+    preMigratedData?: AppData;
     forceServer?: boolean;
     forceFullSync?: boolean;
     skipCloudIfUnauthenticated?: boolean;
@@ -5810,7 +5843,10 @@ export async function migrateAndInitializeData(
   try {
     let currentBestData: AppData;
 
-    if (options?.currentState) {
+    if (options?.preMigratedData) {
+      currentBestData = applyOfflineJournalToData(options.preMigratedData, storeId);
+      onDataLoaded(currentBestData);
+    } else if (options?.currentState) {
       currentBestData = applyOfflineJournalToData(options.currentState, storeId);
       try {
         const idbData = await loadFromIndexedDB(storeId);
@@ -5830,7 +5866,17 @@ export async function migrateAndInitializeData(
       // 2. Load IndexedDB -> hydrate sync cursor -> merge with tombstones -> show UI immediately
       try {
         await hydrateSyncBaselineFromIDB(storeId);
-        const idbData = await loadFromIndexedDB(storeId);
+        let idbData = await loadFromIndexedDB(storeId);
+        if (!idbData) {
+          const backups = await listAutomaticBackups(storeId);
+          if (backups.length > 0 && backups[0]?.data) {
+            const v = validateBackupData(backups[0].data);
+            if (v.valid && v.data) {
+              idbData = v.data;
+              await saveToIndexedDB(storeId, idbData);
+            }
+          }
+        }
         if (idbData) {
           if (!getStoreSyncBaselineIso(storeId)) {
             const derivedCursor = deriveCursorFromLocalData(idbData);
@@ -6159,6 +6205,18 @@ export async function offloadExistingInlinePhotosOnce(
 
   const task = (async () => {
     try {
+      const pendingInit = inFlightCloudSyncByStore.get(storeId);
+      if (pendingInit) {
+        await pendingInit.catch(() => {});
+        try {
+          if (localStorage.getItem(`${MEDIA_OFFLOAD_DONE_PREFIX}${storeId}`) === '1') {
+            return;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
       const authUser = await ensureAnonymousAuth();
       if (!authUser || getQuotaExceededFlag()) return;
 
@@ -6413,7 +6471,7 @@ const inFlightParityByStore = new Map<string, Promise<CloudParityReconcileResult
 const lastParityCheckAtByStore = new Map<string, number>();
 const paritySigCooldownByStore = new Map<string, Map<string, { sig: string; at: number }>>();
 
-function readPersistedLastParityAt(storeId: string): number {
+export function readPersistedLastParityAt(storeId: string): number {
   const mem = lastParityCheckAtByStore.get(storeId) || 0;
   if (mem > 0) return mem;
   try {
@@ -6429,7 +6487,7 @@ function readPersistedLastParityAt(storeId: string): number {
   return 0;
 }
 
-function writePersistedLastParityAt(storeId: string, ms: number): void {
+export function writePersistedLastParityAt(storeId: string, ms: number): void {
   lastParityCheckAtByStore.set(storeId, ms);
   try {
     localStorage.setItem(`${PARITY_LAST_AT_PREFIX}${storeId}`, String(ms));
@@ -6506,7 +6564,7 @@ async function isParityV2Done(storeId: string): Promise<boolean> {
   return false;
 }
 
-async function markParityV2Done(storeId: string): Promise<void> {
+export async function markParityV2Done(storeId: string): Promise<void> {
   try {
     localStorage.setItem(`${PARITY_V2_DONE_PREFIX}${storeId}`, '1');
   } catch {
