@@ -30,7 +30,28 @@ export interface InventoryItem {
   purchasedCustomerImageMediaId?: string;
   purchasedCustomerImageHash?: string;
   variants?: MobileVariant[];
+  usedPurchaseHistory?: UsedPurchaseRecord[];
   updatedAt?: string;
+}
+
+export interface UsedPurchaseRecord {
+  id: string;
+  itemId?: string;
+  variantId?: string;
+  purchasedFrom?: string;
+  purchasedPhone?: string;
+  purchasedCnic?: string;
+  purchasedCustomerImage?: string;
+  ram?: string;
+  storage?: string;
+  color?: string;
+  condition?: string;
+  imei?: string;
+  costPrice: number;
+  salePrice: number;
+  wholesalePrice?: number;
+  note?: string;
+  purchasedAt: string;
 }
 
 export type ImeiStatus = 'AVAILABLE' | 'SOLD' | 'RETURNED';
@@ -89,6 +110,11 @@ export interface MobileVariant {
   imeis: string[];
   note?: string;
   condition?: string;
+  purchasedFrom?: string;
+  purchasedPhone?: string;
+  purchasedCnic?: string;
+  purchasedCustomerImage?: string;
+  purchasedAt?: string;
 }
 
 export interface KhataTransactionAdjustment {
@@ -488,6 +514,31 @@ export interface RolePermissions {
   canRestoreBackup: boolean;
   canExportBackup: boolean;
   canViewAuditLogs: boolean;
+  // Granular feature & UI restrictions
+  canApplyDiscount: boolean;
+  canEditWholesaleRate: boolean;
+  canCreateCreditSale: boolean;
+  canUseWholesaleMode: boolean;
+  canEditCompletedSale: boolean;
+  canViewSaleHistory: boolean;
+  canPrintOrShareInvoice: boolean;
+  canExportSalesReport: boolean;
+  canAddNewProduct: boolean;
+  canAddUsedMobile: boolean;
+  canViewUsedCustomers: boolean;
+  canManageCategories: boolean;
+  canUseBarcodeGenerator: boolean;
+  canExportInventory: boolean;
+  canEditPurchasePrices: boolean;
+  canExportPurchases: boolean;
+  canAddKhataCustomer: boolean;
+  canAddKhataEntry: boolean;
+  canEditCustomerProfile: boolean;
+  canExportKhata: boolean;
+  canManageExpenseCategories: boolean;
+  canManageOnlineAccounts: boolean;
+  canExportFinance: boolean;
+  canExportReports: boolean;
 }
 
 export interface DeletedTombstone {

@@ -34,6 +34,7 @@ import {
   playErrorAlertFeedback,
 } from '../utils/imeiManager';
 import { useToast } from './Toast';
+import { formatPhoneNumberForWhatsApp } from '../utils/whatsappInvoice';
 
 interface UsedMobilesModalProps {
   isOpen: boolean;
@@ -180,12 +181,20 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
   const { showToast } = useToast();
   const canViewProfitAndTotals = permissions?.canViewCostAndProfit ?? isAdmin;
   const canEdit = permissions?.canEditInventory ?? true;
+  const canAddUsedMobile = permissions?.canAddUsedMobile ?? canEdit;
+  const canViewUsedCustomers = permissions?.canViewUsedCustomers ?? true;
+  const canPrintOrShareInvoice = permissions?.canPrintOrShareInvoice ?? true;
   const [search, setSearch] = useState('');
   const scanDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
   }, []);
   const [subTab, setSubTab] = useState<'all' | 'customers' | 'repairable' | 'low' | 'archived'>('all');
+  useEffect(() => {
+    if (!canViewUsedCustomers && subTab === 'customers') {
+      setSubTab('all');
+    }
+  }, [canViewUsedCustomers, subTab]);
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
   const [hideValuation, setHideValuation] = useState(false);
@@ -317,11 +326,11 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
     const groups = new Map<string, UsedCustomerGroup>();
 
     for (const entry of allUsedEntries) {
-      const { item, costPrice, qty } = entry;
-      const rawName = (item.purchasedFrom || '').trim();
-      const rawPhone = (item.purchasedPhone || '').trim();
-      const rawCnic = (item.purchasedCnic || '').trim();
-      const rawPhoto = item.purchasedCustomerImage || '';
+      const { item, variant, costPrice, qty } = entry;
+      const rawName = (variant?.purchasedFrom || item.purchasedFrom || '').trim();
+      const rawPhone = (variant?.purchasedPhone || item.purchasedPhone || '').trim();
+      const rawCnic = (variant?.purchasedCnic || item.purchasedCnic || '').trim();
+      const rawPhoto = variant?.purchasedCustomerImage || item.purchasedCustomerImage || '';
       const phoneDigits = rawPhone.replace(/\D/g, '');
       const normalizedPhoneKey = phoneDigits.length >= 7 ? phoneDigits.slice(-10) : phoneDigits;
 
@@ -331,7 +340,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
         ? `name:${rawName.toLowerCase()}`
         : `walkin:${item.id}`;
 
-      const itemDate = item.createdAt || new Date().toISOString();
+      const itemDate = variant?.purchasedAt || item.createdAt || new Date().toISOString();
       const unitQty = Math.max(1, qty || 1);
       const entryPaid = (Number(costPrice) || 0) * unitQty;
 
@@ -424,21 +433,42 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
       return true;
     });
 
-    if (!search.trim()) return base;
+    const sortInStockFirst = (list: UsedDisplayEntry[]) =>
+      [...list].sort((a, b) => {
+        const aSold = a.qty > 0 ? 0 : 1;
+        const bSold = b.qty > 0 ? 0 : 1;
+        if (aSold !== bSold) return aSold - bSold;
+        return 0;
+      });
 
-    return smartFilterAndSort(base, search, entry => ({
+    if (!search.trim()) {
+      return [...base].sort((a, b) => {
+        const aSold = a.qty > 0 ? 0 : 1;
+        const bSold = b.qty > 0 ? 0 : 1;
+        if (aSold !== bSold) return aSold - bSold;
+        return new Date(b.item.createdAt || 0).getTime() - new Date(a.item.createdAt || 0).getTime();
+      });
+    }
+
+    const searched = smartFilterAndSort(base, search, entry => ({
       primary: [
         entry.item.name,
         entry.item.category,
         entry.condition,
         entry.specs,
-        entry.item.purchasedFrom,
-        entry.item.purchasedPhone,
-        entry.item.purchasedCnic,
+        ...(canViewUsedCustomers
+          ? [
+              entry.variant?.purchasedFrom || entry.item.purchasedFrom,
+              entry.variant?.purchasedPhone || entry.item.purchasedPhone,
+              entry.variant?.purchasedCnic || entry.item.purchasedCnic,
+            ]
+          : []),
       ],
       secondary: [entry.item.barcode, entry.variant?.note, entry.item.note, ...entry.imeis],
     }));
-  }, [subTab, archivedUsedEntries, activeUsedEntries, categoryFilter, search]);
+
+    return sortInStockFirst(searched);
+  }, [subTab, archivedUsedEntries, activeUsedEntries, categoryFilter, search, canViewUsedCustomers]);
 
   if (!isOpen) return null;
 
@@ -487,7 +517,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {canEdit && (
+                {canAddUsedMobile && (
                   <button
                     type="button"
                     onClick={onOpenAddUsedStock}
@@ -512,7 +542,9 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
             <div className="mt-3.5 flex items-center gap-5 sm:gap-6 border-b border-white/15 overflow-x-auto no-scrollbar">
               {([
                 { id: 'all', label: `All Used (${activeUsedEntries.length})` },
-                { id: 'customers', label: `Customers & Receipts (${customerDirectory.length})` },
+                ...(canViewUsedCustomers
+                  ? [{ id: 'customers' as const, label: `Customers & Receipts (${customerDirectory.length})` }]
+                  : []),
                 { id: 'repairable', label: `Repairable (${repairableCount})` },
                 { id: 'low', label: `Low Stock (${lowStockCount})` },
                 { id: 'archived', label: `Archived (${archivedCount})` },
@@ -782,7 +814,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
               <p className="text-xs text-slate-500 max-w-sm mx-auto">
                 When you purchase a used mobile using "+ Add Used Mobile", the customer photo, phone number, CNIC, and receipt slip will appear here automatically.
               </p>
-              {canEdit && (
+              {canAddUsedMobile && (
                 <button
                   type="button"
                   onClick={onOpenAddUsedStock}
@@ -795,10 +827,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {filteredCustomerGroups.map(group => {
-                const cleanWaDigits = group.phone.replace(/[^\d]/g, '');
-                const waNumber = cleanWaDigits.startsWith('0') && cleanWaDigits.length === 11
-                  ? `92${cleanWaDigits.slice(1)}`
-                  : cleanWaDigits;
+                const waNumber = formatPhoneNumberForWhatsApp(group.phone);
 
                 return (
                   <div
@@ -1005,7 +1034,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
             <p className="text-xs text-slate-500 max-w-sm mx-auto">
               Add used mobile stock using "+ Add Used Mobile" — it will automatically select your Used category with Condition grades.
             </p>
-            {canEdit && (
+            {canAddUsedMobile && (
               <button
                 type="button"
                 onClick={onOpenAddUsedStock}
@@ -1094,26 +1123,31 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                       </div>
 
                       {/* Seller Customer Photo + Name + Phone strip */}
-                      {(item.purchasedFrom || item.purchasedPhone || item.purchasedCustomerImage) && (
+                      {canViewUsedCustomers && (variant?.purchasedFrom || item.purchasedFrom || variant?.purchasedPhone || item.purchasedPhone || variant?.purchasedCustomerImage || item.purchasedCustomerImage) && (() => {
+                        const sellerPhoto = variant?.purchasedCustomerImage || item.purchasedCustomerImage;
+                        const sellerName = variant?.purchasedFrom || item.purchasedFrom || 'Seller Customer';
+                        const sellerPhone = variant?.purchasedPhone || item.purchasedPhone;
+                        const sellerCnic = variant?.purchasedCnic || item.purchasedCnic;
+                        return (
                         <div className="mt-2 flex items-center gap-2 bg-purple-50/70 border border-purple-200/70 rounded-xl px-2 py-1.5">
-                          {item.purchasedCustomerImage ? (
+                          {sellerPhoto ? (
                             <button
                               type="button"
                               onClick={e => {
                                 e.stopPropagation();
                                 setZoomCustomer({
-                                  image: item.purchasedCustomerImage!,
-                                  name: item.purchasedFrom || 'Seller Customer',
-                                  phone: item.purchasedPhone,
-                                  cnic: item.purchasedCnic,
+                                  image: sellerPhoto,
+                                  name: sellerName,
+                                  phone: sellerPhone,
+                                  cnic: sellerCnic,
                                 });
                               }}
                               className="w-7 h-7 rounded-lg overflow-hidden border border-purple-200 shrink-0 cursor-pointer"
                               title="Tap to view Customer Picture"
                             >
                               <img
-                                src={item.purchasedCustomerImage}
-                                alt={item.purchasedFrom || 'Customer'}
+                                src={sellerPhoto}
+                                alt={sellerName}
                                 className="w-full h-full object-cover"
                                 referrerPolicy="no-referrer"
                               />
@@ -1125,16 +1159,17 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                           )}
                           <div className="min-w-0 flex-1 text-[10.5px]">
                             <span className="font-bold text-slate-800 block truncate">
-                              {item.purchasedFrom || 'Seller Customer'}
+                              {sellerName}
                             </span>
-                            {item.purchasedPhone && (
+                            {sellerPhone && (
                               <span className="text-slate-500 font-semibold tabular-nums block truncate">
-                                {item.purchasedPhone}
+                                {sellerPhone}
                               </span>
                             )}
                           </div>
                         </div>
-                      )}
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -1205,39 +1240,49 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
                           </div>
                         </td>
                         <td className="py-2.5 px-3">
-                          <div className="flex items-center gap-2">
-                            {item.purchasedCustomerImage ? (
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  setZoomCustomer({
-                                    image: item.purchasedCustomerImage!,
-                                    name: item.purchasedFrom || 'Customer',
-                                    phone: item.purchasedPhone,
-                                    cnic: item.purchasedCnic,
-                                  });
-                                }}
-                                className="w-7 h-7 rounded-lg overflow-hidden border border-purple-200 shrink-0 cursor-pointer"
-                                title="View Customer Photo"
-                              >
-                                <img
-                                  src={item.purchasedCustomerImage}
-                                  alt={item.purchasedFrom || 'Customer'}
-                                  className="w-full h-full object-cover"
-                                  referrerPolicy="no-referrer"
-                                />
-                              </button>
-                            ) : null}
-                            <div className="min-w-0">
-                              <span className="font-bold text-slate-800 block truncate max-w-[140px]">
-                                {item.purchasedFrom || '—'}
-                              </span>
-                              {item.purchasedPhone && (
-                                <span className="text-[10px] text-slate-500 block">{item.purchasedPhone}</span>
-                              )}
-                            </div>
-                          </div>
+                          {canViewUsedCustomers ? (() => {
+                            const sellerPhoto = variant?.purchasedCustomerImage || item.purchasedCustomerImage;
+                            const sellerName = variant?.purchasedFrom || item.purchasedFrom;
+                            const sellerPhone = variant?.purchasedPhone || item.purchasedPhone;
+                            const sellerCnic = variant?.purchasedCnic || item.purchasedCnic;
+                            return (
+                              <div className="flex items-center gap-2">
+                                {sellerPhoto ? (
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      setZoomCustomer({
+                                        image: sellerPhoto,
+                                        name: sellerName || 'Customer',
+                                        phone: sellerPhone,
+                                        cnic: sellerCnic,
+                                      });
+                                    }}
+                                    className="w-7 h-7 rounded-lg overflow-hidden border border-purple-200 shrink-0 cursor-pointer"
+                                    title="View Customer Photo"
+                                  >
+                                    <img
+                                      src={sellerPhoto}
+                                      alt={sellerName || 'Customer'}
+                                      className="w-full h-full object-cover"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  </button>
+                                ) : null}
+                                <div className="min-w-0">
+                                  <span className="font-bold text-slate-800 block truncate max-w-[140px]">
+                                    {sellerName || '—'}
+                                  </span>
+                                  {sellerPhone && (
+                                    <span className="text-[10px] text-slate-500 block">{sellerPhone}</span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })() : (
+                            <span className="text-[10px] text-slate-400">Restricted</span>
+                          )}
                         </td>
                         <td className="py-2.5 px-3">
                           {condition ? (
@@ -1287,7 +1332,7 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
       </div>
 
       {/* Floating Bottom Blue Pill CTA */}
-      {canEdit && (
+      {canAddUsedMobile && (
         <button
           type="button"
           onClick={onOpenAddUsedStock}
@@ -1373,6 +1418,13 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
         variant={selectedReceipt?.variant || null}
         settings={settings}
         supplierPurchases={supplierPurchases}
+        inventory={inventory}
+        imeiRecords={imeiRecords}
+        sales={sales}
+        salesReturns={salesReturns}
+        canViewCost={canViewProfitAndTotals}
+        canViewUsedCustomers={canViewUsedCustomers}
+        canPrintOrShareInvoice={canPrintOrShareInvoice}
         onEditItem={
           canEdit
             ? it => {

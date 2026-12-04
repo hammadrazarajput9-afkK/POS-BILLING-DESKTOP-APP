@@ -225,46 +225,138 @@ export interface ImeiValidationResult {
  * 4. Duplicate IMEIs within the same form/input list are blocked.
  * 5. Cross-checks sales returns to prevent re-entering returned stock as new items.
  */
+const normalizeCategoryToken = (cat?: string): string =>
+  (cat || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
 export function isUsedAndroidCategory(cat?: string): boolean {
-  const c = (cat || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const c = normalizeCategoryToken(cat);
   if (!c) return false;
-  return c.includes('used') && c.includes('android');
+  return (c.includes('used') && c.includes('android')) || c === 'usedandroid';
 }
 
 export function isUsedCategory(cat?: string): boolean {
-  const c = (cat || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const c = normalizeCategoryToken(cat);
   if (!c) return false;
   return (
     c.includes('used') ||
+    c.includes('2nd hand') ||
     c.includes('second hand') ||
-    c.includes('second-hand') ||
-    c.includes('pre-owned') ||
+    c.includes('pre owned') ||
     c.includes('preowned') ||
     c.includes('refurbished')
   );
 }
 
 /**
- * Resolves the active Used Mobile category from existing user categories (e.g. "USED ANDROID")
- * so adding a used mobile defaults to the user's existing category instead of creating duplicates.
+ * Resolves the active Used Mobile category from existing user categories (e.g. "USED ANDROID", "Used Mobile")
+ * so adding a used mobile defaults to the user's exact existing category instead of creating duplicates.
  */
 export function resolveUsedCategoryName(
   categories: string[] = [],
   fallbackName: string = 'USED ANDROID'
 ): string {
   const cleanList = (categories || []).map(c => (c || '').trim()).filter(Boolean);
-  const exactUsedAndroid = cleanList.find(
-    c => c.toLowerCase().replace(/\s+/g, ' ') === 'used android'
-  );
+  const exactUsedAndroid = cleanList.find(c => {
+    const n = normalizeCategoryToken(c);
+    return n === 'used android' || n === 'usedandroid';
+  });
   if (exactUsedAndroid) return exactUsedAndroid;
 
   const anyUsedAndroid = cleanList.find(c => isUsedAndroidCategory(c));
   if (anyUsedAndroid) return anyUsedAndroid;
 
+  const exactUsedMobile = cleanList.find(c => {
+    const n = normalizeCategoryToken(c);
+    return n === 'used mobile' || n === 'used mobiles' || n === 'used phone' || n === 'used phones';
+  });
+  if (exactUsedMobile) return exactUsedMobile;
+
   const anyUsed = cleanList.find(c => isUsedCategory(c));
   if (anyUsed) return anyUsed;
 
   return fallbackName;
+}
+
+export interface PriceHierarchyValidationResult {
+  valid: boolean;
+  error?: string;
+  invalidField?: 'cost' | 'wholesale' | 'sale';
+}
+
+/**
+ * Enforces strict price hierarchy: Cost Price < Wholesale Price < Sale Price.
+ * Checks each pair whenever both numeric values are provided.
+ */
+export function validatePriceHierarchy({
+  costPrice,
+  wholesalePrice,
+  salePrice,
+  label,
+}: {
+  costPrice: number | '' | undefined | null;
+  wholesalePrice?: number | '' | undefined | null;
+  salePrice?: number | '' | undefined | null;
+  label?: string;
+}): PriceHierarchyValidationResult {
+  const prefix = label ? `${label}: ` : '';
+  const hasCost =
+    costPrice !== '' &&
+    costPrice !== undefined &&
+    costPrice !== null &&
+    Number.isFinite(Number(costPrice));
+  const hasWs =
+    wholesalePrice !== '' &&
+    wholesalePrice !== undefined &&
+    wholesalePrice !== null &&
+    Number.isFinite(Number(wholesalePrice));
+  const hasSale =
+    salePrice !== '' &&
+    salePrice !== undefined &&
+    salePrice !== null &&
+    Number.isFinite(Number(salePrice));
+
+  const cost = hasCost ? Number(costPrice) : 0;
+  const ws = hasWs ? Number(wholesalePrice) : 0;
+  const sale = hasSale ? Number(salePrice) : 0;
+
+  if (hasCost && cost < 0) {
+    return { valid: false, invalidField: 'cost', error: `${prefix}Cost Price cannot be negative.` };
+  }
+  if (hasWs && ws < 0) {
+    return { valid: false, invalidField: 'wholesale', error: `${prefix}Wholesale Price cannot be negative.` };
+  }
+  if (hasSale && sale < 0) {
+    return { valid: false, invalidField: 'sale', error: `${prefix}Sale Price cannot be negative.` };
+  }
+
+  if (hasCost && hasWs && ws <= cost) {
+    return {
+      valid: false,
+      invalidField: 'wholesale',
+      error: `${prefix}Wholesale Price (${ws.toLocaleString()}) must be strictly greater than Cost Price (${cost.toLocaleString()}).`,
+    };
+  }
+  if (hasCost && hasSale && sale <= cost) {
+    return {
+      valid: false,
+      invalidField: 'sale',
+      error: `${prefix}Sale Price (${sale.toLocaleString()}) must be strictly greater than Cost Price (${cost.toLocaleString()}).`,
+    };
+  }
+  if (hasWs && hasSale && sale <= ws) {
+    return {
+      valid: false,
+      invalidField: 'sale',
+      error: `${prefix}Sale Price (${sale.toLocaleString()}) must be strictly greater than Wholesale Price (${ws.toLocaleString()}).`,
+    };
+  }
+
+  return { valid: true };
 }
 
 /**

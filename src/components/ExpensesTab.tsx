@@ -46,6 +46,8 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
 }) => {
   const { showToast } = useToast();
   const canManage = permissions?.canManageExpenses ?? true;
+  const canManageCategories = permissions?.canManageExpenseCategories ?? canManage;
+  const canExportFinance = permissions?.canExportFinance ?? true;
   const canDelete = permissions?.canDeleteExpenses ?? isAdmin;
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [expenseToDelete, setExpenseToDelete] = useState<ExpenseItem | null>(null);
@@ -158,7 +160,7 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {canManage && onOpenManageCategories && (
+              {canManageCategories && onOpenManageCategories && (
                 <button
                   type="button"
                   onClick={onOpenManageCategories}
@@ -170,7 +172,7 @@ const ExpensesTabComponent: React.FC<ExpensesTabProps> = ({
                 </button>
               )}
 
-              {onOpenPdfReport && (
+              {canExportFinance && onOpenPdfReport && (
                 <button
                   type="button"
                   onClick={onOpenPdfReport}

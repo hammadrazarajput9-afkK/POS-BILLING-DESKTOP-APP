@@ -66,7 +66,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Truck,
       visible: effectivePerms.canManagePurchases,
     },
-    { id: 'barcode', label: 'Barcode Generator', icon: Barcode, visible: effectivePerms.canViewInventory },
+    { id: 'barcode', label: 'Barcode Generator', icon: Barcode, visible: effectivePerms.canViewInventory && effectivePerms.canUseBarcodeGenerator !== false },
     { id: 'khata', label: 'Customer Ledger (Credit)', icon: BookOpen, visible: effectivePerms.canManageKhata },
     { id: 'expenses', label: 'Daily Expense', icon: Receipt, visible: effectivePerms.canManageExpenses },
     { id: 'dailyClosing', label: 'Daily Closing', icon: Calculator, visible: effectivePerms.canManageDailyClosing },

@@ -29,6 +29,7 @@ import { useToast } from './Toast';
 import { getEffectiveSaleFigures } from '../utils/profitCalculator';
 import { getInventoryItemValuation } from '../utils/inventoryValuation';
 import { RolePermissions } from '../types';
+import { openWhatsAppUrl } from '../utils/whatsappInvoice';
 
 interface ReportsTabProps {
   data: AppData;
@@ -76,9 +77,13 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
   const shopName = data.settings.shopName;
   const isAdminRole = (data.currentRole || 'admin') === 'admin';
   const canViewFinancials = permissions?.canViewCostAndProfit ?? isAdminRole;
-  const canEditSalePerm = permissions?.canCreateSale ?? true;
+  const canEditSalePerm = permissions
+    ? (permissions.canEditCompletedSale ?? permissions.canCreateSale)
+    : true;
   const canDeleteSalePerm = permissions?.canDeleteSale ?? isAdminRole;
   const canReturnPerm = permissions?.canProcessReturns ?? true;
+  const canExportReports = permissions?.canExportReports ?? true;
+  const canPrintOrShareInvoicePerm = permissions?.canPrintOrShareInvoice ?? true;
 
   const [activeReportModal, setActiveReportModal] = useState<ReportType | null>(null);
   const [reportSearch, setReportSearch] = useState('');
@@ -468,7 +473,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
     lines.push(`\nCreated by HAMMAD RAZA DEVELOPMENT`);
 
     const encoded = encodeURIComponent(lines.join('\n'));
-    window.open(`https://api.whatsapp.com/send?text=${encoded}`, '_blank');
+    openWhatsAppUrl(`https://api.whatsapp.com/send?text=${encoded}`);
   };
 
   const reportModules: {
@@ -945,14 +950,16 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                         </td>
                         <td className="py-2.5 px-3 text-center whitespace-nowrap">
                           <div className="flex items-center justify-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => onViewReceipt(sale)}
-                              className="p-1.5 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
-                              title="Print Receipt"
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                            </button>
+                            {canPrintOrShareInvoicePerm && (
+                              <button
+                                type="button"
+                                onClick={() => onViewReceipt(sale)}
+                                className="p-1.5 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                                title="Print Receipt"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             {canEditSalePerm && onEditSale && sale.status !== 'CANCELLED' && (
                               <button
                                 type="button"
@@ -1114,25 +1121,27 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleShareWhatsAppReport(activeReportModal)}
-                    className="h-8.5 px-2.5 sm:px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer"
-                    title="Share on WhatsApp"
-                  >
-                    <Share2 className="w-3.5 h-3.5 shrink-0" />
-                    <span className="hidden sm:inline">WhatsApp</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handlePrintCurrentReport}
-                    className="h-8.5 px-2.5 sm:px-3 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer"
-                  >
-                    <Printer className="w-3.5 h-3.5 shrink-0" />
-                    <span>Print PDF</span>
-                  </button>
-                </div>
+                {canExportReports && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleShareWhatsAppReport(activeReportModal)}
+                      className="h-8.5 px-2.5 sm:px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer"
+                      title="Share on WhatsApp"
+                    >
+                      <Share2 className="w-3.5 h-3.5 shrink-0" />
+                      <span className="hidden sm:inline">WhatsApp</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handlePrintCurrentReport}
+                      className="h-8.5 px-2.5 sm:px-3 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5 shrink-0" />
+                      <span>Print PDF</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Compact Report Switcher, Period Bar & Search */}
@@ -1485,14 +1494,18 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                       : `+${currency} ${getEffectiveSaleFigures(s).profit.toLocaleString()}`}
                                   </td>
                                   <td className="py-2 px-3 text-center">
-                                    <button
-                                      type="button"
-                                      onClick={() => onViewReceipt(s)}
-                                      className="p-1 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
-                                      title="View Wholesale Receipt"
-                                    >
-                                      <Printer className="w-3.5 h-3.5" />
-                                    </button>
+                                    {canPrintOrShareInvoicePerm ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => onViewReceipt(s)}
+                                        className="p-1 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                                        title="View Wholesale Receipt"
+                                      >
+                                        <Printer className="w-3.5 h-3.5" />
+                                      </button>
+                                    ) : (
+                                      <span className="text-slate-300">—</span>
+                                    )}
                                   </td>
                                 </tr>
                               ))
@@ -1562,14 +1575,18 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                                     : `+${currency} ${eff.profit.toLocaleString()}`}
                                 </td>
                                 <td className="py-2 px-3 text-center">
-                                  <button
-                                    type="button"
-                                    onClick={() => onViewReceipt(s)}
-                                    className="p-1 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
-                                    title="View Receipt"
-                                  >
-                                    <Printer className="w-3.5 h-3.5" />
-                                  </button>
+                                  {canPrintOrShareInvoicePerm ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onViewReceipt(s)}
+                                      className="p-1 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                                      title="View Receipt"
+                                    >
+                                      <Printer className="w-3.5 h-3.5" />
+                                    </button>
+                                  ) : (
+                                    <span className="text-slate-300">—</span>
+                                  )}
                                 </td>
                               </tr>
                             );

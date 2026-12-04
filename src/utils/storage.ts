@@ -759,6 +759,7 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
       purchasedCustomerImageHash: typeof item.purchasedCustomerImageHash === 'string' ? item.purchasedCustomerImageHash : undefined,
       purchasedCnic: typeof item.purchasedCnic === 'string' ? item.purchasedCnic : undefined,
       variants: Array.isArray(item.variants) ? (item.variants as any) : undefined,
+      usedPurchaseHistory: Array.isArray(item.usedPurchaseHistory) ? (item.usedPurchaseHistory as any) : undefined,
     })),
     khata: rawKhata.map((cust) => ({
       id: typeof cust.id === 'string' ? cust.id : generateEntityId('KHT'),
@@ -5000,11 +5001,22 @@ export function mergeAppData(local: AppData, remote: Partial<AppData>): AppData 
       i => i.updatedAt || i.createdAt,
       (ex, inc) => {
         const { winner, loser } = pickByTime(ex, inc, x => x.updatedAt || x.createdAt);
+        const combinedHistory = [
+          ...(Array.isArray(winner.usedPurchaseHistory) ? winner.usedPurchaseHistory : []),
+          ...(Array.isArray(loser.usedPurchaseHistory) ? loser.usedPurchaseHistory : []),
+        ];
+        const historyMap = new Map<string, any>();
+        for (const rec of combinedHistory) {
+          if (rec && rec.id && !historyMap.has(rec.id)) {
+            historyMap.set(rec.id, rec);
+          }
+        }
         return {
           ...loser,
           ...winner,
           image: winner.image || loser.image,
           purchasedCustomerImage: winner.purchasedCustomerImage || loser.purchasedCustomerImage,
+          usedPurchaseHistory: historyMap.size > 0 ? Array.from(historyMap.values()) : undefined,
         };
       }
     ),

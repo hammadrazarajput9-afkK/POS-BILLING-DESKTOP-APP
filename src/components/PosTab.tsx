@@ -12,6 +12,7 @@ import {
   ImeiRecord,
   SupplierPurchase,
   SalesReturnRecord,
+  RolePermissions,
 } from '../types';
 import {
   Search,
@@ -51,6 +52,7 @@ import {
   playErrorAlertFeedback,
 } from '../utils/imeiManager';
 import { InvoiceShareModal } from './InvoiceShareModal';
+import { openWhatsAppUrl } from '../utils/whatsappInvoice';
 import { smartFilterAndSort, smartMatch, smartSearchScore } from '../utils/smartSearch';
 import { SavedPhoneContact, buildMergedContactDirectory } from '../utils/phoneContacts';
 import { PhoneContactInput, useSavedPhoneContacts } from './PhoneContactInput';
@@ -66,6 +68,7 @@ interface PosTabProps {
   khataCustomers?: KhataCustomer[];
   onlineAccounts?: OnlineAccount[];
   settings?: ShopSettings;
+  permissions?: RolePermissions;
   posPreferences?: Record<string, any>;
   onOpenPosSettings?: () => void;
   onCompleteSale: (sale: SaleRecord) => void;
@@ -146,6 +149,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   categories,
   khataCustomers = [],
   settings,
+  permissions,
   onOpenPosSettings,
   onCompleteSale,
   onCompleteEditedSale,
@@ -161,6 +165,16 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   onBackToHome,
 }) => {
   const { showToast } = useToast();
+  const canUseWholesale = permissions?.canUseWholesaleMode ?? true;
+  const canEditWholesaleRate = permissions?.canEditWholesaleRate ?? canUseWholesale;
+  const canApplyDiscount = permissions?.canApplyDiscount ?? true;
+  const canCreateCreditSale = permissions?.canCreateCreditSale ?? true;
+  const canViewSaleHistory = permissions?.canViewSaleHistory ?? true;
+  const canEditCompletedSale = permissions
+    ? (permissions.canEditCompletedSale ?? permissions.canCreateSale)
+    : true;
+  const canPrintOrShareInvoice = permissions?.canPrintOrShareInvoice ?? true;
+  const canExportSalesReport = permissions?.canExportSalesReport ?? true;
   const [search, setSearch] = useState('');
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
   const productGridRef = React.useRef<HTMLDivElement | null>(null);
@@ -274,7 +288,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     if (settings?.address) text += `\n📍 *Address:* ${settings.address}`;
 
     const url = `https://wa.me/?text=${encodeURIComponent(text)}`;
-    window.open(url, '_blank');
+    openWhatsAppUrl(url);
   };
 
   // Lock background body scroll when mobile cart drawer is open
@@ -823,7 +837,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
     }
 
     const encoded = encodeURIComponent(text);
-    window.open(`https://wa.me/?text=${encoded}`, '_blank');
+    openWhatsAppUrl(`https://wa.me/?text=${encoded}`);
   };
 
   // Persistent Form Draft State
@@ -844,6 +858,31 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   const discount = draft.discount !== undefined ? draft.discount : '';
   const amountPaid = draft.amountPaid !== undefined ? draft.amountPaid : '';
   const billNote = draft.billNote || '';
+
+  // Keep restricted POS modes synced safely if admin revokes a permission mid-session
+  React.useEffect(() => {
+    if (!canUseWholesale && saleMode === 'wholesale') {
+      setDraft(prev => ({ ...prev, saleMode: 'retail' }));
+    }
+  }, [canUseWholesale, saleMode, setDraft]);
+
+  React.useEffect(() => {
+    if (!canCreateCreditSale && invoiceType === 'credit') {
+      setDraft(prev => ({ ...prev, invoiceType: 'cash' }));
+    }
+  }, [canCreateCreditSale, invoiceType, setDraft]);
+
+  React.useEffect(() => {
+    if (!canApplyDiscount && discount !== '' && Number(discount) !== 0) {
+      setDraft(prev => ({ ...prev, discount: '' }));
+    }
+  }, [canApplyDiscount, discount, setDraft]);
+
+  React.useEffect(() => {
+    if (!canViewSaleHistory && posSubTab === 'history') {
+      setPosSubTab('billing');
+    }
+  }, [canViewSaleHistory, posSubTab]);
 
   const editingOriginalSale = useMemo(() => {
     if (!draft.editingOriginalInvNo) return null;
@@ -1768,7 +1807,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          {!isMobile && onOpenPdfReport && (
+          {!isMobile && canExportSalesReport && onOpenPdfReport && (
             <button
               type="button"
               onClick={onOpenPdfReport}
@@ -1951,7 +1990,7 @@ const PosTabComponent: React.FC<PosTabProps> = ({
 
         {/* Customer & Payment Mode Card */}
         <div className={`bg-white/75 rounded-xl border border-slate-200/75 shadow-2xs ${isMobile ? 'p-2 space-y-1.5' : 'p-2.5 space-y-2'}`}>
-          <div className="grid grid-cols-2 gap-1 bg-slate-100/90 p-0.5 rounded-xl">
+          <div className={`grid ${canCreateCreditSale ? 'grid-cols-2' : 'grid-cols-1'} gap-1 bg-slate-100/90 p-0.5 rounded-xl`}>
             <button
               type="button"
               onClick={() => setInvoiceType('cash')}
@@ -1965,18 +2004,20 @@ const PosTabComponent: React.FC<PosTabProps> = ({
               <span>Cash Bill</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setInvoiceType('credit')}
-              className={`py-1 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${isMobile ? 'min-h-[30px]' : 'min-h-[34px]'} ${
-                invoiceType === 'credit'
-                  ? 'bg-purple-600 text-white shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <BookOpen className="w-3.5 h-3.5" />
-              <span>Credit / Khata</span>
-            </button>
+            {canCreateCreditSale && (
+              <button
+                type="button"
+                onClick={() => setInvoiceType('credit')}
+                className={`py-1 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${isMobile ? 'min-h-[30px]' : 'min-h-[34px]'} ${
+                  invoiceType === 'credit'
+                    ? 'bg-purple-600 text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Credit / Khata</span>
+              </button>
+            )}
           </div>
 
           {khataCustomers.length > 0 && (
@@ -2139,31 +2180,37 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                       <span className="text-[10px] font-extrabold text-purple-800 uppercase tracking-wide shrink-0">
                         W/S Rate ({currency})
                       </span>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min="0"
-                          value={item.customWholesalePrice !== undefined ? item.customWholesalePrice : unitPrice}
-                          onChange={e =>
-                            updateCartItemWholesalePrice(
-                              item.id,
-                              item.selectedVariantId,
-                              e.target.value
-                            )
-                          }
-                          className="compact-mobile-input w-24 text-right bg-white border border-purple-300 rounded-md px-2 py-0.5 tabular-nums font-extrabold text-xs text-purple-900 focus:outline-none focus:border-purple-600"
-                        />
-                        {item.customWholesalePrice !== undefined && (
-                          <button
-                            type="button"
-                            onClick={() => resetCartItemWholesalePrice(item.id, item.selectedVariantId)}
-                            className="p-1 rounded-md text-purple-600 hover:bg-purple-100 cursor-pointer"
-                            title="Reset to default wholesale rate"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                          </button>
-                        )}
-                      </div>
+                      {canEditWholesaleRate ? (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min="0"
+                            value={item.customWholesalePrice !== undefined ? item.customWholesalePrice : unitPrice}
+                            onChange={e =>
+                              updateCartItemWholesalePrice(
+                                item.id,
+                                item.selectedVariantId,
+                                e.target.value
+                              )
+                            }
+                            className="compact-mobile-input w-24 text-right bg-white border border-purple-300 rounded-md px-2 py-0.5 tabular-nums font-extrabold text-xs text-purple-900 focus:outline-none focus:border-purple-600"
+                          />
+                          {item.customWholesalePrice !== undefined && (
+                            <button
+                              type="button"
+                              onClick={() => resetCartItemWholesalePrice(item.id, item.selectedVariantId)}
+                              className="p-1 rounded-md text-purple-600 hover:bg-purple-100 cursor-pointer"
+                              title="Reset to default wholesale rate"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="tabular-nums font-extrabold text-xs text-purple-900">
+                          {currency} {unitPrice.toLocaleString()} (Fixed)
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -2265,17 +2312,19 @@ const PosTabComponent: React.FC<PosTabProps> = ({
               </span>
             </div>
 
-            <div className="flex justify-between items-center">
-              <span>Discount ({currency}):</span>
-              <input
-                type="number"
-                min="0"
-                value={discount}
-                onChange={e => setDiscount(e.target.value === '' ? '' : Number(e.target.value))}
-                placeholder="0"
-                className="compact-mobile-input w-24 text-right bg-white border border-slate-200/80 rounded-lg px-2 py-0.5 tabular-nums font-bold text-xs focus:outline-none focus:border-blue-600"
-              />
-            </div>
+            {canApplyDiscount && (
+              <div className="flex justify-between items-center">
+                <span>Discount ({currency}):</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={discount}
+                  onChange={e => setDiscount(e.target.value === '' ? '' : Number(e.target.value))}
+                  placeholder="0"
+                  className="compact-mobile-input w-24 text-right bg-white border border-slate-200/80 rounded-lg px-2 py-0.5 tabular-nums font-bold text-xs focus:outline-none focus:border-blue-600"
+                />
+              </div>
+            )}
 
             {previousKhataBalance > 0 ? (
               <div className="space-y-1 pt-1 border-t border-slate-200/70">
@@ -2393,10 +2442,16 @@ const PosTabComponent: React.FC<PosTabProps> = ({
           <Printer className="w-4 h-4" />
           <span>
             {draft.editingOriginalInvNo
-              ? `Update Invoice #${draft.editingOriginalInvNo} & Print`
+              ? canPrintOrShareInvoice
+                ? `Update Invoice #${draft.editingOriginalInvNo} & Print`
+                : `Update Invoice #${draft.editingOriginalInvNo}`
               : invoiceType === 'credit'
-              ? 'Complete Credit Sale & Print Bill'
-              : 'Complete Sale & Print Bill'}
+              ? canPrintOrShareInvoice
+                ? 'Complete Credit Sale & Print Bill'
+                : 'Complete Credit Sale'
+              : canPrintOrShareInvoice
+              ? 'Complete Sale & Print Bill'
+              : 'Complete Sale'}
           </span>
         </button>
       </div>
@@ -2406,6 +2461,11 @@ const PosTabComponent: React.FC<PosTabProps> = ({
   const handleCheckout = () => {
     if (cart.length === 0) {
       showToast('Please add items to cart before checkout', 'warning');
+      return;
+    }
+
+    if (invoiceType === 'credit' && !canCreateCreditSale) {
+      showToast('Permission Denied: Credit / Khata sales are restricted for your role', 'error');
       return;
     }
 
@@ -2569,30 +2629,32 @@ const PosTabComponent: React.FC<PosTabProps> = ({
 
             <div className="flex items-center gap-1.5 shrink-0">
               {/* Compact Retail / Wholesale Mode Switcher */}
-              <div className="flex items-center p-0.5 rounded-xl bg-white/18 border border-white/25 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setSaleMode('retail')}
-                  className={`px-2 sm:px-2.5 py-1 rounded-lg text-[10.5px] sm:text-xs font-extrabold transition cursor-pointer whitespace-nowrap ${
-                    saleMode === 'retail'
-                      ? 'bg-white text-blue-700 shadow-xs'
-                      : 'text-white/80 hover:text-white'
-                  }`}
-                >
-                  Retail
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSaleMode('wholesale')}
-                  className={`px-2 sm:px-2.5 py-1 rounded-lg text-[10.5px] sm:text-xs font-extrabold transition cursor-pointer whitespace-nowrap ${
-                    saleMode === 'wholesale'
-                      ? 'bg-amber-300 text-slate-900 shadow-xs'
-                      : 'text-white/80 hover:text-white'
-                  }`}
-                >
-                  W/S
-                </button>
-              </div>
+              {canUseWholesale && (
+                <div className="flex items-center p-0.5 rounded-xl bg-white/18 border border-white/25 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setSaleMode('retail')}
+                    className={`px-2 sm:px-2.5 py-1 rounded-lg text-[10.5px] sm:text-xs font-extrabold transition cursor-pointer whitespace-nowrap ${
+                      saleMode === 'retail'
+                        ? 'bg-white text-blue-700 shadow-xs'
+                        : 'text-white/80 hover:text-white'
+                    }`}
+                  >
+                    Retail
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSaleMode('wholesale')}
+                    className={`px-2 sm:px-2.5 py-1 rounded-lg text-[10.5px] sm:text-xs font-extrabold transition cursor-pointer whitespace-nowrap ${
+                      saleMode === 'wholesale'
+                        ? 'bg-amber-300 text-slate-900 shadow-xs'
+                        : 'text-white/80 hover:text-white'
+                    }`}
+                  >
+                    W/S
+                  </button>
+                </div>
+              )}
 
               {onOpenSalesReturn && (
                 <button
@@ -2637,22 +2699,24 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={() => setPosSubTab('history')}
-                className={`relative pb-2 pt-1 text-xs sm:text-[13px] font-extrabold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
-                  posSubTab === 'history' ? 'text-white' : 'text-white/70 hover:text-white'
-                }`}
-              >
-                <FileText className="w-3.5 h-3.5" />
-                <span>History ({(sales || []).length})</span>
-                {posSubTab === 'history' && (
-                  <span className="absolute bottom-0 left-0 right-0 h-0.5 rounded-full bg-cyan-300" />
-                )}
-              </button>
+              {canViewSaleHistory && (
+                <button
+                  type="button"
+                  onClick={() => setPosSubTab('history')}
+                  className={`relative pb-2 pt-1 text-xs sm:text-[13px] font-extrabold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                    posSubTab === 'history' ? 'text-white' : 'text-white/70 hover:text-white'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>History ({(sales || []).length})</span>
+                  {posSubTab === 'history' && (
+                    <span className="absolute bottom-0 left-0 right-0 h-0.5 rounded-full bg-cyan-300" />
+                  )}
+                </button>
+              )}
             </div>
 
-            {onOpenPdfReport && (
+            {canExportSalesReport && onOpenPdfReport && (
               <button
                 type="button"
                 onClick={onOpenPdfReport}
@@ -3262,24 +3326,26 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={handlePrintHistoryReport}
-                    className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1 bg-white/80 hover:bg-white text-slate-700 border border-slate-200/80 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer h-8"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>Print Report</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleShareHistoryReport}
-                    className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1 bg-emerald-50/90 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer h-8"
-                  >
-                    <Share2 className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>WhatsApp</span>
-                  </button>
-                </div>
+                {canExportSalesReport && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handlePrintHistoryReport}
+                      className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1 bg-white/80 hover:bg-white text-slate-700 border border-slate-200/80 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer h-8"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Print Report</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleShareHistoryReport}
+                      className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1 bg-emerald-50/90 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-[11px] sm:text-xs font-bold transition cursor-pointer h-8"
+                    >
+                      <Share2 className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>WhatsApp</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -3448,25 +3514,29 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => onViewReceipt(sale)}
-                            className="h-8 w-8 inline-flex items-center justify-center bg-white/90 hover:bg-slate-100 text-slate-700 border border-slate-200/70 rounded-lg transition cursor-pointer"
-                            title="Print Invoice Bill"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                          </button>
+                          {canPrintOrShareInvoice && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onViewReceipt(sale)}
+                                className="h-8 w-8 inline-flex items-center justify-center bg-white/90 hover:bg-slate-100 text-slate-700 border border-slate-200/70 rounded-lg transition cursor-pointer"
+                                title="Print Invoice Bill"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                              </button>
 
-                          <button
-                            type="button"
-                            onClick={() => handleShareWhatsapp(sale)}
-                            className="h-8 w-8 inline-flex items-center justify-center bg-emerald-50/90 hover:bg-emerald-100 text-emerald-800 border border-emerald-200/70 rounded-lg transition cursor-pointer"
-                            title="Share Invoice on WhatsApp"
-                          >
-                            <Share2 className="w-3.5 h-3.5 text-emerald-600" />
-                          </button>
+                              <button
+                                type="button"
+                                onClick={() => handleShareWhatsapp(sale)}
+                                className="h-8 w-8 inline-flex items-center justify-center bg-emerald-50/90 hover:bg-emerald-100 text-emerald-800 border border-emerald-200/70 rounded-lg transition cursor-pointer"
+                                title="Share Invoice on WhatsApp"
+                              >
+                                <Share2 className="w-3.5 h-3.5 text-emerald-600" />
+                              </button>
+                            </>
+                          )}
 
-                          {!isCancelled && (
+                          {!isCancelled && canEditCompletedSale && (
                             <button
                               type="button"
                               onClick={() => handleOpenEditModal(sale)}
@@ -4133,15 +4203,17 @@ const PosTabComponent: React.FC<PosTabProps> = ({
                 </span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => handleWhatsAppShareProduct(selectedProductDetails)}
-                className="w-full sm:w-auto py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md transition cursor-pointer flex items-center justify-center gap-2 min-h-[42px]"
-                title="Share details with customer on WhatsApp"
-              >
-                <Share2 className="w-4 h-4" />
-                <span>Share WhatsApp</span>
-              </button>
+              {canPrintOrShareInvoice && (
+                <button
+                  type="button"
+                  onClick={() => handleWhatsAppShareProduct(selectedProductDetails)}
+                  className="w-full sm:w-auto py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md transition cursor-pointer flex items-center justify-center gap-2 min-h-[42px]"
+                  title="Share details with customer on WhatsApp"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Share WhatsApp</span>
+                </button>
+              )}
 
               <button
                 type="button"

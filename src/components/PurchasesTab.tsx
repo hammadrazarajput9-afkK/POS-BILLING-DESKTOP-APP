@@ -56,6 +56,8 @@ import {
   extractItemImeis,
   lookupCodeInSoftwareRecords,
   playErrorAlertFeedback,
+  isUsedCategory,
+  validatePriceHierarchy,
 } from '../utils/imeiManager';
 import { generateSinglePurchasePdf } from '../utils/pdfGenerator';
 import { sharePurchaseOnWhatsApp } from '../utils/whatsappInvoice';
@@ -127,7 +129,13 @@ export interface InwardDraftItem {
   imeis: string[];
   barcode: string;
   note?: string;
+  fromInventory?: boolean;
 }
+
+const isValid15DigitImei = (val?: string): boolean => /^\d{15}$/.test((val || '').trim());
+
+const normInwardProductKey = (val?: string): string =>
+  (val || '').replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase().replace(/\s+/g, ' ');
 
 const normInwardSpec = (val?: string): string =>
   (val || '').trim().toLowerCase().replace(/\s+/g, '');
@@ -218,6 +226,9 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const canEditMultiple = permissions?.canEditPurchaseMultipleTimes ?? isAdmin;
   const canReverse = permissions?.canReversePurchase ?? isAdmin;
   const canSeeCost = permissions?.canViewCostAndProfit ?? isAdmin;
+  const canEditPrices = permissions?.canEditPurchasePrices ?? true;
+  const canExportPurchases = permissions?.canExportPurchases ?? true;
+  const canAddNewProductPerm = permissions?.canAddNewProduct ?? true;
 
   const canSalesmanEditPurchase = (p: SupplierPurchase): boolean => {
     if (canEditMultiple) return true;
@@ -396,10 +407,21 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const itemsRef = React.useRef<InwardDraftItem[]>(items);
   itemsRef.current = items;
 
-  // Search existing inventory products for inward addition
+  const nonUsedActiveInventory = useMemo(
+    () => inventory.filter(inv => inv.status !== 'ARCHIVED' && !isUsedCategory(inv.category)),
+    [inventory]
+  );
+
+  const findActiveNonUsedDuplicateProduct = (rawName?: string): InventoryItem | undefined => {
+    const key = normInwardProductKey(rawName);
+    if (!key) return undefined;
+    return nonUsedActiveInventory.find(inv => normInwardProductKey(inv.name) === key);
+  };
+
+  // Search existing inventory products for inward addition (excludes ARCHIVED & Used Android categories)
   const filteredSearchInventory = useMemo(() => {
-    if (!productSearch.trim()) return inventory.slice(0, 8);
-    return smartFilterAndSort(inventory, productSearch, inv => {
+    if (!productSearch.trim()) return nonUsedActiveInventory.slice(0, 8);
+    return smartFilterAndSort(nonUsedActiveInventory, productSearch, inv => {
       const imeiStr = [
         inv.imei || '',
         ...(inv.imeis || []),
@@ -413,7 +435,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         secondary: [inv.ram, inv.storage, inv.color, specs, inv.barcode, imeiStr],
       };
     }).slice(0, 20);
-  }, [inventory, productSearch]);
+  }, [nonUsedActiveInventory, productSearch]);
 
   const resolveItemCategory = (rawCat?: string): string => {
     const clean = (rawCat || '').trim();
@@ -462,6 +484,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         imeis: [],
         barcode: '',
         note: '',
+        fromInventory: true,
       };
       const match = isAndroidCategory(resolvedCategory) && defaultRam && defaultStorage
         ? prev.find(o => doInwardRowsShareVariant(candidate, o))
@@ -680,6 +703,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         imeis: isMob ? nextImeis.slice(0, Math.min(100, q)) : [],
         barcode: it.barcode || '',
         note: it.note || '',
+        fromInventory: true,
       };
     });
 
@@ -724,6 +748,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         imeis: [],
         barcode: '',
         note: '',
+        fromInventory: false,
       },
     ]);
   };
@@ -987,6 +1012,16 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       targetIndex: imeiIdx,
     });
 
+    // Block shifting out if current slot received partial (<15 digit) input with separators
+    if (res.focusIndex !== null && res.focusIndex !== imeiIdx && !options?.skipFocus) {
+      const candidateVal = (res.nextImeis[imeiIdx] || '').trim();
+      if (candidateVal && !isValid15DigitImei(candidateVal)) {
+        res.nextImeis[imeiIdx] = '';
+        res.focusIndex = imeiIdx;
+        showToast('IMEI must be strictly 15 digits! Incomplete IMEI removed.', 'warning');
+      }
+    }
+
     const newlySetImei = res.nextImeis[imeiIdx]?.trim() || '';
     if (newlySetImei) {
       let isDuplicateInForm = false;
@@ -1038,8 +1073,40 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       showToast('1 IMEI per box enforced — extra IMEIs moved to next boxes.', 'info');
     }
 
-    if (res.focusIndex !== null && !options?.skipFocus) {
+    if (
+      res.focusIndex !== null &&
+      !options?.skipFocus &&
+      (res.focusIndex === imeiIdx || isValid15DigitImei(res.nextImeis[imeiIdx] || ''))
+    ) {
       focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${res.focusIndex}`);
+    }
+  };
+
+  const clearIncompletePurchaseImeiSlot = (itemIdx: number, imeiIdx: number, message: string) => {
+    setItems(prev => {
+      const copy = [...prev];
+      if (!copy[itemIdx]) return prev;
+      const item = { ...copy[itemIdx] };
+      const nextImeis = [...(item.imeis || [''])];
+      nextImeis[imeiIdx] = '';
+      item.imeis = nextImeis;
+      item.imei = nextImeis.filter(Boolean).join(', ');
+      copy[itemIdx] = item;
+      return copy;
+    });
+    showToast(message, 'warning');
+  };
+
+  const handleItemImeiBlur = (itemIdx: number, imeiIdx: number) => {
+    const val = (itemsRef.current[itemIdx]?.imeis?.[imeiIdx] || '').trim();
+    if (!val) return;
+    if (editingPurchaseId && activeSoldImeiMap.has(val.toLowerCase())) return;
+    if (!isValid15DigitImei(val)) {
+      clearIncompletePurchaseImeiSlot(
+        itemIdx,
+        imeiIdx,
+        `IMEI #${imeiIdx + 1} cleared — must be strictly 15 digits!`
+      );
     }
   };
 
@@ -1050,27 +1117,59 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   ) => {
     const currentVal = items[itemIdx]?.imeis?.[imeiIdx]?.trim() || '';
 
+    if (e.key === 'Tab' && !e.shiftKey) {
+      if (currentVal && !isValid15DigitImei(currentVal)) {
+        e.preventDefault();
+        e.stopPropagation();
+        clearIncompletePurchaseImeiSlot(
+          itemIdx,
+          imeiIdx,
+          `IMEI #${imeiIdx + 1} must be 15 digits! Incomplete numbers removed.`
+        );
+        focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${imeiIdx}`);
+      }
+      return;
+    }
+
     if (e.key === ' ' || e.key === ',' || e.key === ';') {
       e.preventDefault();
-      if (currentVal) {
-        const nextSameItem = document.getElementById(`purchase-item-imei-${itemIdx}-${imeiIdx + 1}`);
-        if (nextSameItem) {
-          nextSameItem.focus();
-          return;
-        }
-        const nextItemFirst = document.getElementById(`purchase-item-imei-${itemIdx + 1}-0`);
-        if (nextItemFirst) {
-          nextItemFirst.focus();
-          return;
-        }
-        showToast('1 box = 1 IMEI only! Increase Inward Qty for more IMEIs.', 'warning');
+      if (!currentVal) return;
+      if (!isValid15DigitImei(currentVal)) {
+        clearIncompletePurchaseImeiSlot(
+          itemIdx,
+          imeiIdx,
+          `IMEI #${imeiIdx + 1} must be 15 digits! Incomplete numbers removed.`
+        );
+        focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${imeiIdx}`);
+        return;
       }
+      const nextSameItem = document.getElementById(`purchase-item-imei-${itemIdx}-${imeiIdx + 1}`);
+      if (nextSameItem) {
+        nextSameItem.focus();
+        return;
+      }
+      const nextItemFirst = document.getElementById(`purchase-item-imei-${itemIdx + 1}-0`);
+      if (nextItemFirst) {
+        nextItemFirst.focus();
+        return;
+      }
+      showToast('1 box = 1 IMEI only! Increase Inward Qty for more IMEIs.', 'warning');
       return;
     }
 
     if (e.key === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
+
+      if (currentVal && !isValid15DigitImei(currentVal)) {
+        clearIncompletePurchaseImeiSlot(
+          itemIdx,
+          imeiIdx,
+          `IMEI #${imeiIdx + 1} must be 15 digits! Incomplete numbers removed.`
+        );
+        focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${imeiIdx}`);
+        return;
+      }
 
       if (currentVal) {
         showToast(`IMEI #${imeiIdx + 1} captured`, 'info');
@@ -1104,6 +1203,48 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
     const curItemImeis = [...(items[itemIdx]?.imeis || [''])];
     const currentBoxVal = (curItemImeis[imeiIdx] || '').trim();
 
+    const applyPastedDistribution = (targetSlot: number) => {
+      const res = distributeImeiInput({
+        rawValue: pasted,
+        currentImeis: curItemImeis,
+        targetIndex: targetSlot,
+      });
+      let removedIncomplete = 0;
+      const sanitizedNext = res.nextImeis.map((val, slotIdx) => {
+        const cleaned = (val || '').trim();
+        if (!cleaned) return '';
+        if (cleaned !== (curItemImeis[slotIdx] || '').trim() && !isValid15DigitImei(cleaned)) {
+          removedIncomplete++;
+          return '';
+        }
+        return cleaned;
+      });
+      setItems(prev => {
+        const copy = [...prev];
+        const item = { ...copy[itemIdx] };
+        item.imeis = sanitizedNext;
+        item.imei = sanitizedNext.filter(Boolean).join(', ');
+        copy[itemIdx] = item;
+        return copy;
+      });
+      if (removedIncomplete > 0) {
+        showToast('Only strictly 15-digit IMEIs are accepted — incomplete digits removed!', 'warning');
+      } else if (res.overflowCount > 0) {
+        showToast('1 box = 1 IMEI only! Extra IMEIs skipped — increase Inward Qty.', 'warning');
+      } else if (res.multipleDetected) {
+        showToast('IMEIs placed 1 per box cleanly!', 'success');
+      }
+      const nextTargetSlot =
+        removedIncomplete > 0 && !isValid15DigitImei(sanitizedNext[targetSlot])
+          ? targetSlot
+          : res.focusIndex !== null && (res.focusIndex === targetSlot || isValid15DigitImei(sanitizedNext[targetSlot]))
+          ? res.focusIndex
+          : null;
+      if (nextTargetSlot !== null) {
+        focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${nextTargetSlot}`);
+      }
+    };
+
     if (currentBoxVal.length >= 15 && !isAllSelected) {
       e.preventDefault();
       const nextEmptyIdx = curItemImeis.findIndex((im, idx) => idx > imeiIdx && !im.trim());
@@ -1111,52 +1252,12 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
         showToast('This box already holds 1 IMEI! Increase Inward Qty for more boxes.', 'warning');
         return;
       }
-      const res = distributeImeiInput({
-        rawValue: pasted,
-        currentImeis: curItemImeis,
-        targetIndex: nextEmptyIdx,
-      });
-      setItems(prev => {
-        const copy = [...prev];
-        const item = { ...copy[itemIdx] };
-        item.imeis = res.nextImeis;
-        item.imei = res.nextImeis.filter(Boolean).join(', ');
-        copy[itemIdx] = item;
-        return copy;
-      });
-      if (res.overflowCount > 0) {
-        showToast('1 box = 1 IMEI only! Extra IMEIs skipped — increase Inward Qty.', 'warning');
-      }
-      if (res.focusIndex !== null) {
-        focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${res.focusIndex}`);
-      }
+      applyPastedDistribution(nextEmptyIdx);
       return;
     }
 
     e.preventDefault();
-    const res = distributeImeiInput({
-      rawValue: pasted,
-      currentImeis: curItemImeis,
-      targetIndex: imeiIdx,
-    });
-    setItems(prev => {
-      const copy = [...prev];
-      const item = { ...copy[itemIdx] };
-      item.imeis = res.nextImeis;
-      item.imei = res.nextImeis.filter(Boolean).join(', ');
-      copy[itemIdx] = item;
-      return copy;
-    });
-
-    if (res.overflowCount > 0) {
-      showToast('1 box = 1 IMEI only! Extra IMEIs skipped — increase Inward Qty.', 'warning');
-    } else if (res.multipleDetected) {
-      showToast('IMEIs placed 1 per box cleanly!', 'success');
-    }
-
-    if (res.focusIndex !== null) {
-      focusPurchaseImeiSafely(`purchase-item-imei-${itemIdx}-${res.focusIndex}`);
-    }
+    applyPastedDistribution(imeiIdx);
   };
 
   const handleItemChange = (index: number, field: string, value: any) => {
@@ -1291,14 +1392,55 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
       return;
     }
 
-    // Collect all entered IMEIs across all inward items to validate uniqueness
+    // Block adding duplicate product names via manual New Row when already present in Inventory
+    if (!editingPurchaseId) {
+      for (const { item } of indexedValidItems) {
+        if (!item.fromInventory && !isUsedCategory(item.category)) {
+          const dupProd = findActiveNonUsedDuplicateProduct(item.name);
+          if (dupProd) {
+            showToast(
+              `"${item.name.trim()}" already exists in inventory (${dupProd.category})! Please select it from existing product search instead.`,
+              'error'
+            );
+            return;
+          }
+        }
+      }
+    }
+
+    // Enforce strict Cost < Wholesale < Sale price hierarchy across all inward rows
+    for (const { item } of indexedValidItems) {
+      const priceCheck = validatePriceHierarchy({
+        costPrice: item.costPrice,
+        wholesalePrice: item.wholesalePrice,
+        salePrice: item.salePrice,
+        label: item.name.trim(),
+      });
+      if (!priceCheck.valid) {
+        showToast(priceCheck.error || `Invalid prices for "${item.name.trim()}" (Cost < Wholesale < Sale required)`, 'error');
+        return;
+      }
+    }
+
+    // Collect all entered IMEIs across all inward items and enforce strictly 15-digit IMEIs
     const allInwardImeis: string[] = [];
     for (const { item } of indexedValidItems) {
-      if (item.imeis && item.imeis.length > 0) {
-        allInwardImeis.push(...item.imeis.map(s => s.trim()).filter(Boolean));
-      } else if (item.imei) {
-        allInwardImeis.push(...item.imei.split(',').map(s => s.trim()).filter(Boolean));
+      const rowImeis =
+        item.imeis && item.imeis.length > 0
+          ? item.imeis.map(s => s.trim()).filter(Boolean)
+          : item.imei
+          ? item.imei.split(',').map(s => s.trim()).filter(Boolean)
+          : [];
+      for (const im of rowImeis) {
+        if (!isValid15DigitImei(im)) {
+          showToast(
+            `Invalid IMEI "${im}" in ${item.name.trim()} — every IMEI must be strictly 15 digits!`,
+            'error'
+          );
+          return;
+        }
       }
+      allInwardImeis.push(...rowImeis);
     }
 
     const originalPurchase = editingPurchaseId
@@ -2005,7 +2147,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           <SlidersHorizontal className="w-4 h-4" />
         </button>
 
-        {canViewSupplierMoney && onOpenPdfReport && (
+        {canViewSupplierMoney && canExportPurchases && onOpenPdfReport && (
           <button
             type="button"
             onClick={onOpenPdfReport}
@@ -2678,15 +2820,17 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                     <Plus className="w-3.5 h-3.5" />
                     <span>New Row</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsStockModalOpen(true)}
-                    className="h-9 inline-flex items-center gap-1 px-3 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-emerald-600/20 transition cursor-pointer shrink-0 active:scale-95"
-                    title="Register a new product directly into Inventory"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Product</span>
-                  </button>
+                  {canAddNewProductPerm && (
+                    <button
+                      type="button"
+                      onClick={() => setIsStockModalOpen(true)}
+                      className="h-9 inline-flex items-center gap-1 px-3 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-emerald-600/20 transition cursor-pointer shrink-0 active:scale-95"
+                      title="Register a new product directly into Inventory"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Product</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Selected Inward Products Fluid Liquid Cards */}
@@ -2727,8 +2871,47 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                 placeholder="e.g. Galaxy A15, Nokia 105..."
                                 value={item.name}
                                 onChange={e => handleItemChange(idx, 'name', e.target.value)}
-                                className="compact-mobile-input w-full px-2.5 h-8.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-900 focus:outline-none focus:border-blue-600"
+                                className={`compact-mobile-input w-full px-2.5 h-8.5 bg-white border rounded-lg text-xs font-bold text-slate-900 focus:outline-none ${
+                                  !editingPurchaseId &&
+                                  !item.fromInventory &&
+                                  !isUsedCategory(item.category) &&
+                                  findActiveNonUsedDuplicateProduct(item.name)
+                                    ? 'border-rose-500 ring-1 ring-rose-300 focus:border-rose-600'
+                                    : 'border-slate-200 focus:border-blue-600'
+                                }`}
                               />
+                              {!editingPurchaseId &&
+                                !item.fromInventory &&
+                                !isUsedCategory(item.category) &&
+                                (() => {
+                                  const dup = findActiveNonUsedDuplicateProduct(item.name);
+                                  if (!dup) return null;
+                                  return (
+                                    <div className="mt-1 flex items-center justify-between gap-1 text-[10px] font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded-md px-1.5 py-0.5">
+                                      <span className="truncate">
+                                        Exists in &ldquo;{dup.category}&rdquo;
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setItems(prev => {
+                                            const copy = [...prev];
+                                            copy[idx] = {
+                                              ...copy[idx],
+                                              name: dup.name,
+                                              category: resolveItemCategory(dup.category),
+                                              fromInventory: true,
+                                            };
+                                            return copy;
+                                          });
+                                        }}
+                                        className="px-1.5 py-0.5 rounded bg-blue-600 text-white hover:bg-blue-700 cursor-pointer shrink-0"
+                                      >
+                                        Use Existing
+                                      </button>
+                                    </div>
+                                  );
+                                })()}
                             </div>
 
                             <div className="sm:col-span-4">
@@ -2897,10 +3080,14 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                 min="0"
                                 placeholder="Cost price"
                                 value={item.costPrice}
+                                readOnly={!canEditPrices}
                                 onChange={e =>
+                                  canEditPrices &&
                                   handleItemChange(idx, 'costPrice', e.target.value === '' ? '' : Number(e.target.value))
                                 }
-                                className="compact-mobile-input w-full px-2 h-8 bg-white border border-slate-200 rounded-lg text-xs font-bold tabular-nums text-blue-700 focus:outline-none focus:border-blue-500"
+                                className={`compact-mobile-input w-full px-2 h-8 bg-white border border-slate-200 rounded-lg text-xs font-bold tabular-nums text-blue-700 focus:outline-none focus:border-blue-500 ${
+                                  !canEditPrices ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                                }`}
                               />
                             </div>
 
@@ -2913,10 +3100,14 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                 min="0"
                                 placeholder="Leave blank if unset"
                                 value={item.wholesalePrice ?? ''}
+                                readOnly={!canEditPrices}
                                 onChange={e =>
+                                  canEditPrices &&
                                   handleItemChange(idx, 'wholesalePrice', e.target.value === '' ? '' : Number(e.target.value))
                                 }
-                                className="compact-mobile-input w-full px-2 h-8 bg-purple-50/40 border border-purple-200 rounded-lg text-xs font-bold tabular-nums text-purple-800 focus:outline-none focus:border-purple-500"
+                                className={`compact-mobile-input w-full px-2 h-8 bg-purple-50/40 border border-purple-200 rounded-lg text-xs font-bold tabular-nums text-purple-800 focus:outline-none focus:border-purple-500 ${
+                                  !canEditPrices ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                                }`}
                               />
                             </div>
 
@@ -2929,10 +3120,14 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                 min="0"
                                 placeholder="Leave blank if unset"
                                 value={item.salePrice}
+                                readOnly={!canEditPrices}
                                 onChange={e =>
+                                  canEditPrices &&
                                   handleItemChange(idx, 'salePrice', e.target.value === '' ? '' : Number(e.target.value))
                                 }
-                                className="compact-mobile-input w-full px-2 h-8 bg-white border border-slate-200 rounded-lg text-xs font-semibold tabular-nums text-emerald-700 focus:outline-none focus:border-blue-500"
+                                className={`compact-mobile-input w-full px-2 h-8 bg-white border border-slate-200 rounded-lg text-xs font-semibold tabular-nums text-emerald-700 focus:outline-none focus:border-blue-500 ${
+                                  !canEditPrices ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                                }`}
                               />
                             </div>
 
@@ -2949,6 +3144,21 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                               />
                             </div>
                           </div>
+
+                          {(() => {
+                            const rowPriceRes = validatePriceHierarchy({
+                              costPrice: item.costPrice,
+                              wholesalePrice: item.wholesalePrice,
+                              salePrice: item.salePrice,
+                            });
+                            if (rowPriceRes.valid) return null;
+                            return (
+                              <div className="px-2.5 py-1 bg-rose-50 border border-rose-300 rounded-lg text-[10px] font-bold text-rose-700 flex items-center gap-1.5">
+                                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span>{rowPriceRes.error} (Cost &lt; Wholesale &lt; Sale required)</span>
+                              </div>
+                            );
+                          })()}
 
                           {/* Dynamic IMEI Boxes OR Barcode */}
                           {isMobile ? (
@@ -3017,6 +3227,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                                           onChange={e => handleItemImeiChange(idx, imIdx, e.target.value)}
                                           onKeyDown={e => handleItemImeiKeyDown(e, idx, imIdx)}
                                           onPaste={e => handleItemImeiPaste(e, idx, imIdx)}
+                                          onBlur={() => handleItemImeiBlur(idx, imIdx)}
                                           placeholder="15-digit IMEI"
                                           className={`w-full text-[11px] tabular-nums font-medium bg-transparent focus:outline-none ${
                                             isSoldInThisEdit ? 'text-amber-900 cursor-not-allowed' : ''
@@ -3559,7 +3770,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 flex-wrap">
-                {canViewSupplierMoney && (
+                {canViewSupplierMoney && canExportPurchases && (
                   <button
                     type="button"
                     onClick={() => handleDownloadSinglePdf(selectedPurchaseForView)}
@@ -3570,7 +3781,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                   </button>
                 )}
 
-                {canViewSupplierMoney && (
+                {canViewSupplierMoney && canExportPurchases && (
                   <button
                     type="button"
                     onClick={() => handleShareWhatsApp(selectedPurchaseForView)}
@@ -3832,6 +4043,13 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
             const expandedRows: InwardDraftItem[] = [];
 
             for (const it of itemsArray) {
+              if (!isUsedCategory(it.category) && findActiveNonUsedDuplicateProduct(it.name)) {
+                showToast(
+                  `"${it.name}" already exists in inventory! Select it from existing product search instead.`,
+                  'error'
+                );
+                return;
+              }
               if (it.variants && it.variants.length > 0) {
                 for (const v of it.variants) {
                   const q = Math.max(1, Number(v.qty) || 1);
@@ -3857,6 +4075,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                     imei: finalImeis.filter(Boolean).join(', '),
                     barcode: it.barcode || '',
                     note: v.note || it.note || '',
+                    fromInventory: false,
                   });
                 }
               } else {
@@ -3883,6 +4102,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
                   imei: finalImeis.filter(Boolean).join(', '),
                   barcode: it.barcode || '',
                   note: it.note || '',
+                  fromInventory: false,
                 });
               }
             }

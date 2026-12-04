@@ -142,7 +142,7 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
       icon: Barcode,
       iconGradient: 'bg-gradient-to-br from-sky-400/90 to-cyan-600/95 text-white shadow-md shadow-sky-500/25',
       glowTint: 'from-sky-400/20 via-transparent to-transparent',
-      visible: effectivePerms.canViewInventory,
+      visible: effectivePerms.canViewInventory && effectivePerms.canUseBarcodeGenerator !== false,
       action: () => onSelectTab('barcode'),
     },
     {
@@ -293,7 +293,7 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
             <span className="text-[11px] font-extrabold tracking-wider uppercase text-slate-500/90 dark:text-neutral-400">
               Used Devices Hub
             </span>
-            {effectivePerms.canEditInventory && (
+            {effectivePerms.canAddUsedMobile && (
               <button
                 type="button"
                 onClick={onOpenAddUsedStock}

@@ -122,8 +122,9 @@ const isTabAllowed = (tab: string, perms: RolePermissions): boolean => {
     case 'pos':
       return perms.canCreateSale;
     case 'inventory':
-    case 'barcode':
       return perms.canViewInventory;
+    case 'barcode':
+      return perms.canViewInventory && perms.canUseBarcodeGenerator !== false;
     case 'purchases':
       return perms.canManagePurchases;
     case 'khata':
@@ -3975,15 +3976,15 @@ function AppContent() {
 
   const handleOpenModal = (modal: 'stock' | 'khata' | 'expense') => {
     if (modal === 'stock') {
-      if (!effectivePermissions.canEditInventory) {
-        showToast('Permission Denied: Adding or editing stock is disabled for your role', 'error');
+      if (!(effectivePermissions.canAddNewProduct ?? effectivePermissions.canEditInventory)) {
+        showToast('Permission Denied: Adding stock is disabled for your role', 'error');
         return;
       }
       setEditStockItem(null);
       setStockInitialCategory(undefined);
       setStockModalOpen(true);
     } else if (modal === 'khata') {
-      if (!effectivePermissions.canManageKhata) {
+      if (!(effectivePermissions.canAddKhataCustomer ?? effectivePermissions.canManageKhata)) {
         showToast('Permission Denied: Adding Khata customers is disabled for your role', 'error');
         return;
       }
@@ -4275,8 +4276,8 @@ function AppContent() {
               onSelectTab={handleSelectTab}
               onOpenSettings={() => handleSelectTab('settings')}
               onOpenAddUsedStock={() => {
-                if (!effectivePermissions.canEditInventory) {
-                  showToast('Permission Denied: Adding stock is disabled for your role', 'error');
+                if (!(effectivePermissions.canAddUsedMobile ?? effectivePermissions.canEditInventory)) {
+                  showToast('Permission Denied: Adding used mobile stock is disabled for your role', 'error');
                   return;
                 }
                 setEditStockItem(null);
@@ -4329,12 +4330,13 @@ function AppContent() {
                 khataCustomers={data.khata || []}
                 onlineAccounts={data.onlineAccounts || []}
                 settings={data.settings}
+                permissions={effectivePermissions}
                 posPreferences={data.tabPreferences?.pos}
                 onOpenPosSettings={() => setTabSettingsModalOpen(true)}
                 onCompleteSale={handleCompleteSale}
                 onCompleteEditedSale={handleReplaceEditedSale}
                 onOpenAddStock={
-                  effectivePermissions.canEditInventory
+                  (effectivePermissions.canAddNewProduct ?? effectivePermissions.canEditInventory)
                     ? () => {
                         setEditStockItem(null);
                         setStockInitialCategory(undefined);
@@ -4342,7 +4344,11 @@ function AppContent() {
                       }
                     : undefined
                 }
-                onOpenPdfReport={() => handleOpenPdfReport('sales')}
+                onOpenPdfReport={
+                  (effectivePermissions.canExportSalesReport ?? true)
+                    ? () => handleOpenPdfReport('sales')
+                    : undefined
+                }
                 onOpenSalesReturn={effectivePermissions.canProcessReturns ? handleOpenSalesReturn : undefined}
                 onViewReceipt={sale => {
                   setActiveReceiptSale(sale);
@@ -4366,6 +4372,7 @@ function AppContent() {
                 stockAdjustments={data.stockAdjustments || []}
                 activities={data.activities || []}
                 sales={data.sales || []}
+                salesReturns={data.salesReturns || []}
                 supplierPurchases={data.supplierPurchases || []}
                 imeiRecords={data.imeiRecords || []}
                 isAdmin={(data.currentRole || 'admin') === 'admin'}
@@ -4426,8 +4433,14 @@ function AppContent() {
               />
             )}
 
-            {activeTab === 'barcode' && effectivePermissions.canViewInventory && (
-              <BarcodeGenerator inventory={data.inventory} settings={data.settings} />
+            {activeTab === 'barcode' &&
+              effectivePermissions.canViewInventory &&
+              effectivePermissions.canUseBarcodeGenerator !== false && (
+              <BarcodeGenerator
+                inventory={data.inventory}
+                settings={data.settings}
+                permissions={effectivePermissions}
+              />
             )}
 
             {activeTab === 'khata' && effectivePermissions.canManageKhata && (
@@ -4454,7 +4467,7 @@ function AppContent() {
                   setReceiptModalOpen(true);
                 }}
                 onEditSale={
-                  effectivePermissions.canCreateSale
+                  effectivePermissions.canCreateSale && (effectivePermissions.canEditCompletedSale ?? true)
                     ? sale => {
                         setSaleToEdit(sale);
                         handleSelectTab('pos');
@@ -4511,7 +4524,7 @@ function AppContent() {
                 }}
                 onOpenSalesReturn={effectivePermissions.canProcessReturns ? handleOpenSalesReturn : undefined}
                 onEditSale={
-                  effectivePermissions.canCreateSale
+                  effectivePermissions.canCreateSale && (effectivePermissions.canEditCompletedSale ?? true)
                     ? sale => {
                         setSaleToEdit(sale);
                         handleSelectTab('pos');
@@ -4763,6 +4776,7 @@ function AppContent() {
         onClose={() => setReceiptModalOpen(false)}
         sale={activeReceiptSale}
         settings={data.settings}
+        permissions={effectivePermissions}
         onOpenSalesReturn={
           effectivePermissions.canProcessReturns
             ? sale => {
@@ -4772,7 +4786,7 @@ function AppContent() {
             : undefined
         }
         onEditSale={
-          effectivePermissions.canCreateSale
+          effectivePermissions.canCreateSale && (effectivePermissions.canEditCompletedSale ?? true)
             ? sale => {
                 setReceiptModalOpen(false);
                 setSaleToEdit(sale);

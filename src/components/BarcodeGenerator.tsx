@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import JsBarcode from 'jsbarcode';
-import { InventoryItem, ShopSettings } from '../types';
+import { InventoryItem, RolePermissions, ShopSettings } from '../types';
 import {
   Barcode,
   Printer,
@@ -18,20 +18,24 @@ import {
   CheckSquare,
   Square,
   FileText,
-  Trash2
+  Trash2,
+  Lock
 } from 'lucide-react';
 import { useToast } from './Toast';
 
 interface BarcodeGeneratorProps {
   inventory: InventoryItem[];
   settings: ShopSettings;
+  permissions?: RolePermissions;
 }
 
 const BarcodeGeneratorComponent: React.FC<BarcodeGeneratorProps> = ({
   inventory,
   settings,
+  permissions,
 }) => {
   const { showToast } = useToast();
+  const canUseBarcode = permissions?.canUseBarcodeGenerator ?? true;
 
   // Mode: Single product repeated OR Multi-Product A4 Batch sheet
   const [printMode, setPrintMode] = useState<'batch' | 'single'>('batch');
@@ -255,6 +259,20 @@ const BarcodeGeneratorComponent: React.FC<BarcodeGeneratorProps> = ({
     URL.revokeObjectURL(svgUrl);
     showToast('Barcode SVG label downloaded', 'success');
   };
+
+  if (!canUseBarcode) {
+    return (
+      <div className="ios-liquid-surface rounded-2xl p-8 text-center space-y-2.5 max-w-md mx-auto mt-8">
+        <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h3 className="text-base font-extrabold text-slate-900">Barcode Generator Restricted</h3>
+        <p className="text-xs text-slate-500">
+          Your role does not have permission to generate or print barcode sticker sheets. Contact shop admin.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 animate-in fade-in duration-200">

@@ -138,6 +138,13 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
   const currency = settings.currency || 'Rs';
   const canManageKhata = permissions ? permissions.canManageKhata : true;
   const canEditDeleteKhata = permissions ? permissions.canDeleteKhata : isAdmin;
+  const canAddKhataCustomer = permissions?.canAddKhataCustomer ?? canManageKhata;
+  const canAddKhataEntry = permissions?.canAddKhataEntry ?? canManageKhata;
+  const canEditCustomerProfile = permissions?.canEditCustomerProfile ?? canManageKhata;
+  const canExportKhata = permissions?.canExportKhata ?? true;
+  const canEditCompletedSale = permissions
+    ? (permissions.canEditCompletedSale ?? permissions.canCreateSale)
+    : true;
 
   const [partyTab, setPartyTab] = useState<PartySubTab>('customers');
   const [search, setSearch] = useState('');
@@ -558,6 +565,10 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
             salesReturns={salesReturns}
             isAdmin={isAdmin}
             canManageEntries={canManageKhata}
+            canAddEntries={canAddKhataEntry}
+            canEditProfile={canEditCustomerProfile}
+            canExportStatements={canExportKhata}
+            canEditCompletedSale={canEditCompletedSale}
             canEditDeleteEntries={canEditDeleteKhata}
             onAddTransaction={onAddTransaction}
             onEditTransaction={onEditTransaction}
@@ -739,7 +750,7 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
           <SlidersHorizontal className="w-4 h-4" />
         </button>
 
-        {onOpenPdfReport && (
+        {canExportKhata && onOpenPdfReport && (
           <button
             type="button"
             onClick={onOpenPdfReport}
@@ -1015,7 +1026,7 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
           <Building2 className="w-4 h-4" />
           <span>STOCK INWARD</span>
         </button>
-      ) : canManageKhata ? (
+      ) : canAddKhataCustomer ? (
         <button
           type="button"
           onClick={onOpenAddModal}
@@ -1041,6 +1052,10 @@ const KhataTabComponent: React.FC<KhataTabProps> = ({
           salesReturns={salesReturns}
           isAdmin={isAdmin}
           canManageEntries={canManageKhata}
+          canAddEntries={canAddKhataEntry}
+          canEditProfile={canEditCustomerProfile}
+          canExportStatements={canExportKhata}
+          canEditCompletedSale={canEditCompletedSale}
           canEditDeleteEntries={canEditDeleteKhata}
           onAddTransaction={onAddTransaction}
           onEditTransaction={onEditTransaction}

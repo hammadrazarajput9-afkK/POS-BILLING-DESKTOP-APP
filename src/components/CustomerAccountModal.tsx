@@ -87,6 +87,10 @@ interface CustomerAccountModalProps {
   salesReturns?: SalesReturnRecord[];
   isAdmin?: boolean;
   canManageEntries?: boolean;
+  canAddEntries?: boolean;
+  canEditProfile?: boolean;
+  canExportStatements?: boolean;
+  canEditCompletedSale?: boolean;
   canEditDeleteEntries?: boolean;
   onAddTransaction: (
     customerId: string,
@@ -128,6 +132,10 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   salesReturns = [],
   isAdmin = true,
   canManageEntries = true,
+  canAddEntries,
+  canEditProfile,
+  canExportStatements,
+  canEditCompletedSale,
   canEditDeleteEntries = isAdmin,
   onAddTransaction,
   onEditTransaction,
@@ -138,6 +146,10 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
   initialTxId,
   onClearInitialTxId,
 }) => {
+  const effectiveCanAddEntries = canAddEntries ?? canManageEntries;
+  const effectiveCanEditProfile = canEditProfile ?? canManageEntries;
+  const effectiveCanExportStatements = canExportStatements ?? true;
+  const effectiveCanEditCompletedSale = canEditCompletedSale ?? true;
   const { showToast } = useToast();
   const profileFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -812,7 +824,12 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     const sale = selectedEntry.linkedSale;
     const retRecord = selectedEntry.linkedReturn;
     const canEditInCart = Boolean(
-      canManageEntries && entryOrigin === 'cart' && sale && sale.status !== 'CANCELLED' && onEditSale
+      effectiveCanEditCompletedSale &&
+        canManageEntries &&
+        entryOrigin === 'cart' &&
+        sale &&
+        sale.status !== 'CANCELLED' &&
+        onEditSale
     );
     const canEditManually = Boolean(canEditDeleteEntries && onEditTransaction);
     const returnedSummaryItems =
@@ -1679,21 +1696,23 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                   </div>
                 </div>
 
-                <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setWorkspaceView('ledger')}
-                    className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Save className="w-3.5 h-3.5" /> Save Changes
-                  </button>
-                </div>
+                {effectiveCanEditProfile && (
+                  <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceView('ledger')}
+                      className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" /> Save Changes
+                    </button>
+                  </div>
+                )}
               </form>
             )}
 
@@ -1702,6 +1721,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                 <CustomerLocationPicker
                   value={locationDraft}
                   onChange={val => {
+                    if (!effectiveCanEditProfile) return;
                     setLocationDraft(val);
                     setLocationDirty(true);
                   }}
@@ -1710,7 +1730,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                   showAddressInput={true}
                   showTrackActions={true}
                 />
-                {locationDirty && (
+                {effectiveCanEditProfile && locationDirty && (
                   <div className="flex justify-end pt-2 border-t border-slate-100">
                     <button
                       type="button"
@@ -1887,28 +1907,32 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                     onClick={() => setShowMoreMenu(false)}
                   />
                   <div className="absolute right-0 top-11 z-50 w-48 bg-white text-slate-800 rounded-2xl shadow-xl border border-slate-200 py-1.5 text-xs font-bold animate-in fade-in zoom-in-95">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false);
-                        setSettingsSubTab('profile');
-                        setWorkspaceView('settings');
-                      }}
-                      className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center gap-2 text-left cursor-pointer"
-                    >
-                      <Edit3 className="w-3.5 h-3.5 text-emerald-600" /> Edit Profile &amp; Limits
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false);
-                        setSettingsSubTab('location');
-                        setWorkspaceView('settings');
-                      }}
-                      className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center gap-2 text-left cursor-pointer"
-                    >
-                      <MapPin className="w-3.5 h-3.5 text-blue-600" /> Map Location
-                    </button>
+                    {effectiveCanEditProfile && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            setSettingsSubTab('profile');
+                            setWorkspaceView('settings');
+                          }}
+                          className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center gap-2 text-left cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 text-emerald-600" /> Edit Profile &amp; Limits
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            setSettingsSubTab('location');
+                            setWorkspaceView('settings');
+                          }}
+                          className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center gap-2 text-left cursor-pointer"
+                        >
+                          <MapPin className="w-3.5 h-3.5 text-blue-600" /> Map Location
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -1920,16 +1944,18 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
                     >
                       <ShoppingBag className="w-3.5 h-3.5 text-amber-600" /> Linked Invoices ({customerSales.length})
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false);
-                        handlePrintStatement();
-                      }}
-                      className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center gap-2 text-left cursor-pointer border-t border-slate-100"
-                    >
-                      <Printer className="w-3.5 h-3.5 text-slate-600" /> Print Ledger
-                    </button>
+                    {effectiveCanExportStatements && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowMoreMenu(false);
+                          handlePrintStatement();
+                        }}
+                        className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center gap-2 text-left cursor-pointer border-t border-slate-100"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-slate-600" /> Print Ledger
+                      </button>
+                    )}
                   </div>
                 </>
               )}
@@ -1991,26 +2017,30 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
 
         {/* 4 Quick Action Cards Row (Report, Set Date, Reminder, SMS) */}
         <div className="px-3 sm:px-5 pt-2.5 pb-2 grid grid-cols-4 gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleDownloadPdfStatement}
-            className="bg-white border border-slate-200/80 hover:border-emerald-300 rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-1 shadow-2xs transition cursor-pointer"
-          >
-            <Download className="w-4.5 h-4.5 text-emerald-600" />
-            <span className="text-[11px] font-bold text-slate-700">Report</span>
-          </button>
+          {effectiveCanExportStatements && (
+            <button
+              type="button"
+              onClick={handleDownloadPdfStatement}
+              className="bg-white border border-slate-200/80 hover:border-emerald-300 rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-1 shadow-2xs transition cursor-pointer"
+            >
+              <Download className="w-4.5 h-4.5 text-emerald-600" />
+              <span className="text-[11px] font-bold text-slate-700">Report</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setQuickDueDate(customer.dueDate || '');
-              setIsSetDateOpen(true);
-            }}
-            className="bg-white border border-slate-200/80 hover:border-emerald-300 rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-1 shadow-2xs transition cursor-pointer"
-          >
-            <Calendar className="w-4.5 h-4.5 text-emerald-600" />
-            <span className="text-[11px] font-bold text-slate-700">Set Date</span>
-          </button>
+          {effectiveCanEditProfile && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuickDueDate(customer.dueDate || '');
+                setIsSetDateOpen(true);
+              }}
+              className="bg-white border border-slate-200/80 hover:border-emerald-300 rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-1 shadow-2xs transition cursor-pointer"
+            >
+              <Calendar className="w-4.5 h-4.5 text-emerald-600" />
+              <span className="text-[11px] font-bold text-slate-700">Set Date</span>
+            </button>
+          )}
 
           <a
             href={whatsAppReminderUrl}
@@ -2144,7 +2174,7 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         </div>
 
         {/* Floating Bottom Action Pills: YOU GAVE Rs | YOU GOT Rs (Transparent background — no white blur) */}
-        {canManageEntries && (
+        {effectiveCanAddEntries && (
           <div className="pointer-events-none absolute bottom-0 left-0 right-0 z-20 px-3 sm:px-5 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-2 grid grid-cols-2 gap-2.5">
             <button
               type="button"

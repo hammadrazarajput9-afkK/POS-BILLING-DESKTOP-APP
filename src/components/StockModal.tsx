@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { InventoryItem, MobileVariant, ImeiRecord, SaleRecord, StockAdjustment, StockAdjustmentReason } from '../types';
+import { createPortal } from 'react-dom';
+import { InventoryItem, MobileVariant, ImeiRecord, SaleRecord, StockAdjustment, StockAdjustmentReason, UsedPurchaseRecord } from '../types';
 import {
   X,
   Package,
@@ -42,8 +43,10 @@ import {
   getActiveSoldImeiMap,
   isUsedCategory,
   resolveUsedCategoryName,
+  validatePriceHierarchy,
   MAX_SINGLE_IMEI_LENGTH,
 } from '../utils/imeiManager';
+import { generateEntityId } from '../utils/id';
 import { KhataCustomer, SupplierPurchase } from '../types';
 import { buildMergedContactDirectory } from '../utils/phoneContacts';
 import { PhoneContactInput, useSavedPhoneContacts } from './PhoneContactInput';
@@ -110,10 +113,7 @@ export const CONDITION_OPTIONS = [
   'Repairable',
 ] as const;
 
-const isUsedCategoryName = (cat?: string): boolean => {
-  const c = (cat || '').toLowerCase();
-  return c.includes('used') || c.includes('second') || c.includes('pre-owned') || c.includes('refurbished');
-};
+const isUsedCategoryName = (cat?: string): boolean => isUsedCategory(cat);
 
 const getConditionBadgeStyle = (cond?: string) => {
   if (!cond) return 'bg-slate-100 text-slate-600 border-slate-200';
@@ -395,6 +395,123 @@ export const StockModal: React.FC<StockModalProps> = ({
   const [newCategoryName, setNewCategoryName] = useState('');
   const [isEditingCategory, setIsEditingCategory] = useState(false);
   const [editCategoryName, setEditCategoryName] = useState('');
+  const [usedModelSuggestOpen, setUsedModelSuggestOpen] = useState(false);
+
+  const canManageCategories = permissions?.canManageCategories ?? isAdmin;
+  const normProductTitle = (s?: string) =>
+    (s || '').replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+  const duplicateExistingProduct = useMemo(() => {
+    if (editItem || isUsedCategory(category)) return undefined;
+    const target = normProductTitle(name);
+    if (!target) return undefined;
+    return inventory.find(
+      inv =>
+        inv.status !== 'ARCHIVED' &&
+        !isUsedCategory(inv.category) &&
+        normProductTitle(inv.name) === target
+    );
+  }, [editItem, category, name, inventory]);
+
+  // Catalog of previously entered Used Mobile models for autocomplete & photo reuse (seller info kept strictly separate)
+  const usedModelCatalog = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        name: string;
+        image?: string;
+        ram?: string;
+        storage?: string;
+        color?: string;
+        count: number;
+      }
+    >();
+    for (const item of inventory) {
+      if (!isUsedCategory(item.category)) continue;
+      const cleanName = item.name.replace(/\s*\([^)]*\)\s*$/, '').trim();
+      const key = normProductTitle(cleanName);
+      if (!key) continue;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          name: cleanName,
+          image: item.image,
+          ram: item.ram || item.variants?.[0]?.ram,
+          storage: item.storage || item.variants?.[0]?.storage,
+          color: item.color || item.variants?.[0]?.color,
+          count: 1,
+        });
+      } else {
+        existing.count += 1;
+        if (!existing.image && item.image) existing.image = item.image;
+        if (!existing.ram && (item.ram || item.variants?.[0]?.ram)) existing.ram = item.ram || item.variants?.[0]?.ram;
+        if (!existing.storage && (item.storage || item.variants?.[0]?.storage)) existing.storage = item.storage || item.variants?.[0]?.storage;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [inventory]);
+
+  const filteredUsedModelSuggestions = useMemo(() => {
+    if (editItem || !isUsedCatSelected) return [];
+    const q = normProductTitle(name);
+    if (!q) return usedModelCatalog.slice(0, 6);
+    return usedModelCatalog
+      .filter(m => {
+        const mk = normProductTitle(m.name);
+        return mk.includes(q) && mk !== q;
+      })
+      .slice(0, 6);
+  }, [editItem, isUsedCatSelected, name, usedModelCatalog]);
+
+  const lookupSavedSellerDetails = (sellerPhone?: string, sellerName?: string) => {
+    const phoneDigits = (sellerPhone || '').replace(/\D/g, '').slice(-10);
+    const nameKey = (sellerName || '').trim().toLowerCase();
+    if (!phoneDigits && !nameKey) return null;
+
+    let foundImage: string | undefined;
+    let foundCnic: string | undefined;
+
+    for (const inv of inventory) {
+      if (!isUsedCategory(inv.category)) continue;
+      const records: Array<{ p?: string; n?: string; img?: string; cnic?: string }> = [
+        {
+          p: inv.purchasedPhone,
+          n: inv.purchasedFrom,
+          img: inv.purchasedCustomerImage,
+          cnic: inv.purchasedCnic,
+        },
+        ...(inv.usedPurchaseHistory || []).map(h => ({
+          p: h.purchasedPhone,
+          n: h.purchasedFrom,
+          img: h.purchasedCustomerImage,
+          cnic: h.purchasedCnic,
+        })),
+      ];
+      for (const rec of records) {
+        const recDigits = (rec.p || '').replace(/\D/g, '').slice(-10);
+        const recName = (rec.n || '').trim().toLowerCase();
+        const matchesPhone = phoneDigits && recDigits && recDigits === phoneDigits;
+        const matchesName = nameKey && recName && recName === nameKey;
+        if (matchesPhone || matchesName) {
+          if (!foundImage && rec.img) foundImage = rec.img;
+          if (!foundCnic && rec.cnic) foundCnic = rec.cnic;
+        }
+      }
+    }
+
+    for (const cust of khata) {
+      const custDigits = (cust.phone || '').replace(/\D/g, '').slice(-10);
+      const custName = (cust.name || '').trim().toLowerCase();
+      const matchesPhone = phoneDigits && custDigits && custDigits === phoneDigits;
+      const matchesName = nameKey && custName && custName === nameKey;
+      if (matchesPhone || matchesName) {
+        if (!foundImage && cust.image) foundImage = cust.image;
+        if (!foundCnic && cust.cnic) foundCnic = cust.cnic;
+      }
+    }
+
+    return foundImage || foundCnic ? { image: foundImage, cnic: foundCnic } : null;
+  };
 
   // Track initial mount / modal open to prevent circular draft sync loops
   const prevIsOpenRef = useRef(false);
@@ -527,16 +644,7 @@ export const StockModal: React.FC<StockModalProps> = ({
             ? resolveUsedCategoryName(categories, initialCategory)
             : categories.find(c => c.trim().toLowerCase() === initialCategory.trim().toLowerCase()) || initialCategory
           : getLastSelectedCategory(categories);
-        if (
-          initialCategory &&
-          !categories.some(c =>
-            isUsedCategory(initialCategory)
-              ? isUsedCategory(c)
-              : c.trim().toLowerCase() === initialCategory.trim().toLowerCase()
-          )
-        ) {
-          onAddCategory(resolvedInitialCat);
-        }
+        setUsedModelSuggestOpen(false);
         const hasMeaningfulDraft = Boolean(
           (draftData.name && draftData.name.trim()) ||
           draftData.costPrice !== '' ||
@@ -1340,6 +1448,14 @@ export const StockModal: React.FC<StockModalProps> = ({
       return;
     }
 
+    if (duplicateExistingProduct) {
+      showToast(
+        `"${name.trim()}" already exists in inventory (${duplicateExistingProduct.category})! Please edit the existing product instead of creating a duplicate.`,
+        'error'
+      );
+      return;
+    }
+
     // Enforce Seller Customer Name & Phone when adding a new Used Mobile purchase (Photo is optional)
     if (!editItem && isUsedCategoryName(category)) {
       if (!purchasedFrom.trim()) {
@@ -1350,6 +1466,22 @@ export const StockModal: React.FC<StockModalProps> = ({
         showToast('Customer Phone Number is required for Used Mobile purchase!', 'warning');
         return;
       }
+    }
+
+    // Ensure selected category only creates in DB on explicit save if no case-insensitive match exists
+    const matchedDbCategory = categories.find(
+      c => c.trim().toLowerCase() === (category || '').trim().toLowerCase()
+    );
+    const finalCategory = matchedDbCategory || (isUsedCategory(category) ? resolveUsedCategoryName(categories, category) : category.trim());
+    if (
+      finalCategory &&
+      !categories.some(c =>
+        isUsedCategory(finalCategory)
+          ? isUsedCategory(c)
+          : c.trim().toLowerCase() === finalCategory.toLowerCase()
+      )
+    ) {
+      onAddCategory(finalCategory);
     }
 
     // UNIFIED MULTI-VARIANT FLOW FOR ANDROID, USED & KEYPAD (Single unified product with variants array)
@@ -1456,6 +1588,23 @@ export const StockModal: React.FC<StockModalProps> = ({
           showToast(`Variant #${i + 1} has invalid price or quantity`, 'error');
           return;
         }
+
+        const effVarCost = canSeeCostInput
+          ? v.costPrice
+          : editItem?.variants?.[i]?.costPrice ?? editItem?.costPrice ?? '';
+        const effVarWs = canSeeCostAndWholesale
+          ? v.wholesalePrice
+          : editItem?.variants?.[i]?.wholesalePrice ?? editItem?.wholesalePrice;
+        const priceCheck = validatePriceHierarchy({
+          costPrice: effVarCost,
+          wholesalePrice: effVarWs,
+          salePrice: v.salePrice,
+          label: `Variant #${i + 1}`,
+        });
+        if (!priceCheck.valid) {
+          showToast(priceCheck.error || `Variant #${i + 1}: Cost < Wholesale < Sale price required!`, 'error');
+          return;
+        }
       }
 
       const totalQuantity = synchronizedVariants.reduce((sum, v) => sum + (Number(v.qty) || 0), 0);
@@ -1521,7 +1670,32 @@ export const StockModal: React.FC<StockModalProps> = ({
         primaryCondition === 'Repairable' ||
         synchronizedVariants.some(v => v.condition === 'Repairable');
 
-      if (!editItem && isUsedCategory(category) && synchronizedVariants.length > 1) {
+      const purchaseTimestamp = new Date().toISOString();
+      const buildUsedHistoryRecordsForVariant = (v: MobileVariant): UsedPurchaseRecord[] => [
+        {
+          id: generateEntityId('UPR'),
+          variantId: v.id,
+          purchasedFrom: purchasedFrom.trim() || undefined,
+          purchasedPhone: purchasedPhone.trim() || undefined,
+          purchasedCnic: purchasedCnic.trim() || undefined,
+          purchasedCustomerImage: purchasedCustomerImage || undefined,
+          ram: isAndroid ? v.ram : undefined,
+          storage: isAndroid ? v.storage : undefined,
+          color: v.color?.trim() || undefined,
+          condition: v.condition?.trim() || itemCondition.trim() || undefined,
+          imei: (v.imeis || []).map(s => s.trim()).filter(Boolean).join(', ') || undefined,
+          costPrice: Number(v.costPrice) || 0,
+          wholesalePrice:
+            v.wholesalePrice !== '' && v.wholesalePrice !== undefined
+              ? Number(v.wholesalePrice)
+              : undefined,
+          salePrice: Number(v.salePrice) || 0,
+          note: v.note?.trim() || itemNote.trim() || undefined,
+          purchasedAt: purchaseTimestamp,
+        },
+      ];
+
+      if (!editItem && isUsedCategory(finalCategory) && synchronizedVariants.length > 1) {
         // For Used Mobiles with multiple pieces, save each piece as an independent InventoryItem
         // so different Cost Prices, Sale Prices, Conditions, and IMEIs never mix!
         const separateUsedItems: Omit<InventoryItem, 'id' | 'createdAt'>[] = synchronizedVariants.map(v => {
@@ -1534,9 +1708,18 @@ export const StockModal: React.FC<StockModalProps> = ({
               : undefined;
           const vQty = Math.max(1, Number(v.qty) || 1);
           const vCond = v.condition?.trim() || itemCondition.trim() || undefined;
+          const enrichedVariant: MobileVariant = {
+            ...v,
+            condition: vCond,
+            purchasedFrom: purchasedFrom.trim() || undefined,
+            purchasedPhone: purchasedPhone.trim() || undefined,
+            purchasedCnic: purchasedCnic.trim() || undefined,
+            purchasedCustomerImage: purchasedCustomerImage || undefined,
+            purchasedAt: purchaseTimestamp,
+          };
           return {
             name: name.trim(),
-            category,
+            category: finalCategory,
             image: image || undefined,
             imei: vImeis.length > 0 ? vImeis.join(', ') : undefined,
             imeis: vImeis.length > 0 ? vImeis : undefined,
@@ -1554,7 +1737,8 @@ export const StockModal: React.FC<StockModalProps> = ({
             purchasedPhone: purchasedPhone.trim() || undefined,
             purchasedCustomerImage: purchasedCustomerImage || undefined,
             purchasedCnic: purchasedCnic.trim() || undefined,
-            variants: [{ ...v, condition: vCond }],
+            variants: [enrichedVariant],
+            usedPurchaseHistory: buildUsedHistoryRecordsForVariant(enrichedVariant),
           };
         });
 
@@ -1567,9 +1751,15 @@ export const StockModal: React.FC<StockModalProps> = ({
           'success'
         );
       } else {
+        const singleUsedHistory: UsedPurchaseRecord[] | undefined = isUsedCategory(finalCategory)
+          ? editItem?.usedPurchaseHistory && editItem.usedPurchaseHistory.length > 0
+            ? editItem.usedPurchaseHistory
+            : synchronizedVariants.flatMap(v => buildUsedHistoryRecordsForVariant(v))
+          : editItem?.usedPurchaseHistory;
+
         const singleProduct: Omit<InventoryItem, 'id' | 'createdAt'> = {
           name: name.trim(),
-          category,
+          category: finalCategory,
           image: image || undefined,
           imei: allVariantImeis.length > 0 ? allVariantImeis.join(', ') : undefined,
           imeis: allVariantImeis.length > 0 ? allVariantImeis : undefined,
@@ -1588,6 +1778,7 @@ export const StockModal: React.FC<StockModalProps> = ({
           purchasedCustomerImage: purchasedCustomerImage || undefined,
           purchasedCnic: purchasedCnic.trim() || undefined,
           variants: synchronizedVariants,
+          usedPurchaseHistory: singleUsedHistory,
         };
 
         onSave(singleProduct, editItem ? editItem.id : undefined, adjustmentData);
@@ -1634,6 +1825,17 @@ export const StockModal: React.FC<StockModalProps> = ({
 
       if (sale < 0 || cost < 0 || quantity < 0) {
         showToast('Prices and quantity cannot be negative', 'error');
+        return;
+      }
+
+      const singlePriceCheck = validatePriceHierarchy({
+        costPrice: canSeeCostInput ? costPrice : editItem ? editItem.costPrice : '',
+        wholesalePrice: canSeeCostAndWholesale ? wholesalePrice : editItem?.wholesalePrice,
+        salePrice,
+        label: name.trim(),
+      });
+      if (!singlePriceCheck.valid) {
+        showToast(singlePriceCheck.error || 'Invalid price hierarchy: Cost < Wholesale < Sale required!', 'error');
         return;
       }
 
@@ -1707,10 +1909,32 @@ export const StockModal: React.FC<StockModalProps> = ({
         ? `${name.trim()} (${color.trim()})`
         : name.trim();
 
+      const singleUsedHistory: UsedPurchaseRecord[] | undefined = isUsedCategory(finalCategory)
+        ? editItem?.usedPurchaseHistory && editItem.usedPurchaseHistory.length > 0
+          ? editItem.usedPurchaseHistory
+          : [
+              {
+                id: generateEntityId('UPR'),
+                purchasedFrom: purchasedFrom.trim() || undefined,
+                purchasedPhone: purchasedPhone.trim() || undefined,
+                purchasedCnic: purchasedCnic.trim() || undefined,
+                purchasedCustomerImage: purchasedCustomerImage || undefined,
+                color: color.trim() || undefined,
+                condition: itemCondition.trim() || undefined,
+                imei: finalImeiStr,
+                costPrice: cost,
+                wholesalePrice: wholesale,
+                salePrice: sale,
+                note: itemNote.trim() || undefined,
+                purchasedAt: new Date().toISOString(),
+              },
+            ]
+        : editItem?.usedPurchaseHistory;
+
       onSave(
         {
           name: formattedTitle,
-          category,
+          category: finalCategory,
           image: image || undefined,
           imei: finalImeiStr,
           imeis: finalImeis,
@@ -1729,6 +1953,7 @@ export const StockModal: React.FC<StockModalProps> = ({
           purchasedPhone: purchasedPhone.trim() || undefined,
           purchasedCustomerImage: purchasedCustomerImage || undefined,
           purchasedCnic: purchasedCnic.trim() || undefined,
+          usedPurchaseHistory: singleUsedHistory,
           status: editItem?.status || 'ACTIVE',
         },
         editItem ? editItem.id : undefined,
@@ -1770,9 +1995,9 @@ export const StockModal: React.FC<StockModalProps> = ({
 
   if (!isOpen) return null;
 
-  return (
+  return createPortal(
     <>
-    <div className="fixed inset-0 z-[60] flex items-center justify-center p-2 sm:p-4 glass-modal-backdrop">
+    <div className="fixed inset-0 z-[80] flex items-center justify-center p-2 sm:p-4 glass-modal-backdrop">
       <div className="glass-modal-panel animate-modal-pop rounded-3xl max-w-2xl lg:max-w-3xl w-full max-h-[86dvh] sm:max-h-[88dvh] flex flex-col overflow-hidden relative">
         {/* Subtle Ambient Liquid Glows */}
         <div className="pointer-events-none absolute -top-16 -right-12 w-52 h-52 rounded-full opacity-55" style={{ background: 'radial-gradient(circle, rgba(56,189,248,0.18) 0%, transparent 70%)' }} aria-hidden="true" />
@@ -1884,8 +2109,8 @@ export const StockModal: React.FC<StockModalProps> = ({
                 </div>
               </div>
 
-              {/* Model Name (flex-1 min-w-0 ensures clean spacing) */}
-              <div className="flex-1 min-w-0">
+              {/* Model Name + Duplicate Detection + Used Model Autocomplete (with Photo Reuse) */}
+              <div className="flex-1 min-w-0 relative">
                 <label className="block font-bold text-slate-700 mb-1 text-[10.5px]">
                   {isMobile ? 'Mobile Model Name *' : 'Product Title / Name *'}
                 </label>
@@ -1893,21 +2118,109 @@ export const StockModal: React.FC<StockModalProps> = ({
                   type="text"
                   required
                   value={name}
-                  onChange={e => setName(e.target.value)}
+                  onFocus={() => {
+                    if (!editItem && isUsedCatSelected) setUsedModelSuggestOpen(true);
+                  }}
+                  onBlur={() => {
+                    setTimeout(() => setUsedModelSuggestOpen(false), 160);
+                  }}
+                  onChange={e => {
+                    setName(e.target.value);
+                    if (!editItem && isUsedCatSelected) setUsedModelSuggestOpen(true);
+                  }}
                   placeholder={
                     isMobile
                       ? 'e.g. Samsung Galaxy A15, Infinix Note 40'
                       : 'e.g. 20W Fast Charger Type-C'
                   }
-                  className="compact-mobile-input w-full bg-white/95 border border-slate-200/90 rounded-xl px-3 h-9 text-xs font-semibold focus:outline-none focus:border-blue-600 shadow-2xs"
+                  className={`compact-mobile-input w-full bg-white/95 border rounded-xl px-3 h-9 text-xs font-semibold focus:outline-none shadow-2xs ${
+                    duplicateExistingProduct
+                      ? 'border-rose-500 ring-1 ring-rose-300 focus:border-rose-600'
+                      : 'border-slate-200/90 focus:border-blue-600'
+                  }`}
                 />
+
+                {duplicateExistingProduct && (
+                  <p className="mt-1 text-[10.5px] font-bold text-rose-600 flex items-center gap-1 leading-tight">
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>
+                      Already exists in &ldquo;{duplicateExistingProduct.category}&rdquo; (Stock: {duplicateExistingProduct.qty}). Edit existing item instead!
+                    </span>
+                  </p>
+                )}
+
+                {usedModelSuggestOpen && !editItem && isUsedCatSelected && filteredUsedModelSuggestions.length > 0 && (
+                  <div className="absolute left-0 right-0 top-full mt-1 z-40 bg-white border border-purple-200 rounded-2xl shadow-xl max-h-52 overflow-y-auto divide-y divide-slate-100">
+                    <div className="px-3 py-1 bg-purple-50/80 text-[10px] font-extrabold text-purple-800 flex items-center justify-between">
+                      <span>Saved Used Models (Auto-fills Model &amp; Photo)</span>
+                      <span className="text-[9px] text-purple-600">Seller kept separate</span>
+                    </div>
+                    {filteredUsedModelSuggestions.map(m => (
+                      <button
+                        key={m.name}
+                        type="button"
+                        onMouseDown={e => {
+                          e.preventDefault();
+                          setName(m.name);
+                          if (m.image) setImage(m.image);
+                          if (isAndroid && (m.ram || m.storage || m.color)) {
+                            setVariants(prev =>
+                              prev.map((v, vIdx) =>
+                                vIdx === 0
+                                  ? {
+                                      ...v,
+                                      ram: m.ram || v.ram,
+                                      storage: m.storage || v.storage,
+                                      color: m.color || v.color,
+                                    }
+                                  : v
+                              )
+                            );
+                          }
+                          setUsedModelSuggestOpen(false);
+                          showToast(
+                            m.image
+                              ? `Model "${m.name}" & saved photo loaded! Enter new seller details.`
+                              : `Model "${m.name}" selected! Enter new seller details.`,
+                            'info'
+                          );
+                        }}
+                        className="w-full px-3 py-2 hover:bg-purple-50/70 transition cursor-pointer flex items-center justify-between gap-2 text-left"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {m.image ? (
+                            <img
+                              src={m.image}
+                              alt={m.name}
+                              className="w-8 h-8 rounded-lg object-cover border border-slate-200 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-8 h-8 rounded-lg bg-purple-100 text-purple-600 flex items-center justify-center shrink-0">
+                              <Smartphone className="w-4 h-4" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-slate-900 truncate">{m.name}</p>
+                            <p className="text-[10px] text-slate-500 truncate">
+                              {[m.ram, m.storage, m.color].filter(Boolean).join(' · ') || 'Previous Used Model'}
+                              {m.image ? ' · Photo Ready' : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-[10px] font-bold text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-lg shrink-0">
+                          {m.count}x Used
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Category selector + Inline category creation & rename */}
               <div className="w-full md:w-52 shrink-0">
                 <div className="flex items-center justify-between mb-0.5 gap-1">
                   <label className="font-bold text-slate-700 text-[10px] sm:text-[11px]">Category</label>
-                  {!isCreatingCategory && !isEditingCategory ? (
+                  {canManageCategories && (!isCreatingCategory && !isEditingCategory ? (
                     <div className="flex items-center gap-2">
                       {onRenameCategory && category && (
                         <button
@@ -1941,7 +2254,7 @@ export const StockModal: React.FC<StockModalProps> = ({
                     >
                       Cancel
                     </button>
-                  )}
+                  ))}
                 </div>
 
                 {isCreatingCategory ? (
@@ -1995,13 +2308,20 @@ export const StockModal: React.FC<StockModalProps> = ({
                   </div>
                 ) : (
                   (() => {
+                    const hasCiMatch = categories.some(
+                      c => c.trim().toLowerCase() === (category || '').trim().toLowerCase()
+                    );
+                    const normalizedSelected =
+                      categories.find(
+                        c => c.trim().toLowerCase() === (category || '').trim().toLowerCase()
+                      ) || category;
                     const modalCategories =
-                      category && !categories.includes(category)
-                        ? [category, ...categories]
+                      normalizedSelected && !hasCiMatch
+                        ? [normalizedSelected, ...categories]
                         : categories;
                     return (
                       <select
-                        value={category}
+                        value={normalizedSelected}
                         onChange={e => handleSelectCategory(e.target.value)}
                         className="compact-mobile-input w-full bg-white/95 border border-slate-200/90 rounded-xl px-2.5 h-9 text-xs font-semibold focus:outline-none focus:border-blue-600 shadow-2xs"
                       >
@@ -2113,6 +2433,11 @@ export const StockModal: React.FC<StockModalProps> = ({
                         onSelectContact={c => {
                           if (c.name) setPurchasedFrom(c.name);
                           if (c.phone) setPurchasedPhone(c.phone);
+                          const saved = lookupSavedSellerDetails(c.phone, c.name);
+                          if (saved) {
+                            if (saved.image && !purchasedCustomerImage) setPurchasedCustomerImage(saved.image);
+                            if (saved.cnic && !purchasedCnic.trim()) setPurchasedCnic(saved.cnic);
+                          }
                         }}
                         contacts={mergedSellerContacts}
                         placeholder="e.g. Ali Raza"
@@ -2135,6 +2460,11 @@ export const StockModal: React.FC<StockModalProps> = ({
                         onSelectContact={c => {
                           if (c.phone) setPurchasedPhone(c.phone);
                           if (c.name) setPurchasedFrom(c.name);
+                          const saved = lookupSavedSellerDetails(c.phone, c.name);
+                          if (saved) {
+                            if (saved.image && !purchasedCustomerImage) setPurchasedCustomerImage(saved.image);
+                            if (saved.cnic && !purchasedCnic.trim()) setPurchasedCnic(saved.cnic);
+                          }
                         }}
                         contacts={mergedSellerContacts}
                         placeholder="0300-1234567"
@@ -2457,6 +2787,27 @@ export const StockModal: React.FC<StockModalProps> = ({
                         </div>
                       </div>
 
+                      {(() => {
+                        const effCostCheck = canSeeCostInput
+                          ? v.costPrice
+                          : editItem?.variants?.[vIdx]?.costPrice ?? editItem?.costPrice ?? '';
+                        const effWsCheck = canSeeCostAndWholesale
+                          ? v.wholesalePrice
+                          : editItem?.variants?.[vIdx]?.wholesalePrice ?? editItem?.wholesalePrice;
+                        const varPriceRes = validatePriceHierarchy({
+                          costPrice: effCostCheck,
+                          wholesalePrice: effWsCheck,
+                          salePrice: v.salePrice,
+                        });
+                        if (varPriceRes.valid) return null;
+                        return (
+                          <div className="px-2.5 py-1.5 bg-rose-50 border border-rose-300 rounded-lg text-[10.5px] font-bold text-rose-700 flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>{varPriceRes.error} (Pattern: Cost &lt; Wholesale &lt; Sale)</span>
+                          </div>
+                        );
+                      })()}
+
                       {/* Condition Selector + Variant Note Input */}
                       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
                         {/* Clickable Condition Selector */}
@@ -2726,6 +3077,21 @@ export const StockModal: React.FC<StockModalProps> = ({
                   />
                 </div>
               </div>
+
+              {(() => {
+                const singlePriceRes = validatePriceHierarchy({
+                  costPrice: canSeeCostInput ? costPrice : editItem ? editItem.costPrice : '',
+                  wholesalePrice: canSeeCostAndWholesale ? wholesalePrice : editItem?.wholesalePrice,
+                  salePrice,
+                });
+                if (singlePriceRes.valid) return null;
+                return (
+                  <div className="px-2.5 py-1.5 bg-rose-50 border border-rose-300 rounded-lg text-[10.5px] font-bold text-rose-700 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{singlePriceRes.error} (Pattern: Cost &lt; Wholesale &lt; Sale)</span>
+                  </div>
+                );
+              })()}
 
               {/* Condition Selector + Product Note Input (Single Mode) */}
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
@@ -3070,7 +3436,7 @@ export const StockModal: React.FC<StockModalProps> = ({
       {zoomCustomerPreview && purchasedCustomerImage && (
         <div
           onClick={() => setZoomCustomerPreview(false)}
-          className="fixed inset-0 z-[75] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+          className="fixed inset-0 z-[90] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
         >
           <div
             onClick={e => e.stopPropagation()}
@@ -3123,6 +3489,7 @@ export const StockModal: React.FC<StockModalProps> = ({
           }
         }}
       />
-    </>
+    </>,
+    document.body
   );
 };

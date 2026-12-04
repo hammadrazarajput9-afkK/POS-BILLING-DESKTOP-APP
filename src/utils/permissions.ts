@@ -30,6 +30,30 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canRestoreBackup: true,
     canExportBackup: true,
     canViewAuditLogs: true,
+    canApplyDiscount: true,
+    canEditWholesaleRate: true,
+    canCreateCreditSale: true,
+    canUseWholesaleMode: true,
+    canEditCompletedSale: true,
+    canViewSaleHistory: true,
+    canPrintOrShareInvoice: true,
+    canExportSalesReport: true,
+    canAddNewProduct: true,
+    canAddUsedMobile: true,
+    canViewUsedCustomers: true,
+    canManageCategories: true,
+    canUseBarcodeGenerator: true,
+    canExportInventory: true,
+    canEditPurchasePrices: true,
+    canExportPurchases: true,
+    canAddKhataCustomer: true,
+    canAddKhataEntry: true,
+    canEditCustomerProfile: true,
+    canExportKhata: true,
+    canManageExpenseCategories: true,
+    canManageOnlineAccounts: true,
+    canExportFinance: true,
+    canExportReports: true,
   },
   salesman: {
     canCreateSale: true,
@@ -58,6 +82,30 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canRestoreBackup: false,
     canExportBackup: true,
     canViewAuditLogs: false,
+    canApplyDiscount: true,
+    canEditWholesaleRate: true,
+    canCreateCreditSale: true,
+    canUseWholesaleMode: true,
+    canEditCompletedSale: true,
+    canViewSaleHistory: true,
+    canPrintOrShareInvoice: true,
+    canExportSalesReport: true,
+    canAddNewProduct: true,
+    canAddUsedMobile: true,
+    canViewUsedCustomers: true,
+    canManageCategories: false,
+    canUseBarcodeGenerator: true,
+    canExportInventory: true,
+    canEditPurchasePrices: true,
+    canExportPurchases: true,
+    canAddKhataCustomer: true,
+    canAddKhataEntry: true,
+    canEditCustomerProfile: false,
+    canExportKhata: true,
+    canManageExpenseCategories: false,
+    canManageOnlineAccounts: false,
+    canExportFinance: true,
+    canExportReports: true,
   },
 };
 
@@ -77,8 +125,8 @@ export interface SalesmanPermissionGroupMeta {
 export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
   {
     id: 'screens',
-    title: 'Tabs & Screen Access',
-    subtitle: 'Control which main tabs and analytics screens salesman accounts can open',
+    title: 'Tabs, Analytics & Reports Access',
+    subtitle: 'Control which main tabs, analytics screens, and report exports salesman can access',
     items: [
       {
         key: 'canViewDashboard',
@@ -88,7 +136,12 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
       {
         key: 'canViewReports',
         label: 'View Financial Reports',
-        description: 'Open Reports tab (sales, expenses, stock & summary exports)',
+        description: 'Open Reports tab (sales, expenses, stock & summary screens)',
+      },
+      {
+        key: 'canExportReports',
+        label: 'Export / Print Financial Reports',
+        description: 'Download PDF/CSV/printouts from the Financial Reports screen',
       },
       {
         key: 'canViewAuditLogs',
@@ -104,13 +157,53 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
   },
   {
     id: 'pos',
-    title: 'POS Billing & Sales',
-    subtitle: 'Control selling, returns, and invoice void/delete permissions',
+    title: 'POS Billing, Discounts & Invoices',
+    subtitle: 'Fine-grain controls from small cart discounts & printouts to wholesale billing & invoice editing',
     items: [
       {
         key: 'canCreateSale',
         label: 'Create POS Sales & Bills',
         description: 'Use POS Cart terminal to complete retail/wholesale bills',
+      },
+      {
+        key: 'canUseWholesaleMode',
+        label: 'Use Wholesale Billing Mode',
+        description: 'Switch POS terminal into Wholesale B2B billing mode',
+      },
+      {
+        key: 'canEditWholesaleRate',
+        label: 'Edit Cart Unit Rate / Wholesale Rate',
+        description: 'Override custom per-unit wholesale selling rates directly inside cart',
+      },
+      {
+        key: 'canApplyDiscount',
+        label: 'Apply Bill Discount',
+        description: 'Enter or modify flat discount amounts on POS checkout bills',
+      },
+      {
+        key: 'canCreateCreditSale',
+        label: 'Create Credit / Udhar Bills',
+        description: 'Issue unpaid/partial credit bills linked to customer Khata accounts',
+      },
+      {
+        key: 'canViewSaleHistory',
+        label: 'View Completed Sales History',
+        description: 'Browse past completed/cancelled invoices & bill history',
+      },
+      {
+        key: 'canPrintOrShareInvoice',
+        label: 'Print & WhatsApp Share Invoices',
+        description: 'Print thermal/A4 receipts, generate invoice photos & share on WhatsApp',
+      },
+      {
+        key: 'canEditCompletedSale',
+        label: 'Edit / Load Completed Invoices into Cart',
+        description: 'Re-open completed bills back into POS cart for modifications',
+      },
+      {
+        key: 'canExportSalesReport',
+        label: 'Export Sales History CSV / PDF',
+        description: 'Export completed sales tables and billing logs from POS history',
       },
       {
         key: 'canProcessReturns',
@@ -126,8 +219,8 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
   },
   {
     id: 'inventory',
-    title: 'Inventory & Cost Privacy',
-    subtitle: 'Control stock changes and visibility of cost prices & profit margins',
+    title: 'Inventory, Used Android & Barcodes',
+    subtitle: 'Control stock creation, used mobile receipts, category tools, barcodes & cost privacy',
     items: [
       {
         key: 'canViewInventory',
@@ -135,19 +228,49 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
         description: 'Browse stock quantities, IMEIs, and product catalog',
       },
       {
-        key: 'canViewUsedMobiles',
-        label: 'View Used Android / Mobiles Tab',
-        description: 'Access Used Mobiles stock, cost/sale price & seller purchase slips',
+        key: 'canAddNewProduct',
+        label: 'Add Brand-New Products',
+        description: 'Open Add Product modal and create new non-used inventory items',
       },
       {
         key: 'canEditInventory',
-        label: 'Add / Edit Stock & Used Mobiles',
-        description: 'Add new products, used mobiles, or update item details',
+        label: 'Edit Existing Stock Details & Adjust Qty',
+        description: 'Update existing product details, variants, IMEIs & stock adjustments',
       },
       {
         key: 'canDeleteInventory',
         label: 'Archive / Delete Products',
         description: 'Archive or permanently remove inventory items',
+      },
+      {
+        key: 'canViewUsedMobiles',
+        label: 'View Used Android / Mobiles Tab',
+        description: 'Access Used Mobiles stock list and device status',
+      },
+      {
+        key: 'canAddUsedMobile',
+        label: 'Add Used Mobile Purchases',
+        description: 'Record used mobile buybacks with customer photo, CNIC & specs',
+      },
+      {
+        key: 'canViewUsedCustomers',
+        label: 'View Used Seller CNIC, Photo & Receipts',
+        description: 'Open Used Mobile purchase slips, seller photos & CNIC records',
+      },
+      {
+        key: 'canManageCategories',
+        label: 'Add / Edit / Delete Categories',
+        description: 'Create, rename or delete product categories',
+      },
+      {
+        key: 'canUseBarcodeGenerator',
+        label: 'Generate & Print Barcode Labels',
+        description: 'Open barcode sticker generator & print labels',
+      },
+      {
+        key: 'canExportInventory',
+        label: 'Export Inventory CSV / PDF',
+        description: 'Download stock sheets and IMEI inventory lists',
       },
       {
         key: 'canViewCostAndProfit',
@@ -159,12 +282,17 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
   {
     id: 'purchases',
     title: 'Stock Inward & Suppliers',
-    subtitle: 'Control party bills, supplier balances, payments, and bill edits',
+    subtitle: 'Control party bills, supplier balances, inward prices, payments, and bill edits',
     items: [
       {
         key: 'canManagePurchases',
         label: 'Record Stock Inward Bills',
         description: 'Create inward stock bills and receive inventory from suppliers',
+      },
+      {
+        key: 'canEditPurchasePrices',
+        label: 'Enter / Edit Prices Inside Stock Inward',
+        description: 'Modify cost, wholesale & sale price fields inside Stock Inward rows',
       },
       {
         key: 'canViewSupplierFinancials',
@@ -191,34 +319,64 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
         label: 'Delete Inward Bills',
         description: 'Permanently delete supplier stock inward bills',
       },
+      {
+        key: 'canExportPurchases',
+        label: 'Export / Print Supplier Purchase Bills',
+        description: 'Download PDFs, CSVs & WhatsApp bills from Stock Inward tab',
+      },
     ],
   },
   {
     id: 'khata',
     title: 'Customer Khata & Ledger',
-    subtitle: 'Control customer accounts, credit entries, and ledger history edits',
+    subtitle: 'Control customer creation, ledger entries, profile edits & exports',
     items: [
       {
         key: 'canManageKhata',
-        label: 'Manage Khata & Record Entries',
-        description: 'View customer ledgers, create accounts, add You Gave / You Got entries',
+        label: 'View Customer Khata Directory',
+        description: 'Open Customer Khata tab and view customer account ledgers',
+      },
+      {
+        key: 'canAddKhataCustomer',
+        label: 'Create New Khata Accounts',
+        description: 'Add new retail/wholesale customer accounts to Khata',
+      },
+      {
+        key: 'canAddKhataEntry',
+        label: 'Record You Gave / You Got Entries',
+        description: 'Add credit/debit/payment transactions inside customer accounts',
+      },
+      {
+        key: 'canEditCustomerProfile',
+        label: 'Edit Customer Profile, Credit Limit & Photo',
+        description: 'Update customer phone, shop name, CNIC, photo & credit limit',
       },
       {
         key: 'canDeleteKhata',
         label: 'Edit / Delete Khata Accounts & Entries',
         description: 'Modify or delete existing historical ledger entries and customer accounts',
       },
+      {
+        key: 'canExportKhata',
+        label: 'Export / Share Ledger PDF & WhatsApp Reminders',
+        description: 'Generate Khata statements and send balance reminders',
+      },
     ],
   },
   {
     id: 'finance',
     title: 'Expenses, Daily Closing & Backups',
-    subtitle: 'Control operational cash entries, closing tallies, and JSON backups',
+    subtitle: 'Control operational cash entries, payment accounts, closing tallies & backups',
     items: [
       {
         key: 'canManageExpenses',
         label: 'Add Daily Expenses',
         description: 'Record shop expenses and manage expense entries',
+      },
+      {
+        key: 'canManageExpenseCategories',
+        label: 'Manage Expense Categories',
+        description: 'Add, rename or remove expense category groups',
       },
       {
         key: 'canDeleteExpenses',
@@ -231,9 +389,19 @@ export const SALESMAN_PERMISSION_GROUPS: SalesmanPermissionGroupMeta[] = [
         description: 'Submit daily cash drawer & digital wallet closing records',
       },
       {
+        key: 'canManageOnlineAccounts',
+        label: 'Add / Edit / Delete Bank & Wallet Accounts',
+        description: 'Modify online payment accounts inside Daily Closing & POS',
+      },
+      {
         key: 'canDeleteDailyClosing',
         label: 'Delete Daily Closing Records',
         description: 'Remove saved historical daily closing snapshots',
+      },
+      {
+        key: 'canExportFinance',
+        label: 'Export Expenses & Daily Closing CSV / PDF',
+        description: 'Print or download Expense sheets and Daily Closing tally PDFs',
       },
       {
         key: 'canExportBackup',

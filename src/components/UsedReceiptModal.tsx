@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   X,
   Printer,
@@ -16,10 +16,23 @@ import {
   Phone,
   ZoomIn,
   CreditCard,
+  History,
+  HardDrive,
+  Lock,
 } from 'lucide-react';
-import { InventoryItem, MobileVariant, ShopSettings, SupplierPurchase } from '../types';
+import {
+  ImeiRecord,
+  InventoryItem,
+  MobileVariant,
+  SaleRecord,
+  SalesReturnRecord,
+  ShopSettings,
+  SupplierPurchase,
+  UsedPurchaseRecord,
+} from '../types';
 import { useToast } from './Toast';
-import { extractItemImeis } from '../utils/imeiManager';
+import { extractItemImeis, getActiveSoldImeiMap, isUsedCategory } from '../utils/imeiManager';
+import { formatPhoneNumberForWhatsApp, openWhatsAppUrl } from '../utils/whatsappInvoice';
 
 interface UsedReceiptModalProps {
   isOpen: boolean;
@@ -28,8 +41,41 @@ interface UsedReceiptModalProps {
   variant?: MobileVariant | null;
   settings: ShopSettings;
   supplierPurchases?: SupplierPurchase[];
+  inventory?: InventoryItem[];
+  imeiRecords?: ImeiRecord[];
+  sales?: SaleRecord[];
+  salesReturns?: SalesReturnRecord[];
+  canViewCost?: boolean;
+  canViewUsedCustomers?: boolean;
+  canPrintOrShareInvoice?: boolean;
   onEditItem?: (item: InventoryItem) => void;
 }
+
+interface ModelPurchaserHistoryEntry {
+  key: string;
+  purchasedFrom: string;
+  purchasedPhone: string;
+  purchasedCnic: string;
+  purchasedCustomerImage: string;
+  ram: string;
+  storage: string;
+  color: string;
+  condition: string;
+  imei: string;
+  costPrice: number;
+  salePrice: number;
+  note: string;
+  purchasedAt: string;
+  isSold: boolean;
+  soldInvoiceNo?: string;
+}
+
+const normalizeUsedBaseModel = (name?: string): string =>
+  (name || '')
+    .replace(/\s*\([^)]*\)\s*$/, '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
 
 export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
   isOpen,
@@ -38,28 +84,186 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
   variant = null,
   settings,
   supplierPurchases = [],
+  inventory = [],
+  imeiRecords = [],
+  sales = [],
+  salesReturns = [],
+  canViewCost = true,
+  canViewUsedCustomers = true,
+  canPrintOrShareInvoice = true,
   onEditItem,
 }) => {
   const { showToast } = useToast();
   const [copied, setCopied] = useState(false);
-  const [zoomCustomerPhoto, setZoomCustomerPhoto] = useState(false);
+  const [zoomPhoto, setZoomPhoto] = useState<{
+    image: string;
+    name: string;
+    phone?: string;
+    cnic?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isOpen) {
-      setZoomCustomerPhoto(false);
+      setZoomPhoto(null);
       return;
     }
     const handleHardwareBack = (e: Event) => {
       e.preventDefault();
-      if (zoomCustomerPhoto) {
-        setZoomCustomerPhoto(false);
+      if (zoomPhoto) {
+        setZoomPhoto(null);
         return;
       }
       onClose();
     };
     window.addEventListener('pos-hardware-back', handleHardwareBack);
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
-  }, [isOpen, zoomCustomerPhoto, onClose]);
+  }, [isOpen, zoomPhoto, onClose]);
+
+  const modelHistoryRecords = useMemo<ModelPurchaserHistoryEntry[]>(() => {
+    if (!item) return [];
+    const targetBase = normalizeUsedBaseModel(item.name);
+    if (!targetBase) return [];
+
+    const activeSoldMap = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+    const sourceItems = inventory.length > 0 ? inventory : [item];
+    const matchingItems = sourceItems.filter(
+      inv =>
+        (inv.id === item.id || isUsedCategory(inv.category)) &&
+        normalizeUsedBaseModel(inv.name) === targetBase
+    );
+    if (!matchingItems.some(inv => inv.id === item.id)) {
+      matchingItems.unshift(item);
+    }
+
+    const result: ModelPurchaserHistoryEntry[] = [];
+    const seenKeys = new Set<string>();
+
+    const pushEntry = (rec: ModelPurchaserHistoryEntry, dedupToken: string) => {
+      if (seenKeys.has(dedupToken)) return;
+      seenKeys.add(dedupToken);
+      result.push(rec);
+    };
+
+    for (const inv of matchingItems) {
+      const invStockIsZero = (Number(inv.qty) || 0) <= 0 || inv.status === 'ARCHIVED';
+      const historyList: UsedPurchaseRecord[] = Array.isArray(inv.usedPurchaseHistory)
+        ? inv.usedPurchaseHistory
+        : [];
+
+      // 1. Explicit usedPurchaseHistory entries
+      historyList.forEach((h, hIdx) => {
+        const imeiClean = (h.imei || '').trim();
+        const soldMeta = imeiClean ? activeSoldMap.get(imeiClean.toLowerCase()) : undefined;
+        const matchedVar = h.variantId
+          ? (inv.variants || []).find(v => v.id === h.variantId)
+          : undefined;
+        const varIsZero = matchedVar ? (Number(matchedVar.qty) || 0) <= 0 : invStockIsZero;
+        const isSold = Boolean(soldMeta) || (historyList.length === 1 && invStockIsZero) || (matchedVar ? varIsZero : false);
+        const dedup = imeiClean
+          ? `imei:${imeiClean.toLowerCase()}`
+          : h.variantId
+          ? `var:${inv.id}:${h.variantId}`
+          : `hist:${inv.id}:${h.id || hIdx}`;
+
+        pushEntry(
+          {
+            key: `${inv.id}-h-${h.id || hIdx}`,
+            purchasedFrom: (h.purchasedFrom || inv.purchasedFrom || 'Walk-in Seller').trim(),
+            purchasedPhone: (h.purchasedPhone || inv.purchasedPhone || '').trim(),
+            purchasedCnic: (h.purchasedCnic || inv.purchasedCnic || '').trim(),
+            purchasedCustomerImage: h.purchasedCustomerImage || inv.purchasedCustomerImage || '',
+            ram: (h.ram || inv.ram || '').trim(),
+            storage: (h.storage || inv.storage || '').trim(),
+            color: (h.color || inv.color || '').trim(),
+            condition: (h.condition || inv.condition || '').trim(),
+            imei: imeiClean,
+            costPrice: Number(h.costPrice ?? inv.costPrice) || 0,
+            salePrice: Number(h.salePrice ?? inv.salePrice) || 0,
+            note: (h.note || '').trim(),
+            purchasedAt: h.purchasedAt || inv.createdAt || new Date().toISOString(),
+            isSold,
+            soldInvoiceNo: soldMeta?.invoiceNo,
+          },
+          dedup
+        );
+      });
+
+      // 2. Fallback from variants & item-level seller fields if not already covered
+      if (inv.variants && inv.variants.length > 0) {
+        inv.variants.forEach((v, vIdx) => {
+          const vImeis = (v.imeis || []).map(s => s.trim()).filter(Boolean);
+          const primaryImei = vImeis[0] || '';
+          const soldMeta = primaryImei ? activeSoldMap.get(primaryImei.toLowerCase()) : undefined;
+          const vQty = Math.max(0, Number(v.qty) || 0);
+          const isSold = Boolean(soldMeta) || vQty <= 0 || invStockIsZero;
+          const dedup = primaryImei
+            ? `imei:${primaryImei.toLowerCase()}`
+            : `var:${inv.id}:${v.id || vIdx}`;
+
+          pushEntry(
+            {
+              key: `${inv.id}-v-${v.id || vIdx}`,
+              purchasedFrom: (v.purchasedFrom || inv.purchasedFrom || 'Walk-in Seller').trim(),
+              purchasedPhone: (v.purchasedPhone || inv.purchasedPhone || '').trim(),
+              purchasedCnic: (v.purchasedCnic || inv.purchasedCnic || '').trim(),
+              purchasedCustomerImage: v.purchasedCustomerImage || inv.purchasedCustomerImage || '',
+              ram: (v.ram || inv.ram || '').trim(),
+              storage: (v.storage || inv.storage || '').trim(),
+              color: (v.color || inv.color || '').trim(),
+              condition: (v.condition || inv.condition || '').trim(),
+              imei: vImeis.join(', '),
+              costPrice:
+                v.costPrice !== '' && v.costPrice !== undefined
+                  ? Number(v.costPrice) || 0
+                  : Number(inv.costPrice) || 0,
+              salePrice:
+                v.salePrice !== '' && v.salePrice !== undefined
+                  ? Number(v.salePrice) || 0
+                  : Number(inv.salePrice) || 0,
+              note: (v.note || inv.note || '').trim(),
+              purchasedAt: v.purchasedAt || inv.createdAt || new Date().toISOString(),
+              isSold,
+              soldInvoiceNo: soldMeta?.invoiceNo,
+            },
+            dedup
+          );
+        });
+      } else {
+        const itemImeis = extractItemImeis(inv);
+        const primaryImei = itemImeis[0] || '';
+        const soldMeta = primaryImei ? activeSoldMap.get(primaryImei.toLowerCase()) : undefined;
+        const dedup = primaryImei
+          ? `imei:${primaryImei.toLowerCase()}`
+          : `item:${inv.id}`;
+
+        pushEntry(
+          {
+            key: `item-${inv.id}`,
+            purchasedFrom: (inv.purchasedFrom || 'Walk-in Seller').trim(),
+            purchasedPhone: (inv.purchasedPhone || '').trim(),
+            purchasedCnic: (inv.purchasedCnic || '').trim(),
+            purchasedCustomerImage: inv.purchasedCustomerImage || '',
+            ram: (inv.ram || '').trim(),
+            storage: (inv.storage || '').trim(),
+            color: (inv.color || '').trim(),
+            condition: (inv.condition || '').trim(),
+            imei: itemImeis.join(', '),
+            costPrice: Number(inv.costPrice) || 0,
+            salePrice: Number(inv.salePrice) || 0,
+            note: (inv.note || '').trim(),
+            purchasedAt: inv.createdAt || new Date().toISOString(),
+            isSold: Boolean(soldMeta) || invStockIsZero,
+            soldInvoiceNo: soldMeta?.invoiceNo,
+          },
+          dedup
+        );
+      }
+    }
+
+    return result.sort(
+      (a, b) => new Date(b.purchasedAt).getTime() - new Date(a.purchasedAt).getTime()
+    );
+  }, [item, inventory, imeiRecords, sales, salesReturns]);
 
   if (!isOpen || !item) return null;
 
@@ -101,16 +305,19 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
   });
 
   const partyName =
+    variant?.purchasedFrom?.trim() ||
     item.purchasedFrom?.trim() ||
     matchedPurchase?.partyName ||
     'Direct / Walk-in Seller';
   const partyPhone =
+    variant?.purchasedPhone?.trim() ||
     item.purchasedPhone?.trim() ||
     matchedPurchase?.partyPhone ||
     '';
-  const partyCnic = item.purchasedCnic?.trim() || '';
-  const partyPhoto = item.purchasedCustomerImage || '';
-  const purchaseDate = matchedPurchase?.date || item.createdAt || new Date().toISOString();
+  const partyCnic = variant?.purchasedCnic?.trim() || item.purchasedCnic?.trim() || '';
+  const partyPhoto = variant?.purchasedCustomerImage || item.purchasedCustomerImage || '';
+  const purchaseDate =
+    variant?.purchasedAt || matchedPurchase?.date || item.createdAt || new Date().toISOString();
   const slipNo =
     matchedPurchase?.billNo ||
     `USED-${(variant?.id || item.id || '').slice(-6).toUpperCase() || 'SLIP'}`;
@@ -131,9 +338,10 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
       ? variantCost
       : Number(matchedPurchaseItem?.costPrice ?? item.costPrice) || 0;
   const qty = variant
-    ? Math.max(1, Number(variant.qty) || 1)
-    : Math.max(1, Number(item.qty) || 1);
-  const totalCost = unitCost * qty;
+    ? Math.max(0, Number(variant.qty) || 0)
+    : Math.max(0, Number(item.qty) || 0);
+  const billingQty = Math.max(1, qty);
+  const totalCost = unitCost * billingQty;
   const displayNote = variant ? (variant.note || item.note) : item.note;
 
   const formattedDate = new Date(purchaseDate).toLocaleDateString('en-PK', {
@@ -151,29 +359,45 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
       `*USED MOBILE PURCHASE SLIP - ${shopName}*`,
       `Slip #: ${slipNo}`,
       `Date: ${formattedDate} ${formattedTime}`,
-      `Purchased From: ${partyName}${partyPhone ? ` (${partyPhone})` : ''}`,
-      ...(partyCnic ? [`CNIC / ID: ${partyCnic}`] : []),
+      ...(canViewUsedCustomers
+        ? [
+            `Purchased From: ${partyName}${partyPhone ? ` (${partyPhone})` : ''}`,
+            ...(partyCnic ? [`CNIC / ID: ${partyCnic}`] : []),
+          ]
+        : []),
       `--------------------------------`,
       `*Device:* ${item.name}`,
       ...(specsLabel ? [`*Specs:* ${specsLabel}`] : []),
       ...(conditionLabel ? [`*Condition:* ${conditionLabel}`] : []),
       `*Category:* ${item.category}`,
-      `*Qty:* ${qty} Pcs`,
+      `*Qty:* ${billingQty} Pcs`,
       ...(itemImeis.length > 0 ? [`*IMEI:* ${itemImeis.join(', ')}`] : []),
       ...(displayNote ? [`*Note:* ${displayNote}`] : []),
-      `--------------------------------`,
-      `*Purchase Cost:* ${currency} ${unitCost.toLocaleString()} x ${qty}`,
-      `*TOTAL PAID:* ${currency} ${totalCost.toLocaleString()}`,
+      ...(canViewCost
+        ? [
+            `--------------------------------`,
+            `*Purchase Cost:* ${currency} ${unitCost.toLocaleString()} x ${billingQty}`,
+            `*TOTAL PAID:* ${currency} ${totalCost.toLocaleString()}`,
+          ]
+        : []),
     ];
     return lines.join('\n');
   };
 
   const handlePrint = () => {
+    if (!canPrintOrShareInvoice) {
+      showToast('Printing receipts is restricted by Admin', 'error');
+      return;
+    }
     window.print();
     showToast('Printing used device purchase slip...', 'success');
   };
 
   const handleCopySlip = () => {
+    if (!canPrintOrShareInvoice) {
+      showToast('Copying/sharing receipts is restricted by Admin', 'error');
+      return;
+    }
     navigator.clipboard.writeText(buildSlipText());
     setCopied(true);
     showToast('Purchase slip copied to clipboard', 'success');
@@ -181,21 +405,16 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
   };
 
   const handleShareWhatsApp = async () => {
+    if (!canPrintOrShareInvoice) {
+      showToast('Sharing receipts on WhatsApp is restricted by Admin', 'error');
+      return;
+    }
     const text = buildSlipText();
     const navAny = navigator as Navigator & { share?: (data?: ShareData) => Promise<void> };
-    const cleanPhone = partyPhone.replace(/[^\d]/g, '');
-    const waPhone = cleanPhone.startsWith('0') && cleanPhone.length === 11
-      ? `92${cleanPhone.slice(1)}`
-      : cleanPhone;
+    const waPhone = canViewUsedCustomers ? formatPhoneNumberForWhatsApp(partyPhone) : '';
 
     if (waPhone) {
-      const link = document.createElement('a');
-      link.href = `https://wa.me/${waPhone}?text=${encodeURIComponent(text)}`;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      openWhatsAppUrl(`https://wa.me/${waPhone}?text=${encodeURIComponent(text)}`);
       showToast('Opening WhatsApp to share slip', 'success');
       return;
     }
@@ -213,13 +432,7 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
       }
     }
 
-    const link = document.createElement('a');
-    link.href = `https://wa.me/?text=${encodeURIComponent(text)}`;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    openWhatsAppUrl(`https://wa.me/?text=${encodeURIComponent(text)}`);
     showToast('Opening WhatsApp to share slip', 'success');
   };
 
@@ -251,7 +464,7 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
                 Used Mobile Purchase Receipt
               </h3>
               <p className="text-[11px] font-medium text-slate-500 truncate">
-                Slip #{slipNo} · Cost Record Only
+                Slip #{slipNo} · {qty <= 0 ? 'Sold / Out' : `${qty} In Stock`}
               </p>
             </div>
           </div>
@@ -295,74 +508,90 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
           </div>
 
           {/* Purchase Party, Customer Photo & Date Meta Box */}
-          <div className="ios-liquid-surface rounded-2xl p-3 space-y-2.5 text-xs">
-            <div className="flex items-center gap-3">
-              {partyPhoto ? (
-                <button
-                  type="button"
-                  onClick={() => setZoomCustomerPhoto(true)}
-                  className="relative w-14 h-14 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 shrink-0 group cursor-pointer shadow-xs"
-                  title="Tap to view Customer Photo"
-                >
-                  <img
-                    src={partyPhoto}
-                    alt={partyName}
-                    className="w-full h-full object-cover"
-                    referrerPolicy="no-referrer"
-                  />
-                  <span className="no-print absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition">
-                    <ZoomIn className="w-4 h-4" />
-                  </span>
-                </button>
-              ) : (
-                <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
-                  <User className="w-5 h-5" />
-                </div>
-              )}
-
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                  Seller / Customer Details
-                </span>
-                <span className="font-black text-slate-900 text-sm block truncate">
-                  {partyName}
-                </span>
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
-                  {partyPhone && (
-                    <a
-                      href={`tel:${partyPhone.replace(/\s+/g, '')}`}
-                      onClick={e => e.stopPropagation()}
-                      className="inline-flex items-center gap-1 font-bold text-blue-700 hover:underline"
-                    >
-                      <Phone className="w-3 h-3 shrink-0" />
-                      <span>{partyPhone}</span>
-                    </a>
-                  )}
-                  {partyCnic && (
-                    <span className="inline-flex items-center gap-1 font-semibold text-slate-600">
-                      <CreditCard className="w-3 h-3 shrink-0 text-slate-400" />
-                      <span>{partyCnic}</span>
+          {canViewUsedCustomers ? (
+            <div className="ios-liquid-surface rounded-2xl p-3 space-y-2.5 text-xs">
+              <div className="flex items-center gap-3">
+                {partyPhoto ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setZoomPhoto({
+                        image: partyPhoto,
+                        name: partyName,
+                        phone: partyPhone,
+                        cnic: partyCnic,
+                      })
+                    }
+                    className="relative w-14 h-14 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 shrink-0 group cursor-pointer shadow-xs"
+                    title="Tap to view Customer Photo"
+                  >
+                    <img
+                      src={partyPhoto}
+                      alt={partyName}
+                      className="w-full h-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                    <span className="no-print absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition">
+                      <ZoomIn className="w-4 h-4" />
                     </span>
-                  )}
+                  </button>
+                ) : (
+                  <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
+                    <User className="w-5 h-5" />
+                  </div>
+                )}
+
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                    Seller / Customer Details
+                  </span>
+                  <span className="font-black text-slate-900 text-sm block truncate">
+                    {partyName}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
+                    {partyPhone && (
+                      <a
+                        href={`tel:${partyPhone.replace(/\s+/g, '')}`}
+                        onClick={e => e.stopPropagation()}
+                        className="inline-flex items-center gap-1 font-bold text-blue-700 hover:underline"
+                      >
+                        <Phone className="w-3 h-3 shrink-0" />
+                        <span>{partyPhone}</span>
+                      </a>
+                    )}
+                    {partyCnic && (
+                      <span className="inline-flex items-center gap-1 font-semibold text-slate-600">
+                        <CreditCard className="w-3 h-3 shrink-0 text-slate-400" />
+                        <span>{partyCnic}</span>
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
-              <span className="text-slate-500 font-medium inline-flex items-center gap-1.5 shrink-0">
-                <Calendar className="w-3.5 h-3.5 text-blue-600" /> Purchase Date:
-              </span>
-              <span className="font-bold text-slate-800">
-                {formattedDate} · {formattedTime}
-              </span>
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
+                <span className="text-slate-500 font-medium inline-flex items-center gap-1.5 shrink-0">
+                  <Calendar className="w-3.5 h-3.5 text-blue-600" /> Purchase Date:
+                </span>
+                <span className="font-bold text-slate-800">
+                  {formattedDate} · {formattedTime}
+                </span>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="ios-liquid-surface rounded-2xl p-3 flex items-center justify-between gap-2 text-xs text-slate-500">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <Lock className="w-3.5 h-3.5 text-slate-400" /> Seller customer details restricted by Admin
+              </span>
+              <span className="font-bold text-slate-700">{formattedDate}</span>
+            </div>
+          )}
 
           {/* Device Details Table (Like Invoice Items) */}
           <div className="border border-slate-200 rounded-xl overflow-hidden">
             <div className="bg-slate-100/90 px-3 py-2 flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-slate-600 border-b border-slate-200">
               <span>Device Details</span>
-              <span>Cost ({currency})</span>
+              <span>{canViewCost ? `Cost (${currency})` : `Sale (${currency})`}</span>
             </div>
 
             <div className="p-3 space-y-2.5 text-xs">
@@ -399,13 +628,17 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
                     )}
                   </div>
                   <div className="text-[11px] font-semibold text-slate-500">
-                    Qty: {qty} {qty === 1 ? 'Unit' : 'Units'} × {currency} {unitCost.toLocaleString()}
+                    {canViewCost
+                      ? `Qty: ${billingQty} ${billingQty === 1 ? 'Unit' : 'Units'} × ${currency} ${unitCost.toLocaleString()}`
+                      : `Qty: ${qty} ${qty === 1 ? 'Unit' : 'Units'} In Stock`}
                   </div>
                 </div>
 
                 <div className="text-right shrink-0">
                   <span className="font-black text-slate-900 text-sm block">
-                    {currency} {totalCost.toLocaleString()}
+                    {canViewCost
+                      ? `${currency} ${totalCost.toLocaleString()}`
+                      : `${currency} ${(Number(variant?.salePrice ?? item.salePrice) || 0).toLocaleString()}`}
                   </span>
                 </div>
               </div>
@@ -436,20 +669,164 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
             </div>
           </div>
 
-          {/* Total Purchase Cost Strip (Strictly NO Sale Price) */}
-          <div className="bg-slate-900 text-white rounded-2xl p-3.5 flex items-center justify-between shadow-sm">
-            <div>
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 block">
-                Total Purchase Cost
-              </span>
-              <span className="text-[11px] text-slate-400">
-                {qty} {qty === 1 ? 'Piece' : 'Pieces'} Inward Cost
+          {/* Total Purchase Cost Strip */}
+          {canViewCost && (
+            <div className="bg-slate-900 text-white rounded-2xl p-3.5 flex items-center justify-between shadow-sm">
+              <div>
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 block">
+                  Total Purchase Cost
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  {billingQty} {billingQty === 1 ? 'Piece' : 'Pieces'} Inward Cost
+                </span>
+              </div>
+              <span className="text-xl font-black text-white">
+                {currency} {totalCost.toLocaleString()}
               </span>
             </div>
-            <span className="text-xl font-black text-white">
-              {currency} {totalCost.toLocaleString()}
-            </span>
-          </div>
+          )}
+
+          {/* Complete Chronological Purchaser & Variant History for this Model */}
+          {canViewUsedCustomers && modelHistoryRecords.length > 0 && (
+            <div className="no-print border border-purple-200/80 bg-purple-50/40 rounded-2xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10.5px] font-black uppercase tracking-wider text-purple-800 inline-flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5 text-purple-600" />
+                  All Purchasers &amp; Variant History ({modelHistoryRecords.length})
+                </span>
+                <span className="text-[10px] font-bold text-purple-600">
+                  {modelHistoryRecords.filter(r => !r.isSold).length} In Stock
+                </span>
+              </div>
+
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
+                {modelHistoryRecords.map((rec, idx) => {
+                  const recDate = new Date(rec.purchasedAt).toLocaleDateString('en-PK', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                  });
+                  const specChips = [rec.ram, rec.storage, rec.color].filter(Boolean).join(' · ');
+                  const waRecPhone = formatPhoneNumberForWhatsApp(rec.purchasedPhone);
+                  return (
+                    <div
+                      key={rec.key}
+                      className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
+                        rec.isSold
+                          ? 'bg-slate-50/90 border-slate-200 opacity-85'
+                          : 'bg-white border-purple-200/80 shadow-2xs'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {rec.purchasedCustomerImage ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setZoomPhoto({
+                                  image: rec.purchasedCustomerImage,
+                                  name: rec.purchasedFrom,
+                                  phone: rec.purchasedPhone,
+                                  cnic: rec.purchasedCnic,
+                                })
+                              }
+                              className="w-9 h-9 rounded-lg overflow-hidden border border-purple-200 shrink-0 cursor-pointer"
+                              title="Tap to zoom Seller Photo"
+                            >
+                              <img
+                                src={rec.purchasedCustomerImage}
+                                alt={rec.purchasedFrom}
+                                className="w-full h-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
+                            </button>
+                          ) : (
+                            <div className="w-8 h-8 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center font-black text-xs shrink-0">
+                              {(rec.purchasedFrom || 'W').charAt(0).toUpperCase()}
+                            </div>
+                          )}
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-black text-slate-900 truncate">
+                                #{idx + 1} {rec.purchasedFrom}
+                              </span>
+                              <span
+                                className={`text-[9.5px] font-black px-1.5 py-0.2 rounded-md border ${
+                                  rec.isSold
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                              >
+                                {rec.isSold
+                                  ? `Sold${rec.soldInvoiceNo ? ` #${rec.soldInvoiceNo}` : ''}`
+                                  : 'In Stock'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-600 mt-0.5">
+                              {rec.purchasedPhone && (
+                                <a
+                                  href={`tel:${rec.purchasedPhone.replace(/\s+/g, '')}`}
+                                  onClick={e => e.stopPropagation()}
+                                  className="font-bold text-blue-700 hover:underline inline-flex items-center gap-0.5"
+                                >
+                                  <Phone className="w-2.5 h-2.5" />
+                                  {rec.purchasedPhone}
+                                </a>
+                              )}
+                              {waRecPhone && (
+                                <button
+                                  type="button"
+                                  onClick={() => openWhatsAppUrl(`https://wa.me/${waRecPhone}`)}
+                                  className="font-bold text-emerald-700 hover:underline cursor-pointer"
+                                >
+                                  WA
+                                </button>
+                              )}
+                              {rec.purchasedCnic && <span>CNIC: {rec.purchasedCnic}</span>}
+                              <span className="text-slate-400">{recDate}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0 tabular-nums">
+                          {canViewCost && rec.costPrice > 0 && (
+                            <span className="block text-[10.5px] font-black text-slate-800">
+                              Cost: {currency} {rec.costPrice.toLocaleString()}
+                            </span>
+                          )}
+                          {rec.salePrice > 0 && (
+                            <span className="block text-[10px] font-bold text-emerald-700">
+                              Sale: {currency} {rec.salePrice.toLocaleString()}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        {specChips && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80 font-extrabold">
+                            <HardDrive className="w-2.5 h-2.5" />
+                            {specChips}
+                          </span>
+                        )}
+                        {rec.condition && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-bold">
+                            {rec.condition}
+                          </span>
+                        )}
+                        {rec.imei && (
+                          <span className="font-mono px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200/80 font-semibold">
+                            IMEI: {rec.imei}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="text-center text-[10px] text-slate-400 pt-1 border-t border-dashed border-slate-200">
             Verified Used Mobile Inward Record · {shopName}
@@ -467,35 +844,39 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
               <Edit className="w-3.5 h-3.5" /> Edit
             </button>
           )}
-          <button
-            type="button"
-            onClick={handleCopySlip}
-            className="py-2.5 px-3 rounded-xl ios-liquid-chip text-slate-700 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied ? 'Copied' : 'Copy'}
-          </button>
-          <button
-            type="button"
-            onClick={handleShareWhatsApp}
-            className="flex-1 py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-extrabold shadow-md shadow-emerald-600/20 flex items-center justify-center gap-1.5 cursor-pointer transition"
-          >
-            <Share2 className="w-3.5 h-3.5" /> Share
-          </button>
-          <button
-            type="button"
-            onClick={handlePrint}
-            className="flex-1 py-2.5 px-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-extrabold shadow-md shadow-blue-600/20 flex items-center justify-center gap-1.5 cursor-pointer transition"
-          >
-            <Printer className="w-3.5 h-3.5" /> Print
-          </button>
+          {canPrintOrShareInvoice && (
+            <>
+              <button
+                type="button"
+                onClick={handleCopySlip}
+                className="py-2.5 px-3 rounded-xl ios-liquid-chip text-slate-700 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+              <button
+                type="button"
+                onClick={handleShareWhatsApp}
+                className="flex-1 py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-extrabold shadow-md shadow-emerald-600/20 flex items-center justify-center gap-1.5 cursor-pointer transition"
+              >
+                <Share2 className="w-3.5 h-3.5" /> Share
+              </button>
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="flex-1 py-2.5 px-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-extrabold shadow-md shadow-blue-600/20 flex items-center justify-center gap-1.5 cursor-pointer transition"
+              >
+                <Printer className="w-3.5 h-3.5" /> Print
+              </button>
+            </>
+          )}
         </div>
       </div>
 
       {/* Customer Photo Zoom Lightbox */}
-      {zoomCustomerPhoto && partyPhoto && (
+      {zoomPhoto && zoomPhoto.image && (
         <div
-          onClick={() => setZoomCustomerPhoto(false)}
+          onClick={() => setZoomPhoto(null)}
           className="no-print fixed inset-0 z-[70] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
         >
           <div
@@ -504,14 +885,14 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
           >
             <div className="px-4 py-3 flex items-center justify-between border-b border-slate-100">
               <div className="min-w-0">
-                <p className="text-xs font-black text-slate-900 truncate">{partyName}</p>
-                {partyPhone && (
-                  <p className="text-[11px] font-semibold text-slate-500 tabular-nums">{partyPhone}</p>
-                )}
+                <p className="text-xs font-black text-slate-900 truncate">{zoomPhoto.name}</p>
+                <p className="text-[11px] font-semibold text-slate-500 tabular-nums truncate">
+                  {[zoomPhoto.phone, zoomPhoto.cnic].filter(Boolean).join(' · ')}
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setZoomCustomerPhoto(false)}
+                onClick={() => setZoomPhoto(null)}
                 className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
                 aria-label="Close preview"
               >
@@ -520,8 +901,8 @@ export const UsedReceiptModal: React.FC<UsedReceiptModalProps> = ({
             </div>
             <div className="bg-slate-900 flex items-center justify-center max-h-[70dvh]">
               <img
-                src={partyPhoto}
-                alt={partyName}
+                src={zoomPhoto.image}
+                alt={zoomPhoto.name}
                 className="max-w-full max-h-[70dvh] object-contain"
                 referrerPolicy="no-referrer"
               />

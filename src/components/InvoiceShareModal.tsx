@@ -17,6 +17,7 @@ import {
 import { useToast } from './Toast';
 import {
   formatPhoneNumberForWhatsApp,
+  openWhatsAppUrl,
   shareInvoiceOnWhatsApp,
 } from '../utils/whatsappInvoice';
 import { generateInvoicePreviewImage } from '../utils/invoiceImageGenerator';
@@ -96,7 +97,15 @@ export const InvoiceShareModal: React.FC<InvoiceShareModalProps> = ({
   const targetOwnerPhone = ownerPhoneInput.trim();
 
   const handleSendTextToPhone = (phone: string, label: string) => {
-    shareInvoiceOnWhatsApp(sale, settings, phone);
+    const cleanPhone = formatPhoneNumberForWhatsApp(phone);
+    if (!cleanPhone) {
+      showToast(
+        `Please enter a valid ${label} WhatsApp number first (e.g. 03001234567)`,
+        'warning'
+      );
+      return;
+    }
+    shareInvoiceOnWhatsApp(sale, settings, cleanPhone);
     showToast(`Opening WhatsApp for ${label} (Invoice #${sale.invNo})`, 'success');
   };
 
@@ -111,15 +120,20 @@ export const InvoiceShareModal: React.FC<InvoiceShareModalProps> = ({
     showToast('Invoice Photo saved!', 'success');
   };
 
-  const openWhatsAppChatWithCaption = (phone: string) => {
+  const openWhatsAppChatWithCaption = (phone: string, label: string): boolean => {
     const cleanPhone = formatPhoneNumberForWhatsApp(phone);
+    if (!cleanPhone) {
+      showToast(
+        `Please enter a valid ${label} WhatsApp number first (e.g. 03001234567)`,
+        'warning'
+      );
+      return false;
+    }
     const caption = encodeURIComponent(
       `Invoice #${sale.invNo} - ${settings.shopName}\nTotal: ${settings.currency} ${(sale.grandTotal || 0).toLocaleString()}`
     );
-    const url = cleanPhone
-      ? `https://wa.me/${cleanPhone}?text=${caption}`
-      : `https://wa.me/?text=${caption}`;
-    window.open(url, '_blank', 'noopener,noreferrer');
+    openWhatsAppUrl(`https://wa.me/${cleanPhone}?text=${caption}`);
+    return true;
   };
 
   const handleSharePhotoAction = async (overridePhone?: string) => {
@@ -164,13 +178,17 @@ export const InvoiceShareModal: React.FC<InvoiceShareModalProps> = ({
     }
 
     handleDownloadPhoto();
+    const isOwnerTarget =
+      overridePhone !== undefined
+        ? overridePhone === targetOwnerPhone && targetOwnerPhone !== targetCustomerPhone
+        : recipient === 'owner';
     const phoneToOpen =
       overridePhone !== undefined
         ? overridePhone
         : recipient === 'owner'
         ? targetOwnerPhone
         : targetCustomerPhone;
-    openWhatsAppChatWithCaption(phoneToOpen);
+    openWhatsAppChatWithCaption(phoneToOpen, isOwnerTarget ? 'Owner' : 'Customer');
   };
 
   return createPortal(

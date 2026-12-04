@@ -35,10 +35,10 @@ export function formatLedgerTimestamp(isoDate?: string, relativeDay = false): st
   return `${weekday}, ${day} ${month} ${year} · ${timeStr}`;
 }
 
+import { formatPhoneNumberForWhatsApp } from './whatsappInvoice';
+
 export function cleanWhatsAppPhone(phone?: string): string {
-  const digits = (phone || '').replace(/[^0-9]/g, '');
-  if (!digits) return '';
-  return digits.startsWith('0') ? `92${digits.substring(1)}` : digits;
+  return formatPhoneNumberForWhatsApp(phone);
 }
 
 /**

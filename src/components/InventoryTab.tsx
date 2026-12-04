@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { InventoryItem, ItemCategory, StockAdjustment, SaleRecord, MobileVariant, SupplierPurchase, ImeiRecord, ActivityLog, RolePermissions } from '../types';
+import { InventoryItem, ItemCategory, StockAdjustment, SaleRecord, SalesReturnRecord, MobileVariant, SupplierPurchase, ImeiRecord, ActivityLog, RolePermissions, UsedPurchaseRecord } from '../types';
 import {
   Search,
   Plus,
@@ -38,6 +38,7 @@ import {
   Phone,
   Users,
   Smartphone,
+  ZoomIn,
 } from 'lucide-react';
 import { useToast } from './Toast';
 import { ConfirmModal } from './ConfirmModal';
@@ -47,9 +48,11 @@ import { smartFilterAndSort } from '../utils/smartSearch';
 import {
   isUsedCategory,
   extractItemImeis,
+  getActiveSoldImeiMap,
   lookupCodeInSoftwareRecords,
   playErrorAlertFeedback,
 } from '../utils/imeiManager';
+import { formatPhoneNumberForWhatsApp, openWhatsAppUrl } from '../utils/whatsappInvoice';
 
 interface InventoryTabProps {
   inventory: InventoryItem[];
@@ -58,6 +61,7 @@ interface InventoryTabProps {
   stockAdjustments?: StockAdjustment[];
   activities?: ActivityLog[];
   sales?: SaleRecord[];
+  salesReturns?: SalesReturnRecord[];
   supplierPurchases?: SupplierPurchase[];
   imeiRecords?: ImeiRecord[];
   isAdmin?: boolean;
@@ -83,6 +87,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
   stockAdjustments = [],
   activities = [],
   sales = [],
+  salesReturns = [],
   supplierPurchases = [],
   imeiRecords = [],
   isAdmin = true,
@@ -105,7 +110,20 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
   const canEdit = permissions?.canEditInventory ?? true;
   const canDelete = permissions?.canDeleteInventory ?? isAdmin;
   const canViewSupplierMoney = permissions?.canViewSupplierFinancials ?? isAdmin;
+  const canAddNewProduct = permissions?.canAddNewProduct ?? canEdit;
+  const canAddUsedMobile = permissions?.canAddUsedMobile ?? canEdit;
+  const canViewUsedMobiles = permissions?.canViewUsedMobiles ?? true;
+  const canViewUsedCustomers = permissions?.canViewUsedCustomers ?? true;
+  const canManageCategories = permissions?.canManageCategories ?? canEdit;
+  const canExportInventory = permissions?.canExportInventory ?? true;
+  const canPrintOrShareInvoice = permissions?.canPrintOrShareInvoice ?? true;
   const [search, setSearch] = useState('');
+  const [zoomUsedSeller, setZoomUsedSeller] = useState<{
+    image: string;
+    name: string;
+    phone?: string;
+    cnic?: string;
+  } | null>(null);
   const scanDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (scanDebounceRef.current) clearTimeout(scanDebounceRef.current);
@@ -130,12 +148,15 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
 
   useEffect(() => {
     const hasOpenModal = Boolean(
-      productToPermanentDelete || productToDelete || isAdjustmentsModalOpen || selectedProductPopup
+      zoomUsedSeller || productToPermanentDelete || productToDelete || isAdjustmentsModalOpen || selectedProductPopup
     );
     if (!hasOpenModal) return;
     const handleHardwareBack = (e: Event) => {
       if (isCameraScannerOpen || isCategoryModalOpen) return;
-      if (productToPermanentDelete) {
+      if (zoomUsedSeller) {
+        e.preventDefault();
+        setZoomUsedSeller(null);
+      } else if (productToPermanentDelete) {
         e.preventDefault();
         setProductToPermanentDelete(null);
       } else if (productToDelete) {
@@ -154,6 +175,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
   }, [
     isCameraScannerOpen,
     isCategoryModalOpen,
+    zoomUsedSeller,
     productToPermanentDelete,
     productToDelete,
     isAdjustmentsModalOpen,
@@ -368,6 +390,151 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
     return { entries, bySupplier, imeiSourceMap };
   }, [selectedProductPopup, supplierPurchases, imeiRecords, inventory]);
 
+    const selectedUsedHistory = useMemo(() => {
+    if (!selectedProductPopup) return [];
+    const isUsedSelected =
+      isUsedCategory(selectedProductPopup.category) ||
+      Boolean(selectedProductPopup.purchasedFrom) ||
+      Boolean(selectedProductPopup.purchasedPhone) ||
+      Boolean(selectedProductPopup.purchasedCustomerImage) ||
+      Boolean(selectedProductPopup.usedPurchaseHistory?.length);
+    if (!isUsedSelected) return [];
+
+    const normModel = (name?: string) =>
+      (name || '').replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const targetBase = normModel(selectedProductPopup.name);
+    const activeSoldMap = getActiveSoldImeiMap({ imeiRecords, sales, salesReturns });
+
+    const matchingItems = inventory.filter(
+      inv =>
+        (inv.id === selectedProductPopup.id || isUsedCategory(inv.category)) &&
+        normModel(inv.name) === targetBase
+    );
+    if (!matchingItems.some(inv => inv.id === selectedProductPopup.id)) {
+      matchingItems.unshift(selectedProductPopup);
+    }
+
+    const records: Array<UsedPurchaseRecord & { isSold: boolean; soldInvoiceNo?: string }> = [];
+    const seen = new Set<string>();
+
+    const pushRec = (rec: UsedPurchaseRecord & { isSold: boolean; soldInvoiceNo?: string }, token: string) => {
+      if (seen.has(token)) return;
+      seen.add(token);
+      records.push(rec);
+    };
+
+    for (const inv of matchingItems) {
+      const invOut = (Number(inv.qty) || 0) <= 0 || inv.status === 'ARCHIVED';
+      const historyList: UsedPurchaseRecord[] = Array.isArray(inv.usedPurchaseHistory)
+        ? inv.usedPurchaseHistory
+        : [];
+
+      historyList.forEach((h, hIdx) => {
+        const imeiClean = (h.imei || '').trim();
+        const soldMeta = imeiClean ? activeSoldMap.get(imeiClean.toLowerCase()) : undefined;
+        const matchedVar = h.variantId ? (inv.variants || []).find(v => v.id === h.variantId) : undefined;
+        const varOut = matchedVar ? (Number(matchedVar.qty) || 0) <= 0 : invOut;
+        const token = imeiClean
+          ? `imei:${imeiClean.toLowerCase()}`
+          : h.variantId
+          ? `var:${inv.id}:${h.variantId}`
+          : `hist:${inv.id}:${h.id || hIdx}`;
+        pushRec(
+          {
+            ...h,
+            id: h.id || `${inv.id}-h-${hIdx}`,
+            purchasedFrom: h.purchasedFrom || inv.purchasedFrom || 'Walk-in Seller',
+            purchasedPhone: h.purchasedPhone || inv.purchasedPhone || '',
+            purchasedCnic: h.purchasedCnic || inv.purchasedCnic || '',
+            purchasedCustomerImage: h.purchasedCustomerImage || inv.purchasedCustomerImage || '',
+            ram: h.ram || inv.ram || '',
+            storage: h.storage || inv.storage || '',
+            color: h.color || inv.color || '',
+            condition: h.condition || inv.condition || '',
+            costPrice: Number(h.costPrice ?? inv.costPrice) || 0,
+            salePrice: Number(h.salePrice ?? inv.salePrice) || 0,
+            purchasedAt: h.purchasedAt || inv.createdAt || new Date().toISOString(),
+            isSold: Boolean(soldMeta) || (matchedVar ? varOut : historyList.length === 1 && invOut),
+            soldInvoiceNo: soldMeta?.invoiceNo,
+          },
+          token
+        );
+      });
+
+      if (inv.variants && inv.variants.length > 0) {
+        inv.variants.forEach((v, vIdx) => {
+          const vImeis = (v.imeis || []).map(s => s.trim()).filter(Boolean);
+          const primaryImei = vImeis[0] || '';
+          const soldMeta = primaryImei ? activeSoldMap.get(primaryImei.toLowerCase()) : undefined;
+          const vOut = (Number(v.qty) || 0) <= 0 || invOut;
+          const token = primaryImei
+            ? `imei:${primaryImei.toLowerCase()}`
+            : `var:${inv.id}:${v.id || vIdx}`;
+          pushRec(
+            {
+              id: `${inv.id}-v-${v.id || vIdx}`,
+              itemId: inv.id,
+              variantId: v.id,
+              purchasedFrom: v.purchasedFrom || inv.purchasedFrom || 'Walk-in Seller',
+              purchasedPhone: v.purchasedPhone || inv.purchasedPhone || '',
+              purchasedCnic: v.purchasedCnic || inv.purchasedCnic || '',
+              purchasedCustomerImage: v.purchasedCustomerImage || inv.purchasedCustomerImage || '',
+              ram: v.ram || inv.ram || '',
+              storage: v.storage || inv.storage || '',
+              color: v.color || inv.color || '',
+              condition: v.condition || inv.condition || '',
+              imei: vImeis.join(', '),
+              costPrice:
+                v.costPrice !== '' && v.costPrice !== undefined
+                  ? Number(v.costPrice) || 0
+                  : Number(inv.costPrice) || 0,
+              salePrice:
+                v.salePrice !== '' && v.salePrice !== undefined
+                  ? Number(v.salePrice) || 0
+                  : Number(inv.salePrice) || 0,
+              note: v.note || inv.note || '',
+              purchasedAt: v.purchasedAt || inv.createdAt || new Date().toISOString(),
+              isSold: Boolean(soldMeta) || vOut,
+              soldInvoiceNo: soldMeta?.invoiceNo,
+            },
+            token
+          );
+        });
+      } else {
+        const imeisList = extractItemImeis(inv);
+        const primaryImei = imeisList[0] || '';
+        const soldMeta = primaryImei ? activeSoldMap.get(primaryImei.toLowerCase()) : undefined;
+        const token = primaryImei ? `imei:${primaryImei.toLowerCase()}` : `item:${inv.id}`;
+        pushRec(
+          {
+            id: `item-${inv.id}`,
+            itemId: inv.id,
+            purchasedFrom: inv.purchasedFrom || 'Walk-in Seller',
+            purchasedPhone: inv.purchasedPhone || '',
+            purchasedCnic: inv.purchasedCnic || '',
+            purchasedCustomerImage: inv.purchasedCustomerImage || '',
+            ram: inv.ram || '',
+            storage: inv.storage || '',
+            color: inv.color || '',
+            condition: inv.condition || '',
+            imei: imeisList.join(', '),
+            costPrice: Number(inv.costPrice) || 0,
+            salePrice: Number(inv.salePrice) || 0,
+            note: inv.note || '',
+            purchasedAt: inv.createdAt || new Date().toISOString(),
+            isSold: Boolean(soldMeta) || invOut,
+            soldInvoiceNo: soldMeta?.invoiceNo,
+          },
+          token
+        );
+      }
+    }
+
+    return records.sort(
+      (a, b) => new Date(b.purchasedAt).getTime() - new Date(a.purchasedAt).getTime()
+    );
+  }, [selectedProductPopup, inventory, imeiRecords, sales, salesReturns]);
+
   const handleWhatsAppShareProduct = (item: InventoryItem) => {
     const shopName = 'FMZ Friends Mobile Zone';
     const lines: string[] = [];
@@ -399,7 +566,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
     lines.push(`Visit our shop or order now!`);
 
     const encoded = encodeURIComponent(lines.join('\n'));
-    window.open(`https://api.whatsapp.com/send?text=${encoded}`, '_blank');
+    openWhatsAppUrl(`https://wa.me/?text=${encoded}`);
     showToast('Product details shared to WhatsApp!', 'success');
   };
 
@@ -554,9 +721,19 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
       return true;
     });
 
-    if (!search.trim()) return preFiltered;
+    const sortActiveStockFirst = (list: InventoryItem[]) =>
+      [...list].sort((a, b) => {
+        const aOut = (Number(a.qty) || 0) > 0 ? 0 : 1;
+        const bOut = (Number(b.qty) || 0) > 0 ? 0 : 1;
+        if (aOut !== bOut) return aOut - bOut;
+        return 0;
+      });
 
-    return smartFilterAndSort(preFiltered, search, item => {
+    if (!search.trim()) {
+      return sortActiveStockFirst(preFiltered);
+    }
+
+    const searched = smartFilterAndSort(preFiltered, search, item => {
       const imeiString = [
         item.imei || '',
         ...(item.imeis || []),
@@ -572,6 +749,8 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         secondary: [item.ram, item.storage, item.color, item.note, variantSpecsAndColors, item.barcode, imeiString],
       };
     });
+
+    return sortActiveStockFirst(searched);
   }, [unifiedInventory, search, categoryFilter, inventoryTab]);
 
   const activeItems = useMemo(() => {
@@ -736,7 +915,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {onOpenUsedMobiles && (
+              {canViewUsedMobiles && onOpenUsedMobiles && (
                 <button
                   type="button"
                   onClick={onOpenUsedMobiles}
@@ -748,7 +927,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
                 </button>
               )}
 
-              {canEdit && (
+              {canManageCategories && (
                 <button
                   type="button"
                   onClick={() => setIsCategoryModalOpen(true)}
@@ -825,28 +1004,30 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
               </span>
             )}
 
-            <div className="flex items-center gap-1.5">
-              {onOpenPdfReport && (
+            {canExportInventory && (
+              <div className="flex items-center gap-1.5">
+                {onOpenPdfReport && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenPdfReport(categoryFilter !== 'ALL' ? categoryFilter : 'all')}
+                    className="px-2 py-0.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/70 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
+                    title="Export Stock PDF Report"
+                  >
+                    <FileText className="w-3 h-3" />
+                    <span>PDF</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => onOpenPdfReport(categoryFilter !== 'ALL' ? categoryFilter : 'all')}
-                  className="px-2 py-0.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/70 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
-                  title="Export Stock PDF Report"
+                  onClick={handleExportCSV}
+                  className="px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200/80 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
+                  title="Export CSV"
                 >
-                  <FileText className="w-3 h-3" />
-                  <span>PDF</span>
+                  <Download className="w-3 h-3" />
+                  <span>CSV</span>
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={handleExportCSV}
-                className="px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200/80 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
-                title="Export CSV"
-              >
-                <Download className="w-3 h-3" />
-                <span>CSV</span>
-              </button>
-            </div>
+              </div>
+            )}
           </div>
 
           {canViewCost ? (
@@ -1084,7 +1265,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
       </div>
 
       {/* Used Android Customer & Receipts Strip when filtering Used category */}
-      {categoryFilter !== 'ALL' && isUsedCategory(categoryFilter) && onOpenUsedMobiles && (
+      {categoryFilter !== 'ALL' && isUsedCategory(categoryFilter) && canViewUsedMobiles && onOpenUsedMobiles && (
         <div className="ios-liquid-surface rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border border-purple-200/80">
           <div className="min-w-0">
             <span className="text-xs font-extrabold text-slate-900 block">
@@ -1095,7 +1276,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            {canEdit && onOpenAddUsedStock && (
+            {canAddUsedMobile && onOpenAddUsedStock && (
               <button
                 type="button"
                 onClick={onOpenAddUsedStock}
@@ -1109,7 +1290,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
               onClick={onOpenUsedMobiles}
               className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
             >
-              <Users className="w-3.5 h-3.5" /> Customers &amp; Receipts
+              <Users className="w-3.5 h-3.5" /> {canViewUsedCustomers ? 'Customers & Receipts' : 'Used Stock'}
             </button>
           </div>
         </div>
@@ -1613,60 +1794,180 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
               </div>
             </div>
 
-            {/* Used Mobile Seller Customer Info (Photo, Name, Phone, CNIC) */}
+            {/* Used Mobile Seller Customer & Chronological Variant History */}
             {(isUsedCategory(selectedProductPopup.category) ||
               selectedProductPopup.purchasedFrom ||
               selectedProductPopup.purchasedPhone ||
-              selectedProductPopup.purchasedCustomerImage) && (
-              <div className="p-3 bg-purple-50/70 border border-purple-200/80 rounded-2xl flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  {selectedProductPopup.purchasedCustomerImage ? (
-                    <img
-                      src={selectedProductPopup.purchasedCustomerImage}
-                      alt={selectedProductPopup.purchasedFrom || 'Seller Customer'}
-                      className="w-12 h-12 rounded-xl object-cover border border-purple-200 shrink-0"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : (
-                    <div className="w-11 h-11 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
-                      <UserCheck className="w-5 h-5" />
+              selectedProductPopup.purchasedCustomerImage ||
+              selectedUsedHistory.length > 0) && (
+              canViewUsedCustomers ? (
+                <div className="p-3.5 bg-purple-50/70 border border-purple-200/80 rounded-2xl space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[11px] font-black uppercase tracking-wider text-purple-800 flex items-center gap-1.5">
+                        <UserCheck className="w-3.5 h-3.5 text-purple-600" />
+                        Purchaser &amp; Variant History ({selectedUsedHistory.length})
+                      </span>
+                      <span className="text-[10.5px] text-purple-700/80 font-medium">
+                        Complete purchase history showing every seller, RAM/Storage/Color variant, IMEI &amp; status
+                      </span>
                     </div>
-                  )}
-                  <div className="min-w-0">
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-purple-700 block">
-                      Purchased From (Customer)
-                    </span>
-                    <span className="text-xs font-black text-slate-900 block truncate">
-                      {selectedProductPopup.purchasedFrom || 'Walk-in Seller'}
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 mt-0.5 tabular-nums">
-                      {selectedProductPopup.purchasedPhone && (
-                        <a
-                          href={`tel:${selectedProductPopup.purchasedPhone.replace(/\s+/g, '')}`}
-                          className="inline-flex items-center gap-1 font-bold text-blue-700 hover:underline"
-                        >
-                          <Phone className="w-3 h-3" /> {selectedProductPopup.purchasedPhone}
-                        </a>
-                      )}
-                      {selectedProductPopup.purchasedCnic && (
-                        <span className="text-slate-500">CNIC: {selectedProductPopup.purchasedCnic}</span>
-                      )}
-                    </div>
+                    {canViewUsedMobiles && onOpenUsedMobiles && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedProductPopup(null);
+                          onOpenUsedMobiles();
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shrink-0 cursor-pointer transition whitespace-nowrap"
+                      >
+                        Used Hub
+                      </button>
+                    )}
                   </div>
+
+                  {selectedUsedHistory.length > 0 ? (
+                    <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                      {selectedUsedHistory.map((rec, rIdx) => {
+                        const specs = [rec.ram, rec.storage, rec.color].filter(Boolean).join(' · ');
+                        const dateStr = new Date(rec.purchasedAt).toLocaleDateString('en-PK', {
+                          day: '2-digit',
+                          month: 'short',
+                          year: 'numeric',
+                        });
+                        const waNum = formatPhoneNumberForWhatsApp(rec.purchasedPhone);
+                        return (
+                          <div
+                            key={rec.id || rIdx}
+                            className={`p-2.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                              rec.isSold
+                                ? 'bg-slate-50/95 border-slate-200 opacity-85'
+                                : 'bg-white border-purple-200/80 shadow-2xs'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                              {rec.purchasedCustomerImage ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setZoomUsedSeller({
+                                      image: rec.purchasedCustomerImage!,
+                                      name: rec.purchasedFrom || 'Seller Customer',
+                                      phone: rec.purchasedPhone,
+                                      cnic: rec.purchasedCnic,
+                                    })
+                                  }
+                                  className="relative w-11 h-11 rounded-xl overflow-hidden border border-purple-200 shrink-0 cursor-pointer group"
+                                  title="Tap to zoom Customer Photo"
+                                >
+                                  <img
+                                    src={rec.purchasedCustomerImage}
+                                    alt={rec.purchasedFrom || 'Seller Customer'}
+                                    className="w-full h-full object-cover"
+                                    referrerPolicy="no-referrer"
+                                  />
+                                  <span className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white transition">
+                                    <ZoomIn className="w-3.5 h-3.5" />
+                                  </span>
+                                </button>
+                              ) : (
+                                <div className="w-10 h-10 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center font-black text-sm shrink-0">
+                                  {(rec.purchasedFrom || 'W').charAt(0).toUpperCase()}
+                                </div>
+                              )}
+
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-black text-slate-900 truncate">
+                                    #{rIdx + 1} {rec.purchasedFrom || 'Walk-in Seller'}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-black px-2 py-0.5 rounded-md border ${
+                                      rec.isSold
+                                        ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    }`}
+                                  >
+                                    {rec.isSold
+                                      ? `Sold${rec.soldInvoiceNo ? ` #${rec.soldInvoiceNo}` : ''}`
+                                      : 'In Stock'}
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-600 tabular-nums">
+                                  {rec.purchasedPhone && (
+                                    <a
+                                      href={`tel:${rec.purchasedPhone.replace(/\s+/g, '')}`}
+                                      className="inline-flex items-center gap-1 font-bold text-blue-700 hover:underline"
+                                    >
+                                      <Phone className="w-3 h-3" /> {rec.purchasedPhone}
+                                    </a>
+                                  )}
+                                  {waNum && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openWhatsAppUrl(`https://wa.me/${waNum}`)}
+                                      className="font-bold text-emerald-700 hover:underline cursor-pointer"
+                                    >
+                                      WhatsApp
+                                    </button>
+                                  )}
+                                  {rec.purchasedCnic && (
+                                    <span className="text-slate-500">CNIC: {rec.purchasedCnic}</span>
+                                  )}
+                                  <span className="text-slate-400">{dateStr}</span>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                  {specs && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80 font-extrabold">
+                                      <HardDrive className="w-2.5 h-2.5" />
+                                      {specs}
+                                    </span>
+                                  )}
+                                  {rec.condition && (
+                                    <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-bold">
+                                      Cond: {rec.condition}
+                                    </span>
+                                  )}
+                                  {rec.imei && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyImei(rec.imei!)}
+                                      className="font-mono px-2 py-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200/80 font-semibold cursor-pointer inline-flex items-center gap-1"
+                                    >
+                                      IMEI: {rec.imei}
+                                      <Copy className="w-2.5 h-2.5 text-blue-400" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="text-left sm:text-right shrink-0 tabular-nums border-t sm:border-t-0 pt-1.5 sm:pt-0 border-purple-100">
+                              {canViewCost && rec.costPrice > 0 && (
+                                <span className="block text-xs font-black text-slate-900">
+                                  Cost: {currency} {rec.costPrice.toLocaleString()}
+                                </span>
+                              )}
+                              {rec.salePrice > 0 && (
+                                <span className="block text-[11px] font-bold text-emerald-700">
+                                  Sale: {currency} {rec.salePrice.toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </div>
-                {onOpenUsedMobiles && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedProductPopup(null);
-                      onOpenUsedMobiles();
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shrink-0 cursor-pointer transition whitespace-nowrap"
-                  >
-                    Used Hub
-                  </button>
-                )}
-              </div>
+              ) : (
+                <div className="p-3 bg-slate-100 border border-slate-200 rounded-2xl flex items-center gap-2 text-xs text-slate-500 font-semibold">
+                  <Lock className="w-4 h-4 text-slate-400 shrink-0" />
+                  <span>Used Mobile Seller details &amp; purchaser history restricted by Admin.</span>
+                </div>
+              )
             )}
 
             {/* Colors, RAM/Storage & IMEIs Breakdown */}
@@ -1910,20 +2211,24 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => handleWhatsAppShareProduct(selectedProductPopup)}
-                  className="pointer-events-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-full shadow-lg shadow-emerald-600/25 transition cursor-pointer flex items-center gap-1.5 active:scale-95"
-                >
-                  <Share2 className="w-3.5 h-3.5" /> WhatsApp Specs
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDownloadProductPdf(selectedProductPopup)}
-                  className="pointer-events-auto px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-full shadow-lg shadow-blue-600/25 transition cursor-pointer flex items-center gap-1.5 active:scale-95"
-                >
-                  <FileText className="w-3.5 h-3.5" /> PDF Specs
-                </button>
+                {canPrintOrShareInvoice && (
+                  <button
+                    type="button"
+                    onClick={() => handleWhatsAppShareProduct(selectedProductPopup)}
+                    className="pointer-events-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-full shadow-lg shadow-emerald-600/25 transition cursor-pointer flex items-center gap-1.5 active:scale-95"
+                  >
+                    <Share2 className="w-3.5 h-3.5" /> WhatsApp Specs
+                  </button>
+                )}
+                {canExportInventory && (
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadProductPdf(selectedProductPopup)}
+                    className="pointer-events-auto px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-full shadow-lg shadow-blue-600/25 transition cursor-pointer flex items-center gap-1.5 active:scale-95"
+                  >
+                    <FileText className="w-3.5 h-3.5" /> PDF Specs
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setSelectedProductPopup(null)}
@@ -1934,11 +2239,48 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
               </div>
             </div>
           </div>
+
+          {zoomUsedSeller && zoomUsedSeller.image && (
+            <div
+              onClick={() => setZoomUsedSeller(null)}
+              className="fixed inset-0 z-[90] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+            >
+              <div
+                onClick={e => e.stopPropagation()}
+                className="relative max-w-md w-full bg-white rounded-3xl overflow-hidden shadow-2xl border border-white/20"
+              >
+                <div className="px-4 py-3 flex items-center justify-between border-b border-slate-100">
+                  <div className="min-w-0">
+                    <p className="text-xs font-black text-slate-900 truncate">{zoomUsedSeller.name}</p>
+                    <p className="text-[11px] font-semibold text-slate-500 tabular-nums truncate">
+                      {[zoomUsedSeller.phone, zoomUsedSeller.cnic].filter(Boolean).join(' · ')}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setZoomUsedSeller(null)}
+                    className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+                    aria-label="Close preview"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="bg-slate-900 flex items-center justify-center max-h-[70dvh]">
+                  <img
+                    src={zoomUsedSeller.image}
+                    alt={zoomUsedSeller.name}
+                    className="max-w-full max-h-[70dvh] object-contain"
+                    referrerPolicy="no-referrer"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
         </div>,
         document.body
       )}
       {/* Floating Bottom Blue Pill CTA */}
-      {canEdit && (
+      {canAddNewProduct && (
         <button
           type="button"
           onClick={onOpenAddModal}

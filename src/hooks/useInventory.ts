@@ -6,7 +6,7 @@ import {
   StockAdjustmentReason,
   ActivityLog,
 } from '../types';
-import { recordImeisAvailable, diffChangedImeiRecords, isUsedCategory } from '../utils/imeiManager';
+import { recordImeisAvailable, diffChangedImeiRecords, isUsedCategory, validatePriceHierarchy } from '../utils/imeiManager';
 import {
   saveInventoryItemToFirestore,
   deleteInventoryItemFromFirestore,
@@ -88,6 +88,42 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
     const now = new Date().toISOString();
     const itemsList = Array.isArray(itemData) ? itemData : [itemData];
 
+    // Enforce strict Cost < Wholesale < Sale price hierarchy across all submitted products/variants
+    for (const item of itemsList) {
+      if (item.variants && item.variants.length > 0) {
+        for (let vIdx = 0; vIdx < item.variants.length; vIdx++) {
+          const v = item.variants[vIdx];
+          const vCheck = validatePriceHierarchy({
+            costPrice: v.costPrice,
+            wholesalePrice: v.wholesalePrice,
+            salePrice: v.salePrice,
+            label: `${item.name} (Variant #${vIdx + 1})`,
+          });
+          if (!vCheck.valid) {
+            showToast(vCheck.error || 'Invalid price hierarchy: Cost < Wholesale < Sale required!', 'error');
+            return;
+          }
+        }
+      } else {
+        const effWs =
+          item.wholesalePrice !== undefined && item.wholesalePrice > 0
+            ? item.wholesalePrice
+            : undefined;
+        const effSale = item.salePrice > 0 ? item.salePrice : undefined;
+        const effCost = item.costPrice > 0 ? item.costPrice : undefined;
+        const sCheck = validatePriceHierarchy({
+          costPrice: effCost,
+          wholesalePrice: effWs,
+          salePrice: effSale,
+          label: item.name,
+        });
+        if (!sCheck.valid) {
+          showToast(sCheck.error || 'Invalid price hierarchy: Cost < Wholesale < Sale required!', 'error');
+          return;
+        }
+      }
+    }
+
     const collectMissingAlertsForItem = (item: Omit<InventoryItem, 'id' | 'createdAt'>): string => {
       const missing: string[] = [];
       if (!item.image) missing.push('Picture');
@@ -164,6 +200,7 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
         createdAt: existingProduct?.createdAt || now,
         updatedAt: now,
         status: singleItem.status || existingProduct?.status || 'ACTIVE',
+        usedPurchaseHistory: singleItem.usedPurchaseHistory || existingProduct?.usedPurchaseHistory,
       };
 
       const syncedImeis = recordImeisAvailable({

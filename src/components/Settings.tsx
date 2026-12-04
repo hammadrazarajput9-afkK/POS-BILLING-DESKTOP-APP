@@ -380,6 +380,24 @@ export const Settings: React.FC<SettingsProps> = ({
     setRestrictionsDirty(true);
   };
 
+  const handleTogglePermissionGroup = (
+    group: (typeof SALESMAN_PERMISSION_GROUPS)[number],
+    allow: boolean
+  ) => {
+    if (!isAdminUser) return;
+    setFormData(prev => {
+      const nextMap: Partial<RolePermissions> = { ...(prev.salesmanPermissions || {}) };
+      group.items.forEach(item => {
+        nextMap[item.key] = allow;
+      });
+      return {
+        ...prev,
+        salesmanPermissions: nextMap,
+      };
+    });
+    setRestrictionsDirty(true);
+  };
+
   const handleApplyRestrictionsPreset = (preset: 'default' | 'pos_khata_only' | 'allow_all') => {
     if (!isAdminUser) return;
     const keys = Object.keys(ROLE_PERMISSIONS.salesman) as Array<keyof RolePermissions>;
@@ -1850,9 +1868,27 @@ export const Settings: React.FC<SettingsProps> = ({
                             {group.subtitle}
                           </p>
                         </div>
-                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-extrabold tabular-nums shrink-0">
-                          {groupAllowed}/{group.items.length}
-                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePermissionGroup(group, true)}
+                            className="px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/80 text-[10px] font-extrabold transition cursor-pointer"
+                            title="Allow all permissions in this group"
+                          >
+                            Allow
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePermissionGroup(group, false)}
+                            className="px-2 py-0.5 rounded-md bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 text-[10px] font-extrabold transition cursor-pointer"
+                            title="Restrict all permissions in this group"
+                          >
+                            Restrict
+                          </button>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-extrabold tabular-nums">
+                            {groupAllowed}/{group.items.length}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="space-y-2 flex-1">

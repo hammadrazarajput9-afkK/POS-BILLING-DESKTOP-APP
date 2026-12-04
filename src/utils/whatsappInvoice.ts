@@ -6,27 +6,59 @@
 import { SaleRecord, ShopSettings, SupplierPurchase } from '../types';
 
 /**
- * Sanitizes phone number to international WhatsApp format (e.g. 03001234567 -> 923001234567)
+ * Opens a WhatsApp URL reliably inside iframes and standard browsers without popup-blocker issues.
+ */
+export function openWhatsAppUrl(url: string): void {
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+/**
+ * Sanitizes phone number to international WhatsApp format (e.g. 03001234567 -> 923001234567).
+ * Handles multi-number strings ("0300-1234567 / 0321-..."), 0092..., and +9203... typos.
  */
 export function formatPhoneNumberForWhatsApp(phoneStr?: string): string {
   if (!phoneStr) return '';
-  const digits = phoneStr.replace(/[^0-9]/g, '');
-  if (!digits) return '';
+  const segments = phoneStr.split(/[,/|;\n]+/).map(s => s.trim()).filter(Boolean);
+  const candidate =
+    segments.find(seg => seg.replace(/[^0-9]/g, '').length >= 10) ||
+    segments.find(seg => seg.replace(/[^0-9]/g, '').length >= 7) ||
+    phoneStr;
 
-  // If local Pakistani format starting with 03xx
+  let digits = candidate.replace(/[^0-9]/g, '');
+  if (!digits || digits.length < 7) return '';
+
+  // Strip international 00 prefix (e.g. 00923001234567 -> 923001234567)
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  // Fix double zero after 92 (e.g. 9203001234567 -> 923001234567)
+  if (digits.startsWith('9203') && digits.length >= 13) {
+    digits = '92' + digits.slice(3);
+  }
+  // If local Pakistani format starting with 03xx (11 digits)
   if (digits.startsWith('03') && digits.length === 11) {
+    return '92' + digits.substring(1);
+  }
+  // If generic local format starting with 0 (e.g. 03xx or 021...)
+  if (digits.startsWith('0') && digits.length >= 10) {
     return '92' + digits.substring(1);
   }
   // If local Pakistani without leading 0 (3001234567)
   if (digits.startsWith('3') && digits.length === 10) {
     return '92' + digits;
   }
-  // If already prefixed with 923xx
-  if (digits.startsWith('92') && digits.length === 12) {
+  // If already prefixed with 92
+  if (digits.startsWith('92') && digits.length >= 12) {
     return digits;
   }
-  // If international starting with + or 00
-  return digits;
+  return digits.length >= 10 ? digits : '';
 }
 
 /**
@@ -124,7 +156,7 @@ export function shareInvoiceOnWhatsApp(
     ? `https://wa.me/${cleanPhone}?text=${encodedText}`
     : `https://wa.me/?text=${encodedText}`;
 
-  window.open(url, '_blank', 'noopener,noreferrer');
+  openWhatsAppUrl(url);
 }
 
 /**
@@ -188,5 +220,5 @@ export function sharePurchaseOnWhatsApp(purchase: SupplierPurchase, settings: Sh
     ? `https://wa.me/${cleanPhone}?text=${encodedText}`
     : `https://wa.me/?text=${encodedText}`;
 
-  window.open(url, '_blank', 'noopener,noreferrer');
+  openWhatsAppUrl(url);
 }

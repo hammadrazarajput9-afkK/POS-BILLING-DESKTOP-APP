@@ -28,6 +28,7 @@ import { useToast } from './Toast';
 import { ConfirmModal } from './ConfirmModal';
 import { generatePdfReport } from '../utils/pdfGenerator';
 import { calculateAccountingSummary, AccountingSummary } from '../utils/accounting';
+import { openWhatsAppUrl } from '../utils/whatsappInvoice';
 
 interface DailyClosingTabProps {
   data: AppData;
@@ -87,6 +88,8 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
   const { showToast } = useToast();
   const canManage = permissions?.canManageDailyClosing ?? isAdmin;
   const canDelete = permissions?.canDeleteDailyClosing ?? isAdmin;
+  const canManageOnlineAccounts = permissions?.canManageOnlineAccounts ?? isAdmin;
+  const canExportFinance = permissions?.canExportFinance ?? true;
   const currency = data.settings.currency || 'Rs.';
   const onlineAccounts = useMemo(() => data.onlineAccounts || [], [data.onlineAccounts]);
 
@@ -451,7 +454,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
   const handleShareWhatsApp = (record: DailyClosingRecord) => {
     const text = generateWhatsAppClosingText(record);
     const url = `https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`;
-    window.open(url, '_blank');
+    openWhatsAppUrl(url);
   };
 
   const handlePrintRecord = (record: DailyClosingRecord) => {
@@ -653,20 +656,24 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => handlePrintRecord(existingClosingForActiveDate)}
-                  className="h-8 px-3 bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-800 font-bold text-[11px] rounded-xl transition flex items-center gap-1 cursor-pointer"
-                >
-                  <Printer className="w-3.5 h-3.5" /> Print Slip
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleShareWhatsApp(existingClosingForActiveDate)}
-                  className="h-8 px-3 bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-800 font-bold text-[11px] rounded-xl transition flex items-center gap-1 cursor-pointer"
-                >
-                  <Share2 className="w-3.5 h-3.5" /> Share
-                </button>
+                {canExportFinance && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handlePrintRecord(existingClosingForActiveDate)}
+                      className="h-8 px-3 bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-800 font-bold text-[11px] rounded-xl transition flex items-center gap-1 cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5" /> Print Slip
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShareWhatsApp(existingClosingForActiveDate)}
+                      className="h-8 px-3 bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-800 font-bold text-[11px] rounded-xl transition flex items-center gap-1 cursor-pointer"
+                    >
+                      <Share2 className="w-3.5 h-3.5" /> Share
+                    </button>
+                  </>
+                )}
                 {canManage && (
                   <button
                     type="button"
@@ -860,7 +867,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                       Match Expected
                     </button>
                   )}
-                  {canManage && (
+                  {canManageOnlineAccounts && (
                     <button
                       type="button"
                       onClick={openAddAccountModal}
@@ -880,7 +887,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                   <p className="text-[11px] text-slate-500">
                     Add JazzCash, Easypaisa, or Bank accounts to track closing wallet balances.
                   </p>
-                  {canManage && (
+                  {canManageOnlineAccounts && (
                     <button
                       type="button"
                       onClick={openAddAccountModal}
@@ -910,7 +917,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                               <span className="font-bold text-xs text-slate-900 truncate">
                                 {acc.name}
                               </span>
-                              {canManage && (
+                              {canManageOnlineAccounts && (
                                 <button
                                   type="button"
                                   onClick={() => openEditAccountModal(acc)}
@@ -1107,7 +1114,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
-                        {canManage && (
+                        {canManageOnlineAccounts && (
                           <button
                             type="button"
                             onClick={() => openEditAccountModal(acc)}
@@ -1117,7 +1124,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                             <Edit2 className="w-4 h-4" />
                           </button>
                         )}
-                        {canDelete && (
+                        {canManageOnlineAccounts && (
                           <button
                             type="button"
                             onClick={() => setAccountToDelete(acc)}
@@ -1228,11 +1235,12 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={async () => {
-                  if (onOpenPdfReport) {
-                    onOpenPdfReport();
+              {canExportFinance && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (onOpenPdfReport) {
+                      onOpenPdfReport();
                   } else {
                     try {
                       showToast('Generating closing PDF report...', 'info');
@@ -1262,6 +1270,7 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                 <Download className="w-3.5 h-3.5" />
                 <span>PDF</span>
               </button>
+              )}
             </div>
           </div>
 
@@ -1373,24 +1382,28 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
                             )}
                           </td>
                           <td className="p-3 text-center" onClick={e => e.stopPropagation()}>
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => handleShareWhatsApp(record)}
-                                className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded-lg transition cursor-pointer"
-                                title="Send to WhatsApp"
-                              >
-                                <Share2 className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handlePrintRecord(record)}
-                                className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition cursor-pointer"
-                                title="Print Slip"
-                              >
-                                <Printer className="w-4 h-4" />
-                              </button>
-                            </div>
+                            {canExportFinance ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleShareWhatsApp(record)}
+                                  className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded-lg transition cursor-pointer"
+                                  title="Send to WhatsApp"
+                                >
+                                  <Share2 className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePrintRecord(record)}
+                                  className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition cursor-pointer"
+                                  title="Print Slip"
+                                >
+                                  <Printer className="w-4 h-4" />
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-slate-300">—</span>
+                            )}
                           </td>
                           <td className="p-3 text-center" onClick={e => e.stopPropagation()}>
                             {canDelete ? (
@@ -1629,20 +1642,24 @@ const DailyClosingTabComponent: React.FC<DailyClosingTabProps> = ({
               >
                 Close
               </button>
-              <button
-                type="button"
-                onClick={() => handleShareWhatsApp(selectedHistoryRecord)}
-                className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Share2 className="w-3.5 h-3.5" /> <span>Share WhatsApp</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handlePrintRecord(selectedHistoryRecord)}
-                className="w-full sm:w-auto px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Printer className="w-3.5 h-3.5" /> <span>Print Statement</span>
-              </button>
+              {canExportFinance && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleShareWhatsApp(selectedHistoryRecord)}
+                    className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Share2 className="w-3.5 h-3.5" /> <span>Share WhatsApp</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePrintRecord(selectedHistoryRecord)}
+                    className="w-full sm:w-auto px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> <span>Print Statement</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

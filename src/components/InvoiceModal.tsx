@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { SaleRecord, ShopSettings } from '../types';
+import { RolePermissions, SaleRecord, ShopSettings } from '../types';
 import {
   Printer,
   X,
@@ -25,6 +25,7 @@ export interface InvoiceModalProps {
   settings: ShopSettings;
   isOpen: boolean;
   onClose: () => void;
+  permissions?: RolePermissions;
   onOpenSalesReturn?: (sale: SaleRecord) => void;
   onEditSale?: (sale: SaleRecord) => void;
   onDeleteSale?: (invNo: string, permanent?: boolean, reason?: string) => void;
@@ -37,10 +38,13 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   settings,
   isOpen,
   onClose,
+  permissions,
   onOpenSalesReturn,
   onEditSale,
   onDeleteSale,
 }) => {
+  const canPrintOrShare = permissions?.canPrintOrShareInvoice ?? true;
+  const canEditSalePerm = permissions ? (permissions.canEditCompletedSale ?? permissions.canCreateSale) : true;
   const { showToast } = useToast();
   const [copied, setCopied] = useState(false);
   const [printFormat, setPrintFormat] = useState<InvoiceFormat>('thermal-80');
@@ -824,66 +828,68 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
         {/* COMPACT ACTION BAR                                             */}
         {/* ============================================================== */}
         <div className="space-y-1.5 pt-0.5">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-            <button
-              type="button"
-              onClick={handlePrint}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition cursor-pointer"
-              title={`Print using ${is58 ? '58mm Mini' : is80 ? '80mm Thermal' : 'A4 Size'} layout`}
-            >
-              <Printer className="w-3.5 h-3.5 shrink-0" />
-              <span>Print ({is58 ? '58mm' : is80 ? '80mm' : 'A4'})</span>
-            </button>
+          {canPrintOrShare && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition cursor-pointer"
+                title={`Print using ${is58 ? '58mm Mini' : is80 ? '80mm Thermal' : 'A4 Size'} layout`}
+              >
+                <Printer className="w-3.5 h-3.5 shrink-0" />
+                <span>Print ({is58 ? '58mm' : is80 ? '80mm' : 'A4'})</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setIsShareModalOpen(true)}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition cursor-pointer"
-              title="Share via WhatsApp (Text or Invoice Photo to Customer / Owner)"
-            >
-              <Share2 className="w-3.5 h-3.5 shrink-0" />
-              <span>Share Bill</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => setIsShareModalOpen(true)}
+                className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition cursor-pointer"
+                title="Share via WhatsApp (Text or Invoice Photo to Customer / Owner)"
+              >
+                <Share2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Share Bill</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={handleBluetoothPrint}
-              disabled={isPrintingBluetooth}
-              className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-extrabold transition cursor-pointer shadow-xs ${
-                isPrintingBluetooth
-                  ? 'bg-indigo-100 text-indigo-800 cursor-wait border border-indigo-300'
-                  : 'bg-indigo-600 hover:bg-indigo-700 text-white'
-              }`}
-              title="Bluetooth ESC/POS Thermal Print"
-            >
-              {isPrintingBluetooth ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  <span>BT Print...</span>
-                </>
-              ) : (
-                <>
-                  <Bluetooth className="w-3.5 h-3.5 shrink-0" />
-                  <span>BT {is58 ? '58mm' : '80mm'}</span>
-                </>
-              )}
-            </button>
+              <button
+                type="button"
+                onClick={handleBluetoothPrint}
+                disabled={isPrintingBluetooth}
+                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-extrabold transition cursor-pointer shadow-xs ${
+                  isPrintingBluetooth
+                    ? 'bg-indigo-100 text-indigo-800 cursor-wait border border-indigo-300'
+                    : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                }`}
+                title="Bluetooth ESC/POS Thermal Print"
+              >
+                {isPrintingBluetooth ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>BT Print...</span>
+                  </>
+                ) : (
+                  <>
+                    <Bluetooth className="w-3.5 h-3.5 shrink-0" />
+                    <span>BT {is58 ? '58mm' : '80mm'}</span>
+                  </>
+                )}
+              </button>
 
-            <button
-              type="button"
-              onClick={handleCopyText}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition cursor-pointer"
-            >
-              {copied ? (
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-              ) : (
-                <Copy className="w-3.5 h-3.5 text-slate-500" />
-              )}
-              <span>{copied ? 'Copied!' : 'Copy Text'}</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={handleCopyText}
+                className="flex items-center justify-center gap-1.5 py-2 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition cursor-pointer"
+              >
+                {copied ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-slate-500" />
+                )}
+                <span>{copied ? 'Copied!' : 'Copy Text'}</span>
+              </button>
+            </div>
+          )}
 
-          {(onOpenSalesReturn || onEditSale || onDeleteSale) && (
+          {(onOpenSalesReturn || (canEditSalePerm && onEditSale) || onDeleteSale) && (
             <div className="grid grid-cols-3 gap-1.5">
               {onOpenSalesReturn && sale.returnStatus !== 'FULL' && (
                 <button
@@ -899,7 +905,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 </button>
               )}
 
-              {onEditSale && sale.status !== 'CANCELLED' && (
+              {canEditSalePerm && onEditSale && sale.status !== 'CANCELLED' && (
                 <button
                   type="button"
                   onClick={() => {
