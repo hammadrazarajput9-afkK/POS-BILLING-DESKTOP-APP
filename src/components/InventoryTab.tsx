@@ -47,6 +47,7 @@ import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { smartFilterAndSort } from '../utils/smartSearch';
 import {
   isUsedCategory,
+  normalizeCategoryKey,
   extractItemImeis,
   getActiveSoldImeiMap,
   lookupCodeInSoftwareRecords,
@@ -639,7 +640,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
     for (const item of inventory) {
       // Remove any trailing parentheses from older legacy items (e.g. "Model (Black)" -> "Model")
       const baseName = item.name.replace(/\s*\([^)]*\)\s*$/, '').trim();
-      const catKey = (item.category || '').trim().toLowerCase();
+      const catKey = normalizeCategoryKey(item.category);
       const statusBucket = item.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE';
       // NEVER merge separate Used Mobile entries by model name — each piece has its own Cost, Sale, Condition & Seller
       // Also NEVER merge ARCHIVED items with ACTIVE items so old archived duplicates cannot hide newly inwarded stock
@@ -717,7 +718,7 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
         if (item.status === 'ARCHIVED') return false;
         if (inventoryTab === 'low' && item.qty > 1) return false;
       }
-      if (categoryFilter !== 'ALL' && item.category !== categoryFilter) return false;
+      if (categoryFilter !== 'ALL' && normalizeCategoryKey(item.category) !== normalizeCategoryKey(categoryFilter)) return false;
       return true;
     });
 
@@ -826,8 +827,9 @@ const InventoryTabComponent: React.FC<InventoryTabProps> = ({
       const qty = Math.max(0, Number(item.qty) || 0);
       totalPieces += qty;
 
+      const itemCatNorm = normalizeCategoryKey(item.category);
       const matchedCat =
-        categories.find(c => c.toLowerCase() === (item.category || '').toLowerCase()) ||
+        categories.find(c => normalizeCategoryKey(c) === itemCatNorm) ||
         item.category ||
         'Uncategorized';
       const cur = statsMap.get(matchedCat) || { products: 0, pieces: 0 };

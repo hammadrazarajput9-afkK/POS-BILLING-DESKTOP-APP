@@ -3573,6 +3573,27 @@ const PosTabComponent: React.FC<PosTabProps> = ({
         </div>
       </div>
 
+      {/* Mobile Floating Liquid Glass Camera Scan Button (lg:hidden) */}
+      {posSubTab === 'billing' && !isMobileCartOpen && !isCameraScannerOpen && (
+        <button
+          type="button"
+          onClick={() => {
+            setCameraScannerTarget('productSearch');
+            setIsCameraScannerOpen(true);
+          }}
+          className={`lg:hidden fixed right-3.5 sm:right-4 z-30 ios-liquid-hero ios-liquid-sheen-layer bg-gradient-to-r from-blue-600/95 via-indigo-600/92 to-cyan-600/95 text-white rounded-full h-11 px-4 shadow-2xl shadow-blue-950/35 border border-white/40 flex items-center gap-2 font-extrabold text-xs cursor-pointer active:scale-95 transition whitespace-nowrap ${
+            cart.length > 0
+              ? 'bottom-[calc(8.9rem+env(safe-area-inset-bottom,0px))]'
+              : 'bottom-[calc(4.85rem+env(safe-area-inset-bottom,0px))]'
+          }`}
+          aria-label="Scan Barcode or IMEI"
+          title="Open Live Camera Barcode / IMEI Scanner"
+        >
+          <Camera className="w-4 h-4 shrink-0" />
+          <span>Scan IMEI</span>
+        </button>
+      )}
+
       {/* Mobile Floating Frosted Glass Cart Dock (lg:hidden) */}
       {posSubTab === 'billing' && cart.length > 0 && (
         <div className="lg:hidden fixed bottom-[calc(4.3rem+env(safe-area-inset-bottom,0px))] left-3 right-3 sm:left-4 sm:right-4 z-30 animate-in slide-in-from-bottom duration-200">

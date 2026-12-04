@@ -24,10 +24,17 @@ import {
   Store,
   Users,
   BarChart3,
+  Smartphone,
+  User,
+  Phone,
+  CreditCard,
+  Wrench,
+  ZoomIn,
 } from 'lucide-react';
 import { useToast } from './Toast';
 import { getEffectiveSaleFigures } from '../utils/profitCalculator';
 import { getInventoryItemValuation } from '../utils/inventoryValuation';
+import { isUsedCategory, extractItemImeis } from '../utils/imeiManager';
 import { RolePermissions } from '../types';
 import { openWhatsAppUrl } from '../utils/whatsappInvoice';
 
@@ -50,7 +57,8 @@ export type ReportType =
   | 'purchases'
   | 'returns'
   | 'top_products'
-  | 'wholesale';
+  | 'wholesale'
+  | 'used_mobiles';
 
 export type DateFilterMode = 'all' | 'today' | 'week' | 'month' | '6month' | 'year' | 'custom';
 
@@ -87,6 +95,8 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
 
   const [activeReportModal, setActiveReportModal] = useState<ReportType | null>(null);
   const [reportSearch, setReportSearch] = useState('');
+  const [usedStatusFilter, setUsedStatusFilter] = useState<'all' | 'in_stock' | 'sold' | 'returned' | 'repairable'>('all');
+  const [zoomSellerPhoto, setZoomSellerPhoto] = useState<{ src: string; title: string; subtitle?: string } | null>(null);
   const [deleteSaleModal, setDeleteSaleModal] = useState<SaleRecord | null>(null);
   const [deleteMode, setDeleteMode] = useState<'cancel' | 'permanent'>('cancel');
   const [cancelReason, setCancelReason] = useState('Customer request / cancelled');
@@ -97,9 +107,12 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
   const [customEndDate, setCustomEndDate] = useState('');
 
   useEffect(() => {
-    if (!deleteSaleModal && !activeReportModal) return;
+    if (!zoomSellerPhoto && !deleteSaleModal && !activeReportModal) return;
     const handleHardwareBack = (e: Event) => {
-      if (deleteSaleModal) {
+      if (zoomSellerPhoto) {
+        e.preventDefault();
+        setZoomSellerPhoto(null);
+      } else if (deleteSaleModal) {
         e.preventDefault();
         setDeleteSaleModal(null);
       } else if (activeReportModal) {
@@ -109,7 +122,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
     };
     window.addEventListener('pos-hardware-back', handleHardwareBack);
     return () => window.removeEventListener('pos-hardware-back', handleHardwareBack);
-  }, [deleteSaleModal, activeReportModal]);
+  }, [zoomSellerPhoto, deleteSaleModal, activeReportModal]);
 
   const activeFilterLabel = useMemo(() => {
     if (dateFilterMode === 'today') return 'Today';
@@ -364,12 +377,470 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
     return Object.values(map).sort((a, b) => b.totalPurchased - a.totalPurchased);
   }, [wholesaleSales]);
 
+  // 9. Used Mobiles Detailed Lifecycle Report (Purchase -> Repair -> Sale -> Return -> Re-Sale -> Net Profit)
+  type UsedMobileSaleEvent = {
+    sale: SaleRecord;
+    invNo: string;
+    date: string;
+    buyerName: string;
+    buyerPhone: string;
+    qtySold: number;
+    returnedQty: number;
+    grossAmount: number;
+    netLineRevenue: number;
+    imeis: string[];
+  };
+  type UsedMobileReturnEvent = {
+    returnNo: string;
+    originalInvNo: string;
+    returnDate: string;
+    customerName: string;
+    reason: string;
+    refundAmount: number;
+  };
+  type UsedMobileReportRow = {
+    rowId: string;
+    itemId: string;
+    variantId?: string;
+    modelName: string;
+    category: string;
+    ram?: string;
+    storage?: string;
+    color?: string;
+    condition?: string;
+    imeis: string[];
+    deviceImage?: string;
+    sellerName: string;
+    sellerPhone: string;
+    sellerCnic: string;
+    sellerPhoto?: string;
+    purchasedAt: string;
+    purchaseCost: number;
+    repairCost: number;
+    repairNote: string;
+    totalInvested: number;
+    expectedSalePrice: number;
+    qtyInStock: number;
+    salesEvents: UsedMobileSaleEvent[];
+    returnEvents: UsedMobileReturnEvent[];
+    totalSoldRevenue: number;
+    totalRefunded: number;
+    lifecycleStatus:
+      | 'In Stock'
+      | 'Sold'
+      | 'Returned (In Stock)'
+      | 'Returned & Re-Sold'
+      | 'Repairable'
+      | 'Sold Out';
+    hasCompletedSale: boolean;
+    netProfit: number | null;
+  };
+
+  const allUsedMobileRows = useMemo<UsedMobileReportRow[]>(() => {
+    const activeSalesAsc = (data.sales || [])
+      .filter(s => s.status !== 'CANCELLED')
+      .slice()
+      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    const allReturnsAsc = (data.salesReturns || [])
+      .slice()
+      .sort((a, b) => new Date(a.returnDate).getTime() - new Date(b.returnDate).getTime());
+
+    const normalizeImeiSet = (raw: string[]): Set<string> =>
+      new Set(raw.map(im => im.trim().toLowerCase()).filter(Boolean));
+
+    const matchUnitMetrics = (params: {
+      itemId: string;
+      variantId?: string;
+      unitImeis: string[];
+    }): {
+      salesEvents: UsedMobileSaleEvent[];
+      returnEvents: UsedMobileReturnEvent[];
+      totalSoldRevenue: number;
+      totalRefunded: number;
+      extraExpenseRepair: number;
+      extraExpenseNote: string;
+    } => {
+      const unitImeiSet = normalizeImeiSet(params.unitImeis);
+      const salesEvents: UsedMobileSaleEvent[] = [];
+      const matchedInvNos = new Set<string>();
+      let totalSoldRevenue = 0;
+
+      for (const sale of activeSalesAsc) {
+        const eff = getEffectiveSaleFigures(sale);
+        const rawSub = Number(sale.subtotal) || sale.items.reduce((s, x) => s + (Number(x.salePrice) || 0) * (Number(x.qty) || 0), 0);
+        const saleDiscountRatio = rawSub > 0 ? Math.min(1, Math.max(0, (Number(sale.discount) || 0) / rawSub)) : 0;
+
+        for (const si of sale.items || []) {
+          const siImeis = [
+            ...(Array.isArray(si.imeis) ? si.imeis : []),
+            ...(si.imei ? si.imei.split(',').map(x => x.trim()) : []),
+          ].filter(Boolean);
+          const siImeiLower = siImeis.map(x => x.toLowerCase());
+          const imeiMatched = unitImeiSet.size > 0 && siImeiLower.some(x => unitImeiSet.has(x));
+          const idMatched = si.id === params.itemId && (!params.variantId || !si.variantId || si.variantId === params.variantId);
+          if (!imeiMatched && !idMatched) continue;
+
+          const qSold = Math.max(1, Number(si.qty) || 1);
+          const qRet = Math.max(0, Number(si.returnedQty) || 0);
+          const netQty = Math.max(0, qSold - qRet);
+          const grossAmt = (Number(si.salePrice) || 0) * qSold * (1 - saleDiscountRatio);
+          const netLineRev =
+            sale.returnStatus === 'FULL' || eff.isFullReturn
+              ? 0
+              : (Number(si.salePrice) || 0) * netQty * (1 - saleDiscountRatio);
+
+          salesEvents.push({
+            sale,
+            invNo: sale.invNo,
+            date: sale.date,
+            buyerName: sale.custName || 'Walk-in',
+            buyerPhone: sale.custPhone || '',
+            qtySold: qSold,
+            returnedQty: qRet,
+            grossAmount: Math.round(grossAmt),
+            netLineRevenue: Math.round(netLineRev),
+            imeis: siImeis,
+          });
+          matchedInvNos.add(sale.invNo);
+          totalSoldRevenue += Math.round(netLineRev);
+        }
+      }
+
+      const returnEvents: UsedMobileReturnEvent[] = [];
+      let totalRefunded = 0;
+      for (const ret of allReturnsAsc) {
+        const matchedItems = (ret.items || []).filter(ri => {
+          const riImeis = [
+            ...(Array.isArray(ri.imeis) ? ri.imeis : []),
+            ...(ri.imei ? ri.imei.split(',').map(x => x.trim()) : []),
+          ].map(x => x.trim().toLowerCase()).filter(Boolean);
+          const imeiHit = unitImeiSet.size > 0 && riImeis.some(x => unitImeiSet.has(x));
+          const invItemHit =
+            matchedInvNos.has(ret.originalInvNo) &&
+            (ri.itemId === params.itemId || (unitImeiSet.size === 0 && ri.name));
+          return imeiHit || invItemHit;
+        });
+        if (matchedItems.length === 0) continue;
+        const refAmt = matchedItems.reduce((s, ri) => s + (Number(ri.refundAmount) || 0), 0) || Number(ret.totalRefundAmount) || 0;
+        totalRefunded += refAmt;
+        returnEvents.push({
+          returnNo: ret.returnNo,
+          originalInvNo: ret.originalInvNo,
+          returnDate: ret.returnDate,
+          customerName: ret.customerName || 'Walk-in',
+          reason: ret.reason || 'Returned',
+          refundAmount: refAmt,
+        });
+      }
+
+      // Check expenses tagged with any of this device's IMEIs for additional logged repair expenses
+      let extraExpenseRepair = 0;
+      const extraNotes: string[] = [];
+      if (unitImeiSet.size > 0) {
+        for (const exp of data.expenses || []) {
+          const descLower = `${exp.description || ''} ${exp.category || ''}`.toLowerCase();
+          if (
+            (descLower.includes('repair') || descLower.includes('panel') || descLower.includes('battery') || descLower.includes('used')) &&
+            Array.from(unitImeiSet).some(im => descLower.includes(im))
+          ) {
+            extraExpenseRepair += Number(exp.amount) || 0;
+            if (exp.description) extraNotes.push(exp.description);
+          }
+        }
+      }
+
+      return {
+        salesEvents,
+        returnEvents,
+        totalSoldRevenue,
+        totalRefunded,
+        extraExpenseRepair,
+        extraExpenseNote: extraNotes.join('; '),
+      };
+    };
+
+    const rows: UsedMobileReportRow[] = [];
+    const coveredItemIds = new Set<string>();
+    const coveredImeis = new Set<string>();
+
+    for (const item of data.inventory || []) {
+      const hasSellerInfo = Boolean(
+        item.purchasedFrom ||
+          item.purchasedPhone ||
+          item.purchasedCustomerImage ||
+          (item.usedPurchaseHistory && item.usedPurchaseHistory.length > 0)
+      );
+      if (!isUsedCategory(item.category) && !hasSellerInfo) continue;
+
+      coveredItemIds.add(item.id);
+      const itemAllImeis = extractItemImeis(item);
+      itemAllImeis.forEach(im => coveredImeis.add(im.trim().toLowerCase()));
+
+      const variants = Array.isArray(item.variants) && item.variants.length > 0 ? item.variants : null;
+      const historyList = Array.isArray(item.usedPurchaseHistory) ? item.usedPurchaseHistory : [];
+
+      if (variants && variants.length > 0) {
+        variants.forEach((v, vIdx) => {
+          const hist = historyList.find(h => h.variantId === v.id) || historyList[vIdx] || historyList[0];
+          const vImeis = Array.from(
+            new Set([
+              ...(Array.isArray(v.imeis) ? v.imeis : []),
+              ...(hist?.imei ? hist.imei.split(',').map(x => x.trim()) : []),
+              ...(variants.length === 1 ? itemAllImeis : []),
+            ].map(x => x.trim()).filter(Boolean))
+          );
+          // Include historical sold IMEIs tied to this product if single variant & current qty is 0
+          if (variants.length === 1) {
+            activeSalesAsc.forEach(s =>
+              (s.items || []).forEach(si => {
+                if (si.id === item.id) {
+                  [...(si.imeis || []), ...(si.imei ? si.imei.split(',') : [])]
+                    .map(x => x.trim())
+                    .filter(Boolean)
+                    .forEach(im => {
+                      if (!vImeis.includes(im)) vImeis.push(im);
+                      coveredImeis.add(im.toLowerCase());
+                    });
+                }
+              })
+            );
+          }
+
+          const metrics = matchUnitMetrics({ itemId: item.id, variantId: v.id, unitImeis: vImeis });
+          const purchaseCost = Number(v.costPrice) || Number(hist?.costPrice) || Number(item.costPrice) || 0;
+          const storedRepair =
+            Number(v.repairCost) ||
+            Number(hist?.repairCost) ||
+            (variants.length === 1 ? Number(item.repairCost) || 0 : 0);
+          const repairCost = storedRepair > 0 ? storedRepair : metrics.extraExpenseRepair;
+          const repairNote =
+            (v.repairNote || hist?.repairNote || (variants.length === 1 ? item.repairNote : '') || metrics.extraExpenseNote || '').trim();
+          const totalInvested = purchaseCost + repairCost;
+          const qtyInStock = Math.max(0, Number(v.qty) || 0);
+          const condition = v.condition || hist?.condition || item.condition;
+
+          const latestSaleMs = metrics.salesEvents.length > 0 ? new Date(metrics.salesEvents[metrics.salesEvents.length - 1].date).getTime() : 0;
+          const latestRetMs = metrics.returnEvents.length > 0 ? new Date(metrics.returnEvents[metrics.returnEvents.length - 1].returnDate).getTime() : 0;
+          let lifecycleStatus: UsedMobileReportRow['lifecycleStatus'] = 'In Stock';
+          if (metrics.returnEvents.length > 0 && metrics.salesEvents.length > 0) {
+            if (qtyInStock === 0 && (metrics.salesEvents.length > 1 || latestSaleMs > latestRetMs)) {
+              lifecycleStatus = 'Returned & Re-Sold';
+            } else {
+              lifecycleStatus = 'Returned (In Stock)';
+            }
+          } else if (metrics.salesEvents.length > 0 && qtyInStock === 0) {
+            lifecycleStatus = 'Sold';
+          } else if (condition === 'Repairable' && qtyInStock > 0) {
+            lifecycleStatus = 'Repairable';
+          } else if (qtyInStock === 0) {
+            lifecycleStatus = 'Sold Out';
+          }
+
+          const hasCompletedSale = lifecycleStatus === 'Sold' || lifecycleStatus === 'Returned & Re-Sold' || metrics.totalSoldRevenue > 0;
+          rows.push({
+            rowId: `${item.id}_${v.id || vIdx}`,
+            itemId: item.id,
+            variantId: v.id,
+            modelName: item.name,
+            category: item.category,
+            ram: v.ram || hist?.ram || item.ram,
+            storage: v.storage || hist?.storage || item.storage,
+            color: v.color || hist?.color || item.color,
+            condition,
+            imeis: vImeis,
+            deviceImage: item.image,
+            sellerName: v.purchasedFrom || hist?.purchasedFrom || item.purchasedFrom || 'Walk-in Seller',
+            sellerPhone: v.purchasedPhone || hist?.purchasedPhone || item.purchasedPhone || '',
+            sellerCnic: v.purchasedCnic || hist?.purchasedCnic || item.purchasedCnic || '',
+            sellerPhoto: v.purchasedCustomerImage || hist?.purchasedCustomerImage || item.purchasedCustomerImage,
+            purchasedAt: v.purchasedAt || hist?.purchasedAt || item.createdAt,
+            purchaseCost,
+            repairCost,
+            repairNote,
+            totalInvested,
+            expectedSalePrice: Number(v.salePrice) || Number(hist?.salePrice) || Number(item.salePrice) || 0,
+            qtyInStock,
+            salesEvents: metrics.salesEvents,
+            returnEvents: metrics.returnEvents,
+            totalSoldRevenue: metrics.totalSoldRevenue,
+            totalRefunded: metrics.totalRefunded,
+            lifecycleStatus,
+            hasCompletedSale,
+            netProfit: hasCompletedSale ? metrics.totalSoldRevenue - totalInvested : null,
+          });
+        });
+      } else {
+        const hist = historyList[0];
+        const unitImeis = [...itemAllImeis];
+        activeSalesAsc.forEach(s =>
+          (s.items || []).forEach(si => {
+            if (si.id === item.id) {
+              [...(si.imeis || []), ...(si.imei ? si.imei.split(',') : [])]
+                .map(x => x.trim())
+                .filter(Boolean)
+                .forEach(im => {
+                  if (!unitImeis.includes(im)) unitImeis.push(im);
+                  coveredImeis.add(im.toLowerCase());
+                });
+            }
+          })
+        );
+        const metrics = matchUnitMetrics({ itemId: item.id, unitImeis });
+        const purchaseCost = Number(item.costPrice) || Number(hist?.costPrice) || 0;
+        const storedRepair = Number(item.repairCost) || Number(hist?.repairCost) || 0;
+        const repairCost = storedRepair > 0 ? storedRepair : metrics.extraExpenseRepair;
+        const repairNote = (item.repairNote || hist?.repairNote || metrics.extraExpenseNote || '').trim();
+        const totalInvested = purchaseCost + repairCost;
+        const qtyInStock = Math.max(0, Number(item.qty) || 0);
+        const latestSaleMs = metrics.salesEvents.length > 0 ? new Date(metrics.salesEvents[metrics.salesEvents.length - 1].date).getTime() : 0;
+        const latestRetMs = metrics.returnEvents.length > 0 ? new Date(metrics.returnEvents[metrics.returnEvents.length - 1].returnDate).getTime() : 0;
+        let lifecycleStatus: UsedMobileReportRow['lifecycleStatus'] = 'In Stock';
+        if (metrics.returnEvents.length > 0 && metrics.salesEvents.length > 0) {
+          lifecycleStatus = qtyInStock === 0 && (metrics.salesEvents.length > 1 || latestSaleMs > latestRetMs) ? 'Returned & Re-Sold' : 'Returned (In Stock)';
+        } else if (metrics.salesEvents.length > 0 && qtyInStock === 0) {
+          lifecycleStatus = 'Sold';
+        } else if (item.condition === 'Repairable' && qtyInStock > 0) {
+          lifecycleStatus = 'Repairable';
+        } else if (qtyInStock === 0) {
+          lifecycleStatus = 'Sold Out';
+        }
+        const hasCompletedSale = lifecycleStatus === 'Sold' || lifecycleStatus === 'Returned & Re-Sold' || metrics.totalSoldRevenue > 0;
+        rows.push({
+          rowId: item.id,
+          itemId: item.id,
+          modelName: item.name,
+          category: item.category,
+          ram: item.ram || hist?.ram,
+          storage: item.storage || hist?.storage,
+          color: item.color || hist?.color,
+          condition: item.condition || hist?.condition,
+          imeis: unitImeis,
+          deviceImage: item.image,
+          sellerName: item.purchasedFrom || hist?.purchasedFrom || 'Walk-in Seller',
+          sellerPhone: item.purchasedPhone || hist?.purchasedPhone || '',
+          sellerCnic: item.purchasedCnic || hist?.purchasedCnic || '',
+          sellerPhoto: item.purchasedCustomerImage || hist?.purchasedCustomerImage,
+          purchasedAt: hist?.purchasedAt || item.createdAt,
+          purchaseCost,
+          repairCost,
+          repairNote,
+          totalInvested,
+          expectedSalePrice: Number(item.salePrice) || Number(hist?.salePrice) || 0,
+          qtyInStock,
+          salesEvents: metrics.salesEvents,
+          returnEvents: metrics.returnEvents,
+          totalSoldRevenue: metrics.totalSoldRevenue,
+          totalRefunded: metrics.totalRefunded,
+          lifecycleStatus,
+          hasCompletedSale,
+          netProfit: hasCompletedSale ? metrics.totalSoldRevenue - totalInvested : null,
+        });
+      }
+    }
+
+    // Also include historical sold Used Mobile records whose inventory item was removed
+    for (const sale of activeSalesAsc) {
+      for (const si of sale.items || []) {
+        if (!isUsedCategory(si.category)) continue;
+        if (coveredItemIds.has(si.id)) continue;
+        const siImeis = [
+          ...(Array.isArray(si.imeis) ? si.imeis : []),
+          ...(si.imei ? si.imei.split(',').map(x => x.trim()) : []),
+        ].filter(Boolean);
+        if (siImeis.some(im => coveredImeis.has(im.toLowerCase()))) continue;
+
+        coveredItemIds.add(si.id);
+        siImeis.forEach(im => coveredImeis.add(im.toLowerCase()));
+        const metrics = matchUnitMetrics({ itemId: si.id, unitImeis: siImeis });
+        const purchaseCost = Number(si.costPrice) || 0;
+        const repairCost = metrics.extraExpenseRepair;
+        const totalInvested = purchaseCost + repairCost;
+        const latestSaleMs = metrics.salesEvents.length > 0 ? new Date(metrics.salesEvents[metrics.salesEvents.length - 1].date).getTime() : 0;
+        const latestRetMs = metrics.returnEvents.length > 0 ? new Date(metrics.returnEvents[metrics.returnEvents.length - 1].returnDate).getTime() : 0;
+        const lifecycleStatus: UsedMobileReportRow['lifecycleStatus'] =
+          metrics.returnEvents.length > 0 && metrics.salesEvents.length > 1 && latestSaleMs > latestRetMs
+            ? 'Returned & Re-Sold'
+            : metrics.returnEvents.length > 0 && latestRetMs >= latestSaleMs
+            ? 'Returned (In Stock)'
+            : 'Sold';
+        rows.push({
+          rowId: `hist_${sale.invNo}_${si.id}`,
+          itemId: si.id,
+          modelName: si.name,
+          category: si.category || 'USED ANDROID',
+          condition: si.variantLabel || undefined,
+          imeis: siImeis,
+          sellerName: 'Historical Stock',
+          sellerPhone: '',
+          sellerCnic: '',
+          purchasedAt: sale.date,
+          purchaseCost,
+          repairCost,
+          repairNote: metrics.extraExpenseNote,
+          totalInvested,
+          expectedSalePrice: Number(si.salePrice) || 0,
+          qtyInStock: 0,
+          salesEvents: metrics.salesEvents,
+          returnEvents: metrics.returnEvents,
+          totalSoldRevenue: metrics.totalSoldRevenue,
+          totalRefunded: metrics.totalRefunded,
+          lifecycleStatus,
+          hasCompletedSale: metrics.totalSoldRevenue > 0 || lifecycleStatus === 'Sold' || lifecycleStatus === 'Returned & Re-Sold',
+          netProfit: metrics.totalSoldRevenue - totalInvested,
+        });
+      }
+    }
+
+    return rows.sort((a, b) => new Date(b.purchasedAt).getTime() - new Date(a.purchasedAt).getTime());
+  }, [data.inventory, data.sales, data.salesReturns, data.expenses]);
+
+  const filteredUsedMobilesByPeriod = useMemo(() => {
+    if (dateFilterMode === 'all') return allUsedMobileRows;
+    return allUsedMobileRows.filter(
+      row =>
+        isDateInRange(row.purchasedAt) ||
+        row.salesEvents.some(se => isDateInRange(se.date)) ||
+        row.returnEvents.some(re => isDateInRange(re.returnDate))
+    );
+  }, [allUsedMobileRows, dateFilterMode, customStartDate, customEndDate]);
+
+  const usedMobilesTotals = useMemo(() => {
+    let totalPurchaseCost = 0;
+    let totalRepairCost = 0;
+    let totalSoldRevenue = 0;
+    let totalRealizedProfit = 0;
+    let soldCount = 0;
+    let inStockCount = 0;
+    let returnedCount = 0;
+    for (const r of filteredUsedMobilesByPeriod) {
+      totalPurchaseCost += r.purchaseCost;
+      totalRepairCost += r.repairCost;
+      totalSoldRevenue += r.totalSoldRevenue;
+      if (r.netProfit !== null) totalRealizedProfit += r.netProfit;
+      if (r.lifecycleStatus === 'Sold' || r.lifecycleStatus === 'Returned & Re-Sold') soldCount++;
+      if (r.qtyInStock > 0) inStockCount++;
+      if (r.returnEvents.length > 0) returnedCount++;
+    }
+    return {
+      totalUnits: filteredUsedMobilesByPeriod.length,
+      totalPurchaseCost,
+      totalRepairCost,
+      totalInvestment: totalPurchaseCost + totalRepairCost,
+      totalSoldRevenue,
+      totalRealizedProfit,
+      soldCount,
+      inStockCount,
+      returnedCount,
+    };
+  }, [filteredUsedMobilesByPeriod]);
+
   const openReport = (type: ReportType) => {
     if (type === 'pnl' && !canViewFinancials) {
       showToast('Restricted: Net Profit P&L Statement is currently restricted', 'warning');
       return;
     }
     setReportSearch('');
+    setUsedStatusFilter('all');
     setActiveReportModal(type);
   };
 
@@ -467,6 +938,20 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
       lines.push(`🔄 *SALES RETURNS & REFUNDS REPORT*`);
       lines.push(`• Return Records: ${filteredReturns.length}`);
       lines.push(`• Total Refunds Paid: ${currency} ${totalRefundsAmount.toLocaleString()}`);
+    } else if (type === 'used_mobiles') {
+      lines.push(`📱 *USED MOBILES DETAILED REPORT*`);
+      lines.push(`• Total Units Tracked: ${usedMobilesTotals.totalUnits} (In Stock: ${usedMobilesTotals.inStockCount}, Sold: ${usedMobilesTotals.soldCount}, Returned: ${usedMobilesTotals.returnedCount})`);
+      if (canViewFinancials) {
+        lines.push(`• Purchase Cost: ${currency} ${usedMobilesTotals.totalPurchaseCost.toLocaleString()}`);
+        lines.push(`• Extra Repair Kharch: ${currency} ${usedMobilesTotals.totalRepairCost.toLocaleString()}`);
+        lines.push(`• Net Sale Revenue: ${currency} ${usedMobilesTotals.totalSoldRevenue.toLocaleString()}`);
+        lines.push(`• Realized Net Profit: ${usedMobilesTotals.totalRealizedProfit >= 0 ? '+' : ''}${currency} ${usedMobilesTotals.totalRealizedProfit.toLocaleString()}`);
+      }
+      filteredUsedMobilesByPeriod.slice(0, 8).forEach((row, idx) => {
+        lines.push(
+          `${idx + 1}. ${row.modelName}${row.imeis[0] ? ` [${row.imeis[0]}]` : ''} | Seller: ${row.sellerName}${row.sellerPhone ? ` (${row.sellerPhone})` : ''} | Cost: ${currency} ${row.totalInvested.toLocaleString()} | ${row.lifecycleStatus}${row.netProfit !== null && canViewFinancials ? ` | Profit: ${currency} ${row.netProfit.toLocaleString()}` : ''}`
+        );
+      });
     }
 
     lines.push(`----------------------------------------`);
@@ -575,6 +1060,16 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
       iconBg: 'bg-orange-50 text-orange-600',
       accentText: 'text-orange-600',
       hoverBorder: 'hover:border-orange-400',
+    },
+    {
+      id: 'used_mobiles',
+      title: 'Used Mobiles',
+      subtitle: 'Seller pic, repair, return & profit',
+      metric: `${usedMobilesTotals.totalUnits} Devices`,
+      icon: <Smartphone className="w-4 h-4" />,
+      iconBg: 'bg-violet-50 text-violet-600',
+      accentText: 'text-violet-600',
+      hoverBorder: 'hover:border-violet-400',
     },
     {
       id: 'returns',
@@ -1029,6 +1524,8 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
               ? 'Stock Inward Ledger'
               : activeReportModal === 'top_products'
               ? 'Top Selling Products'
+              : activeReportModal === 'used_mobiles'
+              ? 'Used Mobiles Lifecycle Report'
               : 'Returns & Refunds';
 
           const filteredReportWholesaleSales = wholesaleSales.filter(
@@ -1097,6 +1594,38 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
               ret.customerName.toLowerCase().includes(q) ||
               ret.items.some(i => i.name.toLowerCase().includes(q))
           );
+          const filteredReportUsedMobiles = filteredUsedMobilesByPeriod.filter(row => {
+            if (usedStatusFilter === 'in_stock' && row.qtyInStock <= 0) return false;
+            if (
+              usedStatusFilter === 'sold' &&
+              row.lifecycleStatus !== 'Sold' &&
+              row.lifecycleStatus !== 'Returned & Re-Sold'
+            ) {
+              return false;
+            }
+            if (usedStatusFilter === 'returned' && row.returnEvents.length === 0) return false;
+            if (usedStatusFilter === 'repairable' && row.condition !== 'Repairable' && row.repairCost <= 0) {
+              return false;
+            }
+            if (!q) return true;
+            return (
+              row.modelName.toLowerCase().includes(q) ||
+              row.sellerName.toLowerCase().includes(q) ||
+              row.sellerPhone.toLowerCase().includes(q) ||
+              row.sellerCnic.toLowerCase().includes(q) ||
+              row.repairNote.toLowerCase().includes(q) ||
+              row.imeis.some(im => im.toLowerCase().includes(q)) ||
+              row.salesEvents.some(
+                se =>
+                  se.invNo.toLowerCase().includes(q) ||
+                  se.buyerName.toLowerCase().includes(q) ||
+                  se.buyerPhone.toLowerCase().includes(q)
+              ) ||
+              row.returnEvents.some(
+                re => re.returnNo.toLowerCase().includes(q) || re.originalInvNo.toLowerCase().includes(q)
+              )
+            );
+          });
 
           const fullScreenContent = (
             <div className="fixed inset-0 z-50 h-[100dvh] bg-slate-50 flex flex-col overflow-hidden animate-tab-enter print:hidden">
@@ -1368,6 +1897,79 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                     <span className="text-sm font-extrabold tabular-nums text-slate-900">{filteredReportReturns.length}</span>
                   </div>
                 </div>
+              )}
+
+              {activeReportModal === 'used_mobiles' && (
+                <>
+                  <div className="shrink-0 bg-white border-b border-slate-200 grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-100">
+                    <div className="px-3 py-2">
+                      <span className="text-[10px] font-semibold text-slate-500 block">
+                        Purchase + Repair ({usedMobilesTotals.totalUnits} pcs)
+                      </span>
+                      <span className="text-sm font-extrabold tabular-nums text-slate-900">
+                        {canViewFinancials
+                          ? `${currency} ${usedMobilesTotals.totalInvestment.toLocaleString()}`
+                          : `${currency} ••••`}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2">
+                      <span className="text-[10px] font-semibold text-slate-500 block">
+                        Extra Repair Kharch
+                      </span>
+                      <span className="text-sm font-extrabold tabular-nums text-rose-600">
+                        {canViewFinancials
+                          ? `${currency} ${usedMobilesTotals.totalRepairCost.toLocaleString()}`
+                          : `${currency} ••••`}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2">
+                      <span className="text-[10px] font-semibold text-slate-500 block">
+                        Net Sale Revenue ({usedMobilesTotals.soldCount} sold)
+                      </span>
+                      <span className="text-sm font-extrabold tabular-nums text-blue-700">
+                        {currency} {usedMobilesTotals.totalSoldRevenue.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2">
+                      <span className="text-[10px] font-semibold text-slate-500 block">
+                        Realized Net Profit
+                      </span>
+                      <span
+                        className={`text-sm font-extrabold tabular-nums ${
+                          usedMobilesTotals.totalRealizedProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                        }`}
+                      >
+                        {!canViewFinancials
+                          ? 'Restricted'
+                          : `${usedMobilesTotals.totalRealizedProfit >= 0 ? '+' : ''}${currency} ${usedMobilesTotals.totalRealizedProfit.toLocaleString()}`}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="shrink-0 bg-slate-50/90 border-b border-slate-200 px-3 sm:px-5 py-1.5 no-scrollbar flex items-center gap-1.5 overflow-x-auto">
+                    {(
+                      [
+                        { id: 'all', label: `All (${filteredUsedMobilesByPeriod.length})` },
+                        { id: 'in_stock', label: `In Stock (${usedMobilesTotals.inStockCount})` },
+                        { id: 'sold', label: `Sold / Re-Sold (${usedMobilesTotals.soldCount})` },
+                        { id: 'returned', label: `Returned (${usedMobilesTotals.returnedCount})` },
+                        { id: 'repairable', label: 'Repair / Expense' },
+                      ] as const
+                    ).map(pill => (
+                      <button
+                        key={pill.id}
+                        type="button"
+                        onClick={() => setUsedStatusFilter(pill.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 transition cursor-pointer ${
+                          usedStatusFilter === pill.id
+                            ? 'bg-violet-600 text-white shadow-2xs'
+                            : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {pill.label}
+                      </button>
+                    ))}
+                  </div>
+                </>
               )}
 
               {/* Scrollable Main Data Area */}
@@ -1981,6 +2583,334 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                     </table>
                   </div>
                 )}
+
+                {/* REPORT 10: USED MOBILES DETAILED LIFECYCLE REPORT */}
+                {activeReportModal === 'used_mobiles' && (
+                  <div className="space-y-2.5">
+                    {filteredReportUsedMobiles.length === 0 ? (
+                      <div className="bg-white border border-slate-200 rounded-xl py-10 px-4 text-center text-slate-400">
+                        <Smartphone className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                        <p className="font-bold text-slate-600 text-sm">No Used Mobile records match filter</p>
+                        <p className="text-xs text-slate-400 mt-1">
+                          Used phones added with seller details, repairs, sales, or returns will appear here.
+                        </p>
+                      </div>
+                    ) : (
+                      <>
+                        {/* Desktop Detailed Table */}
+                        <div className="hidden md:block bg-white w-full overflow-x-auto border border-slate-200 rounded-xl">
+                          <table className="w-full min-w-[920px] text-left border-collapse text-xs">
+                            <thead className="bg-slate-50 font-bold text-[10px] uppercase text-slate-500 border-b border-slate-200 sticky top-0 z-10">
+                              <tr>
+                                <th className="py-2.5 px-3">Seller (Photo &amp; Contact)</th>
+                                <th className="py-2.5 px-3">Used Mobile &amp; IMEI</th>
+                                <th className="py-2.5 px-3 text-right">Purchase + Repair</th>
+                                <th className="py-2.5 px-3">Sale, Return &amp; Re-Sale History</th>
+                                <th className="py-2.5 px-3 text-center">Status</th>
+                                <th className="py-2.5 px-3 text-right">Net Profit</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {filteredReportUsedMobiles.map(row => {
+                                const statusBadge =
+                                  row.lifecycleStatus === 'Sold'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : row.lifecycleStatus === 'Returned & Re-Sold'
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : row.lifecycleStatus === 'Returned (In Stock)'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : row.lifecycleStatus === 'Repairable'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-blue-50 text-blue-700 border-blue-200';
+                                return (
+                                  <tr key={row.rowId} className="table-row-hover align-top">
+                                    <td className="py-2.5 px-3">
+                                      <div className="flex items-start gap-2.5">
+                                        {row.sellerPhoto ? (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setZoomSellerPhoto({
+                                                src: row.sellerPhoto!,
+                                                title: row.sellerName,
+                                                subtitle: `${row.modelName}${row.sellerPhone ? ` · ${row.sellerPhone}` : ''}`,
+                                              })
+                                            }
+                                            className="relative w-10 h-10 rounded-xl overflow-hidden border border-violet-200 shrink-0 group cursor-pointer"
+                                            title="Zoom Seller Photo"
+                                          >
+                                            <img
+                                              src={row.sellerPhoto}
+                                              alt={row.sellerName}
+                                              className="w-full h-full object-cover"
+                                            />
+                                            <span className="absolute inset-0 bg-slate-900/35 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
+                                              <ZoomIn className="w-3.5 h-3.5 text-white" />
+                                            </span>
+                                          </button>
+                                        ) : (
+                                          <div className="w-10 h-10 rounded-xl bg-violet-50 border border-violet-200/80 text-violet-600 flex items-center justify-center shrink-0">
+                                            <User className="w-4.5 h-4.5" />
+                                          </div>
+                                        )}
+                                        <div className="min-w-0">
+                                          <div className="font-extrabold text-slate-900 truncate max-w-[170px]">
+                                            {row.sellerName}
+                                          </div>
+                                          {row.sellerPhone && (
+                                            <div className="text-[11px] font-semibold text-slate-600 tabular-nums flex items-center gap-1">
+                                              <Phone className="w-3 h-3 text-slate-400 shrink-0" />
+                                              <span>{row.sellerPhone}</span>
+                                            </div>
+                                          )}
+                                          {row.sellerCnic && (
+                                            <div className="text-[10px] text-slate-500 tabular-nums flex items-center gap-1">
+                                              <CreditCard className="w-3 h-3 text-slate-400 shrink-0" />
+                                              <span>{row.sellerCnic}</span>
+                                            </div>
+                                          )}
+                                          <div className="text-[10px] text-slate-400 tabular-nums mt-0.5">
+                                            {new Date(row.purchasedAt).toLocaleDateString()}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </td>
+                                    <td className="py-2.5 px-3">
+                                      <div className="font-extrabold text-slate-900">{row.modelName}</div>
+                                      <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap mt-0.5">
+                                        {[row.ram, row.storage, row.color].filter(Boolean).length > 0 && (
+                                          <span>{[row.ram, row.storage, row.color].filter(Boolean).join(' · ')}</span>
+                                        )}
+                                        {row.condition && (
+                                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-bold text-[10px] whitespace-nowrap">
+                                            {row.condition}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {row.imeis.length > 0 && (
+                                        <div className="text-[10.5px] font-bold text-violet-700 tabular-nums mt-1 break-all">
+                                          IMEI: {row.imeis.join(', ')}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right tabular-nums">
+                                      <div className="font-bold text-slate-900">
+                                        Buy: {canViewFinancials ? `${currency} ${row.purchaseCost.toLocaleString()}` : `${currency} ••••`}
+                                      </div>
+                                      {row.repairCost > 0 && (
+                                        <div className="text-[11px] font-bold text-rose-600 flex items-center justify-end gap-1 mt-0.5">
+                                          <Wrench className="w-3 h-3 shrink-0" />
+                                          <span>
+                                            Repair: +{currency} {canViewFinancials ? row.repairCost.toLocaleString() : '••••'}
+                                          </span>
+                                        </div>
+                                      )}
+                                      {row.repairNote && (
+                                        <div className="text-[10px] text-rose-500 max-w-[160px] ml-auto truncate" title={row.repairNote}>
+                                          {row.repairNote}
+                                        </div>
+                                      )}
+                                      <div className="text-[10.5px] font-extrabold text-slate-600 border-t border-slate-100 mt-1 pt-0.5">
+                                        Total: {canViewFinancials ? `${currency} ${row.totalInvested.toLocaleString()}` : `${currency} ••••`}
+                                      </div>
+                                    </td>
+                                    <td className="py-2.5 px-3">
+                                      {row.salesEvents.length === 0 && row.returnEvents.length === 0 ? (
+                                        <span className="text-[11px] text-slate-400">
+                                          Asking: {currency} {row.expectedSalePrice.toLocaleString()}
+                                        </span>
+                                      ) : (
+                                        <div className="space-y-1">
+                                          {row.salesEvents.map((se, sIdx) => (
+                                            <div
+                                              key={`${se.invNo}_${sIdx}`}
+                                              className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200/70 rounded-lg px-2 py-1 text-[11px]"
+                                            >
+                                              <div className="min-w-0">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => onViewReceipt(se.sale)}
+                                                  className="font-extrabold text-blue-600 hover:underline tabular-nums cursor-pointer"
+                                                >
+                                                  {sIdx > 0 && row.returnEvents.length > 0 ? 'Re-Sold ' : 'Sold '}#{se.invNo}
+                                                </button>
+                                                <span className="text-slate-600 ml-1 truncate">
+                                                  → {se.buyerName}{se.buyerPhone ? ` (${se.buyerPhone})` : ''}
+                                                </span>
+                                                <span className="text-[10px] text-slate-400 ml-1 tabular-nums">
+                                                  · {new Date(se.date).toLocaleDateString()}
+                                                </span>
+                                              </div>
+                                              <span className="tabular-nums font-extrabold text-slate-900 shrink-0">
+                                                {currency} {se.grossAmount.toLocaleString()}
+                                              </span>
+                                            </div>
+                                          ))}
+                                          {row.returnEvents.map((re, rIdx) => (
+                                            <div
+                                              key={`${re.returnNo}_${rIdx}`}
+                                              className="flex items-center justify-between gap-2 bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-1 text-[11px]"
+                                            >
+                                              <div className="min-w-0">
+                                                <span className="font-extrabold text-amber-800 tabular-nums">
+                                                  Return #{re.returnNo}
+                                                </span>
+                                                <span className="text-amber-700 ml-1">
+                                                  ({re.reason}) · {new Date(re.returnDate).toLocaleDateString()}
+                                                </span>
+                                              </div>
+                                              <span className="tabular-nums font-bold text-rose-600 shrink-0">
+                                                -{currency} {re.refundAmount.toLocaleString()}
+                                              </span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-center">
+                                      <span className={`inline-flex px-2 py-0.5 rounded-md border text-[10.5px] font-extrabold whitespace-nowrap shrink-0 ${statusBadge}`}>
+                                        {row.lifecycleStatus}
+                                      </span>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right tabular-nums">
+                                      {!canViewFinancials ? (
+                                        <span className="text-slate-400 font-semibold">Restricted</span>
+                                      ) : row.netProfit === null ? (
+                                        <span className="text-slate-400 font-semibold text-[11px]">Unsold</span>
+                                      ) : (
+                                        <span className={`font-extrabold text-xs ${row.netProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                          {row.netProfit >= 0 ? '+' : ''}{currency} {row.netProfit.toLocaleString()}
+                                        </span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {/* Mobile Compact Cards */}
+                        <div className="md:hidden space-y-2.5">
+                          {filteredReportUsedMobiles.map(row => {
+                            const statusBadge =
+                              row.lifecycleStatus === 'Sold'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : row.lifecycleStatus === 'Returned & Re-Sold'
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                : row.lifecycleStatus === 'Returned (In Stock)'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : row.lifecycleStatus === 'Repairable'
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : 'bg-blue-50 text-blue-700 border-blue-200';
+                            return (
+                              <div key={row.rowId} className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    {row.sellerPhoto ? (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setZoomSellerPhoto({
+                                            src: row.sellerPhoto!,
+                                            title: row.sellerName,
+                                            subtitle: `${row.modelName}${row.sellerPhone ? ` · ${row.sellerPhone}` : ''}`,
+                                          })
+                                        }
+                                        className="w-11 h-11 rounded-xl overflow-hidden border border-violet-200 shrink-0 cursor-pointer"
+                                      >
+                                        <img src={row.sellerPhoto} alt={row.sellerName} className="w-full h-full object-cover" />
+                                      </button>
+                                    ) : (
+                                      <div className="w-11 h-11 rounded-xl bg-violet-50 border border-violet-200 text-violet-600 flex items-center justify-center shrink-0">
+                                        <User className="w-5 h-5" />
+                                      </div>
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="font-extrabold text-slate-900 text-xs truncate">{row.modelName}</div>
+                                      <div className="text-[11px] font-bold text-violet-700 truncate">
+                                        From: {row.sellerName}{row.sellerPhone ? ` · ${row.sellerPhone}` : ''}
+                                      </div>
+                                      {row.imeis.length > 0 && (
+                                        <div className="text-[10px] text-slate-500 tabular-nums truncate">
+                                          IMEI: {row.imeis.join(', ')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <span className={`px-2 py-0.5 rounded-md border text-[10px] font-extrabold whitespace-nowrap shrink-0 ${statusBadge}`}>
+                                    {row.lifecycleStatus}
+                                  </span>
+                                </div>
+
+                                <div className="grid grid-cols-3 gap-1.5 bg-slate-50 rounded-lg p-2 text-[10.5px] tabular-nums">
+                                  <div>
+                                    <span className="text-slate-500 block">Buy Cost</span>
+                                    <strong className="text-slate-900">
+                                      {canViewFinancials ? `${currency} ${row.purchaseCost.toLocaleString()}` : `${currency} •••`}
+                                    </strong>
+                                  </div>
+                                  <div>
+                                    <span className="text-slate-500 block">Repair</span>
+                                    <strong className={row.repairCost > 0 ? 'text-rose-600' : 'text-slate-600'}>
+                                      {canViewFinancials ? `${currency} ${row.repairCost.toLocaleString()}` : `${currency} •••`}
+                                    </strong>
+                                  </div>
+                                  <div className="text-right">
+                                    <span className="text-slate-500 block">Net Profit</span>
+                                    {!canViewFinancials ? (
+                                      <strong className="text-slate-400">Restricted</strong>
+                                    ) : row.netProfit === null ? (
+                                      <strong className="text-slate-500">Ask {currency} {row.expectedSalePrice.toLocaleString()}</strong>
+                                    ) : (
+                                      <strong className={row.netProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
+                                        {row.netProfit >= 0 ? '+' : ''}{currency} {row.netProfit.toLocaleString()}
+                                      </strong>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {(row.salesEvents.length > 0 || row.returnEvents.length > 0 || row.repairNote) && (
+                                  <div className="space-y-1 text-[11px]">
+                                    {row.repairNote && (
+                                      <div className="text-rose-700 bg-rose-50/70 border border-rose-200/70 rounded-lg px-2 py-1">
+                                        Repair: {row.repairNote}
+                                      </div>
+                                    )}
+                                    {row.salesEvents.map((se, sIdx) => (
+                                      <div key={`${se.invNo}_${sIdx}`} className="flex items-center justify-between gap-2 bg-blue-50/60 border border-blue-200/70 rounded-lg px-2 py-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => onViewReceipt(se.sale)}
+                                          className="font-bold text-blue-700 truncate cursor-pointer text-left"
+                                        >
+                                          {sIdx > 0 && row.returnEvents.length > 0 ? 'Re-Sold ' : 'Sold '}#{se.invNo} · {se.buyerName}
+                                        </button>
+                                        <span className="font-extrabold tabular-nums text-slate-900 shrink-0">
+                                          {currency} {se.grossAmount.toLocaleString()}
+                                        </span>
+                                      </div>
+                                    ))}
+                                    {row.returnEvents.map((re, rIdx) => (
+                                      <div key={`${re.returnNo}_${rIdx}`} className="flex items-center justify-between gap-2 bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-1">
+                                        <span className="font-bold text-amber-800 truncate">
+                                          Return #{re.returnNo} · {re.reason}
+                                        </span>
+                                        <span className="font-bold tabular-nums text-rose-600 shrink-0">
+                                          -{currency} {re.refundAmount.toLocaleString()}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           );
@@ -2008,6 +2938,7 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
               {activeReportModal === 'closings' && 'DAILY CLOSING REPORT'}
               {activeReportModal === 'purchases' && 'PURCHASES LEDGER REPORT'}
               {activeReportModal === 'top_products' && 'TOP SELLING PRODUCTS REPORT'}
+              {activeReportModal === 'used_mobiles' && 'USED MOBILES LIFECYCLE REPORT'}
               {activeReportModal === 'returns' && 'SALES RETURNS & REFUNDS REPORT'}
             </h2>
             <p style={{ fontSize: '10px', color: '#666', margin: '4px 0 0 0' }}>
@@ -2193,6 +3124,22 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                       </td>
                     </tr>
                   ))
+                ) : activeReportModal === 'used_mobiles' ? (
+                  filteredUsedMobilesByPeriod.map(row => (
+                    <tr key={row.rowId}>
+                      <td style={{ padding: '6px', borderBottom: '1px solid #ddd' }}>
+                        <strong>{row.modelName}</strong> {row.imeis[0] ? `[${row.imeis[0]}]` : ''} — Seller: {row.sellerName}
+                        {row.sellerPhone ? ` (${row.sellerPhone})` : ''} | Cost: {currency} {row.purchaseCost.toLocaleString()}
+                        {row.repairCost > 0 ? ` + Repair: ${currency} ${row.repairCost.toLocaleString()}` : ''} | Status: {row.lifecycleStatus}
+                        {row.salesEvents.length > 0 ? ` | Sold: #${row.salesEvents.map(s => s.invNo).join(', #')}` : ''}
+                      </td>
+                      <td style={{ padding: '6px', borderBottom: '1px solid #ddd', textAlign: 'right', fontWeight: 'bold' }}>
+                        {row.netProfit !== null && canViewFinancials
+                          ? `Profit: ${row.netProfit >= 0 ? '+' : ''}${currency} ${row.netProfit.toLocaleString()}`
+                          : `Cost: ${currency} ${row.totalInvested.toLocaleString()}`}
+                      </td>
+                    </tr>
+                  ))
                 ) : (
                   <tr>
                     <td colSpan={2} style={{ padding: '10px', textAlign: 'center' }}>
@@ -2323,6 +3270,46 @@ const ReportsTabComponent: React.FC<ReportsTabProps> = ({
                         ? 'Permanently Delete'
                         : 'Confirm Void & Cancel'}
                     </button>
+                  </div>
+                </div>
+              </div>,
+              document.body
+            )
+          : null)}
+
+      {/* Fullscreen Zoomable Seller Photo Lightbox */}
+      {zoomSellerPhoto &&
+        (typeof document !== 'undefined'
+          ? createPortal(
+              <div
+                className="fixed inset-0 z-[70] flex items-center justify-center p-4 glass-modal-backdrop"
+                onClick={() => setZoomSellerPhoto(null)}
+              >
+                <div
+                  className="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl border border-slate-200 animate-modal-pop"
+                  onClick={e => e.stopPropagation()}
+                >
+                  <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="font-extrabold text-slate-900 text-sm truncate">{zoomSellerPhoto.title}</h4>
+                      {zoomSellerPhoto.subtitle && (
+                        <p className="text-[11px] text-slate-500 truncate">{zoomSellerPhoto.subtitle}</p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setZoomSellerPhoto(null)}
+                      className="w-8 h-8 rounded-full hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="p-3 bg-slate-950 flex items-center justify-center max-h-[70dvh]">
+                    <img
+                      src={zoomSellerPhoto.src}
+                      alt={zoomSellerPhoto.title}
+                      className="max-w-full max-h-[65dvh] rounded-xl object-contain"
+                    />
                   </div>
                 </div>
               </div>,

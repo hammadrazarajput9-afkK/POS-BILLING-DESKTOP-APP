@@ -225,9 +225,19 @@ export interface ImeiValidationResult {
  * 4. Duplicate IMEIs within the same form/input list are blocked.
  * 5. Cross-checks sales returns to prevent re-entering returned stock as new items.
  */
+export function cleanCategoryDisplayName(cat?: string): string {
+  return String(cat || '')
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+    .replace(/[\s\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]+/g, ' ')
+    .trim();
+}
+
+export function normalizeCategoryKey(cat?: string): string {
+  return cleanCategoryDisplayName(cat).toLowerCase();
+}
+
 const normalizeCategoryToken = (cat?: string): string =>
-  (cat || '')
-    .trim()
+  cleanCategoryDisplayName(cat)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -260,7 +270,10 @@ export function resolveUsedCategoryName(
   categories: string[] = [],
   fallbackName: string = 'USED ANDROID'
 ): string {
-  const cleanList = (categories || []).map(c => (c || '').trim()).filter(Boolean);
+  const cleanList = (categories || []).map(c => cleanCategoryDisplayName(c)).filter(Boolean);
+  const exactCleanUpper = cleanList.find(c => c === 'USED ANDROID');
+  if (exactCleanUpper) return exactCleanUpper;
+
   const exactUsedAndroid = cleanList.find(c => {
     const n = normalizeCategoryToken(c);
     return n === 'used android' || n === 'usedandroid';
@@ -279,7 +292,139 @@ export function resolveUsedCategoryName(
   const anyUsed = cleanList.find(c => isUsedCategory(c));
   if (anyUsed) return anyUsed;
 
-  return fallbackName;
+  return cleanCategoryDisplayName(fallbackName) || 'USED ANDROID';
+}
+
+/**
+ * Merges visually-identical duplicate categories (especially zero-width/NBSP/whitespace/case duplicates
+ * of Used Android) into a single canonical category across categories, inventory, imeiRecords, and purchases
+ * without deleting any item or category.
+ */
+export function canonicalizeUsedCategoriesData<
+  T extends {
+    categories?: string[];
+    inventory?: InventoryItem[];
+    imeiRecords?: ImeiRecord[];
+    supplierPurchases?: SupplierPurchase[];
+  }
+>(
+  data: T
+): { changed: boolean; canonicalUsedAndroid?: string; nextData: T } {
+  const cats = Array.isArray(data.categories) ? data.categories : [];
+  const inv = Array.isArray(data.inventory) ? data.inventory : [];
+  const imeiRecs = Array.isArray(data.imeiRecords) ? data.imeiRecords : [];
+  const purchases = Array.isArray(data.supplierPurchases) ? data.supplierPurchases : [];
+
+  // Count frequencies of exact cleaned Used Android labels across inventory & categories
+  const usedLabelCounts = new Map<string, number>();
+  const recordUsedLabel = (raw?: string, weight = 1) => {
+    const cleaned = cleanCategoryDisplayName(raw);
+    if (!cleaned || !isUsedAndroidCategory(cleaned)) return;
+    usedLabelCounts.set(cleaned, (usedLabelCounts.get(cleaned) || 0) + weight);
+  };
+  cats.forEach(c => recordUsedLabel(c, 2));
+  inv.forEach(i => recordUsedLabel(i?.category, 3));
+  imeiRecs.forEach(r => recordUsedLabel(r?.category, 1));
+  purchases.forEach(p => (p?.items || []).forEach(pi => recordUsedLabel(pi?.category, 1)));
+
+  let canonicalUsedAndroid: string | undefined;
+  if (usedLabelCounts.size > 0) {
+    const entries = Array.from(usedLabelCounts.entries());
+    // Prefer exact token 'used android' or 'usedandroid', preferring uppercase or higher frequency
+    entries.sort((a, b) => {
+      const aExact = normalizeCategoryToken(a[0]) === 'used android' || normalizeCategoryToken(a[0]) === 'usedandroid' ? 1 : 0;
+      const bExact = normalizeCategoryToken(b[0]) === 'used android' || normalizeCategoryToken(b[0]) === 'usedandroid' ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+      if (b[1] !== a[1]) return b[1] - a[1];
+      if (a[0] === 'USED ANDROID') return -1;
+      if (b[0] === 'USED ANDROID') return 1;
+      return a[0].length - b[0].length;
+    });
+    canonicalUsedAndroid = entries[0]?.[0];
+  }
+
+  // Canonicalize category list first
+  const seenKeys = new Set<string>();
+  const canonicalDisplayByKey = new Map<string, string>();
+  const nextCategories: string[] = [];
+
+  for (const rawCat of cats) {
+    let cleaned = cleanCategoryDisplayName(rawCat);
+    if (!cleaned) continue;
+    if (canonicalUsedAndroid && isUsedAndroidCategory(cleaned)) {
+      cleaned = canonicalUsedAndroid;
+    }
+    const key = normalizeCategoryKey(cleaned);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    canonicalDisplayByKey.set(key, cleaned);
+    nextCategories.push(cleaned);
+  }
+
+  const resolveCatLabel = (rawCat?: string): string | undefined => {
+    if (!rawCat) return rawCat;
+    const cleaned = cleanCategoryDisplayName(rawCat);
+    if (!cleaned) return rawCat;
+    if (canonicalUsedAndroid && isUsedAndroidCategory(cleaned)) {
+      return canonicalUsedAndroid;
+    }
+    const key = normalizeCategoryKey(cleaned);
+    return canonicalDisplayByKey.get(key) || cleaned;
+  };
+
+  let changed =
+    nextCategories.length !== cats.length ||
+    nextCategories.some((c, idx) => c !== cats[idx]);
+
+  const nextInventory = inv.map(item => {
+    const resolved = resolveCatLabel(item.category);
+    if (resolved && resolved !== item.category) {
+      changed = true;
+      return { ...item, category: resolved };
+    }
+    return item;
+  });
+
+  const nextImeiRecords = imeiRecs.map(rec => {
+    const resolved = resolveCatLabel(rec.category);
+    if (resolved && resolved !== rec.category) {
+      changed = true;
+      return { ...rec, category: resolved };
+    }
+    return rec;
+  });
+
+  const nextPurchases = purchases.map(pur => {
+    if (!Array.isArray(pur.items)) return pur;
+    let itemsChanged = false;
+    const nextItems = pur.items.map(pi => {
+      const resolved = resolveCatLabel(pi.category);
+      if (resolved && resolved !== pi.category) {
+        itemsChanged = true;
+        return { ...pi, category: resolved };
+      }
+      return pi;
+    });
+    if (!itemsChanged) return pur;
+    changed = true;
+    return { ...pur, items: nextItems };
+  });
+
+  if (!changed) {
+    return { changed: false, canonicalUsedAndroid, nextData: data };
+  }
+
+  return {
+    changed: true,
+    canonicalUsedAndroid,
+    nextData: {
+      ...data,
+      categories: nextCategories,
+      inventory: nextInventory,
+      imeiRecords: nextImeiRecords,
+      supplierPurchases: nextPurchases,
+    },
+  };
 }
 
 export interface PriceHierarchyValidationResult {

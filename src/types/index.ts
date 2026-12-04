@@ -21,6 +21,8 @@ export interface InventoryItem {
   color?: string;
   note?: string;
   condition?: string;
+  repairCost?: number;
+  repairNote?: string;
   purchasedFrom?: string;
   purchasedPhone?: string;
   purchasedCustomerImage?: string;
@@ -51,6 +53,8 @@ export interface UsedPurchaseRecord {
   salePrice: number;
   wholesalePrice?: number;
   note?: string;
+  repairCost?: number;
+  repairNote?: string;
   purchasedAt: string;
 }
 
@@ -110,6 +114,8 @@ export interface MobileVariant {
   imeis: string[];
   note?: string;
   condition?: string;
+  repairCost?: number | '';
+  repairNote?: string;
   purchasedFrom?: string;
   purchasedPhone?: string;
   purchasedCnic?: string;
@@ -570,6 +576,7 @@ export interface PendingWriteOp {
   merge?: boolean;
   createdAt: string;
   retryCount: number;
+  lastAttemptAt?: string;
   lastError?: string;
 }
 

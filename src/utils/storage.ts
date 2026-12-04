@@ -27,6 +27,13 @@ import {
 } from '../types';
 import { sortKhataHistoryNewestFirst } from './ledgerOrder';
 import {
+  canonicalizeUsedCategoriesData,
+  cleanCategoryDisplayName,
+  normalizeCategoryKey,
+  isUsedAndroidCategory,
+  resolveUsedCategoryName,
+} from './imeiManager';
+import {
   db,
   handleFirestoreError,
   OperationType,
@@ -406,13 +413,18 @@ export function normalizeCategoriesList(rawCategories: unknown): string[] {
   if (!Array.isArray(rawCategories)) return [];
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const raw of rawCategories) {
-    const trimmed = String(raw ?? '').trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) continue;
+  const rawCleaned = rawCategories
+    .map(raw => cleanCategoryDisplayName(String(raw ?? '')))
+    .filter(Boolean);
+  const canonicalUsed = rawCleaned.some(c => isUsedAndroidCategory(c))
+    ? resolveUsedCategoryName(rawCleaned, 'USED ANDROID')
+    : null;
+  for (const trimmed of rawCleaned) {
+    const resolved = canonicalUsed && isUsedAndroidCategory(trimmed) ? canonicalUsed : trimmed;
+    const key = normalizeCategoryKey(resolved);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
-    result.push(trimmed);
+    result.push(resolved);
   }
   return result;
 }
@@ -849,17 +861,19 @@ export function validateBackupData(parsed: unknown): BackupValidationResult {
     deletedInventoryIds: (normalizedTombstones.inventory || []).map(t => t.id),
   };
 
+  const canonicalizedBackup = canonicalizeUsedCategoriesData(sanitizedData).nextData;
+
   return {
     valid: true,
     warnings: warnings.length > 0 ? warnings : undefined,
-    data: sanitizedData,
+    data: canonicalizedBackup,
     summary: {
-      inventoryCount: sanitizedData.inventory.length,
-      salesCount: sanitizedData.sales.length,
-      khataCount: sanitizedData.khata.length,
-      expensesCount: sanitizedData.expenses.length,
-      purchasesCount: (sanitizedData.supplierPurchases || []).length,
-      returnsCount: (sanitizedData.salesReturns || []).length,
+      inventoryCount: canonicalizedBackup.inventory.length,
+      salesCount: canonicalizedBackup.sales.length,
+      khataCount: canonicalizedBackup.khata.length,
+      expensesCount: canonicalizedBackup.expenses.length,
+      purchasesCount: (canonicalizedBackup.supplierPurchases || []).length,
+      returnsCount: (canonicalizedBackup.salesReturns || []).length,
       backupVersion: version,
     },
   };
@@ -903,7 +917,8 @@ const IDB_NAME = 'FMZ_POS_LOCAL_DATABASE';
 const IDB_STORE_NAME = 'store_data';
 const IDB_PENDING_WRITES_STORE = 'pending_writes';
 const IDB_BACKUPS_STORE = 'backups';
-const IDB_VERSION = 2;
+const IDB_MEDIA_CACHE_STORE = 'media_cache';
+const IDB_VERSION = 3;
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
 
@@ -919,6 +934,9 @@ function getIDB(): Promise<IDBPDatabase> {
         }
         if (!database.objectStoreNames.contains(IDB_BACKUPS_STORE)) {
           database.createObjectStore(IDB_BACKUPS_STORE, { keyPath: 'id' });
+        }
+        if (!database.objectStoreNames.contains(IDB_MEDIA_CACHE_STORE)) {
+          database.createObjectStore(IDB_MEDIA_CACHE_STORE, { keyPath: 'id' });
         }
       },
     });
@@ -1089,6 +1107,189 @@ export async function getPendingWrites(): Promise<PendingWriteOp[]> {
     return all;
   } catch {
     return currentPendingOps;
+  }
+}
+
+/**
+ * Automatically filters & deduplicates `pending_writes` in IndexedDB:
+ * - Collapses duplicate ops targeting the same Firestore path
+ * - Removes malformed paths & stale/excess low-priority ACT-* audit logs (>48h or >25 queued)
+ * - Removes redundant old business ops that are already synced into baseline state
+ */
+export async function pruneAndDeduplicatePendingWrites(currentData?: AppData): Promise<number> {
+  try {
+    const idb = await getIDB();
+    const all = (await idb.getAll(IDB_PENDING_WRITES_STORE)) as PendingWriteOp[];
+    if (!all || all.length === 0) return 0;
+
+    const sorted = [...all].sort((a, b) => parseTimeMs(a.createdAt) - parseTimeMs(b.createdAt));
+    const toDeleteIds = new Set<string>();
+    const byPath = new Map<string, PendingWriteOp>();
+    const updatedOps: PendingWriteOp[] = [];
+
+    const nowMs = Date.now();
+    const MAX_ACT_AGE_MS = 48 * 60 * 60 * 1000;
+    const MAX_ACT_QUEUED = 25;
+
+    // 1. Collapse duplicate paths & discard malformed paths
+    for (const op of sorted) {
+      const segments = String(op.path || '').split('/').filter(Boolean);
+      const isValidRoot = segments.length === 2 && segments[0] === STORES_COLLECTION;
+      const isValidSubDoc = segments.length === 4 && segments[0] === STORES_COLLECTION;
+      if (!isValidRoot && !isValidSubDoc) {
+        toDeleteIds.add(op.id);
+        continue;
+      }
+
+      const existing = byPath.get(op.path);
+      if (!existing) {
+        byPath.set(op.path, op);
+        continue;
+      }
+
+      if (op.op === 'delete') {
+        toDeleteIds.add(existing.id);
+        byPath.set(op.path, op);
+      } else if (existing.op === 'set' && op.merge !== false && existing.data && op.data) {
+        const mergedData: Record<string, unknown> = { ...existing.data, ...op.data };
+        const prevTxs = Array.isArray(existing.data._pendingKhataTxs)
+          ? (existing.data._pendingKhataTxs as KhataTransaction[])
+          : [];
+        const nextTxs = Array.isArray(op.data._pendingKhataTxs)
+          ? (op.data._pendingKhataTxs as KhataTransaction[])
+          : [];
+        if (prevTxs.length > 0 || nextTxs.length > 0) {
+          const txMap = new Map<string, KhataTransaction>();
+          [...prevTxs, ...nextTxs].forEach(t => {
+            if (t && t.id) txMap.set(t.id, t);
+          });
+          mergedData._pendingKhataTxs = sortKhataHistoryNewestFirst(Array.from(txMap.values()));
+        }
+        const mergedOp: PendingWriteOp = {
+          ...op,
+          data: mergedData,
+          merge: true,
+        };
+        toDeleteIds.add(existing.id);
+        byPath.set(op.path, mergedOp);
+        updatedOps.push(mergedOp);
+      } else {
+        toDeleteIds.add(existing.id);
+        byPath.set(op.path, op);
+      }
+    }
+
+    // 2. Cap & prune stale ACT-* activity log ops so they never bloat or stall real business writes
+    const activityOps: PendingWriteOp[] = [];
+    const journal = readOfflineSaleJournal();
+    const journalSaleIds = new Set(
+      (journal.sales || []).map(s => toValidFirestoreDocId(s.invNo, 'INV'))
+    );
+    const baselineIso = getStoreSyncBaselineIso(currentActiveStoreId);
+    const baselineMs = baselineIso ? parseTimeMs(baselineIso) : 0;
+
+    const syncedDocTimesBySubCol = new Map<string, Map<string, number>>();
+    if (currentData) {
+      const registerSynced = (
+        subCol: string,
+        prefix: string,
+        arr: any[] | undefined,
+        getId: (x: any) => string | undefined,
+        getTime: (x: any) => string | undefined
+      ) => {
+        const m = new Map<string, number>();
+        (arr || []).forEach(item => {
+          const rid = getId(item);
+          if (!rid) return;
+          const docId = toValidFirestoreDocId(rid, prefix);
+          m.set(docId, parseTimeMs(getTime(item)));
+        });
+        syncedDocTimesBySubCol.set(subCol, m);
+      };
+      registerSynced(SUB_COLLECTIONS.SALES, 'INV', currentData.sales, s => s.invNo, s => s.updatedAt || s.date);
+      registerSynced(SUB_COLLECTIONS.EXPENSES, 'EXP', currentData.expenses, e => e.id, e => e.updatedAt || e.date);
+      registerSynced(SUB_COLLECTIONS.DAILY_CLOSINGS, 'DCL', currentData.dailyClosings, d => d.id || d.date, d => d.updatedAt || d.createdAt || d.date);
+      registerSynced(SUB_COLLECTIONS.SALES_RETURNS, 'RET', currentData.salesReturns, r => r.returnNo || r.id, r => r.updatedAt || r.returnDate);
+      registerSynced(SUB_COLLECTIONS.STOCK_ADJUSTMENTS, 'ADJ', currentData.stockAdjustments, a => a.id, a => a.updatedAt || a.adjustedAt);
+      registerSynced(SUB_COLLECTIONS.PURCHASES_LEDGER, 'PL', currentData.purchasesLedger, l => l.id, l => l.updatedAt || l.date);
+      registerSynced(SUB_COLLECTIONS.IMEI_RECORDS, 'IMEI', currentData.imeiRecords, r => r.id || r.imei, r => r.updatedAt || r.createdAt);
+      registerSynced(SUB_COLLECTIONS.ACTIVITIES, 'ACT', currentData.activities, a => a.id, a => a.updatedAt || a.timestamp);
+    }
+
+    for (const op of byPath.values()) {
+      const segments = op.path.split('/').filter(Boolean);
+      if (segments.length !== 4) continue;
+      const [, storeSeg, subCol, docId] = segments;
+
+      if (subCol === SUB_COLLECTIONS.ACTIVITIES) {
+        const ageMs = nowMs - parseTimeMs(op.createdAt);
+        const syncedActs = syncedDocTimesBySubCol.get(SUB_COLLECTIONS.ACTIVITIES);
+        const syncedMs = syncedActs?.get(docId) || 0;
+        const storeBaseline = getStoreSyncBaselineIso(storeSeg);
+        const storeBaselineMs = storeBaseline ? parseTimeMs(storeBaseline) : baselineMs;
+        if (ageMs > MAX_ACT_AGE_MS || (syncedMs > 0 && storeBaselineMs > 0 && syncedMs <= storeBaselineMs)) {
+          toDeleteIds.add(op.id);
+        } else {
+          activityOps.push(op);
+        }
+        continue;
+      }
+
+      // Drop redundant non-delta ops already confirmed synced in currentData before sync baseline
+      const rawData = op.data as Record<string, unknown> | undefined;
+      const hasPendingDelta =
+        Boolean(rawData?._saleInvDelta) ||
+        (Array.isArray(rawData?._pendingKhataTxs) && (rawData?._pendingKhataTxs as unknown[]).length > 0);
+      if (op.op === 'set' && !hasPendingDelta && syncedDocTimesBySubCol.has(subCol)) {
+        if (subCol === SUB_COLLECTIONS.SALES && journalSaleIds.has(docId)) {
+          continue;
+        }
+        const syncedMs = syncedDocTimesBySubCol.get(subCol)!.get(docId) || 0;
+        const opMs = Math.max(
+          parseTimeMs(typeof rawData?.updatedAt === 'string' ? rawData.updatedAt : undefined),
+          parseTimeMs(op.createdAt)
+        );
+        const storeBaseline = getStoreSyncBaselineIso(storeSeg);
+        const storeBaselineMs = storeBaseline ? parseTimeMs(storeBaseline) : baselineMs;
+        if (
+          syncedMs > 0 &&
+          storeBaselineMs > 0 &&
+          syncedMs <= storeBaselineMs &&
+          opMs <= syncedMs
+        ) {
+          toDeleteIds.add(op.id);
+        }
+      }
+    }
+
+    if (activityOps.length > MAX_ACT_QUEUED) {
+      activityOps.sort((a, b) => parseTimeMs(b.createdAt) - parseTimeMs(a.createdAt));
+      for (const staleAct of activityOps.slice(MAX_ACT_QUEUED)) {
+        toDeleteIds.add(staleAct.id);
+      }
+    }
+
+    if (toDeleteIds.size === 0 && updatedOps.length === 0) {
+      return 0;
+    }
+
+    const tx = idb.transaction(IDB_PENDING_WRITES_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_PENDING_WRITES_STORE);
+    for (const uOp of updatedOps) {
+      if (!toDeleteIds.has(uOp.id)) {
+        await store.put(uOp);
+      }
+    }
+    for (const delId of toDeleteIds) {
+      await store.delete(delId);
+    }
+    await tx.done;
+
+    await getPendingWrites();
+    notifySyncStatusListeners();
+    return toDeleteIds.size;
+  } catch {
+    return 0;
   }
 }
 
@@ -1667,6 +1868,7 @@ export async function processPendingWritesQueue(
   let assertionRecoveryTriggered = false;
 
   try {
+    await pruneAndDeduplicatePendingWrites();
     const rawOps = await getPendingWrites();
     if (rawOps.length === 0) {
       setLastCloudError(null);
@@ -1701,7 +1903,9 @@ export async function processPendingWritesQueue(
         lowerErr.includes('internal assertion failed') ||
         lowerErr.includes('unexpected state (id:') ||
         lowerErr.includes('cloud connection refreshed');
-      // On automatic 30s background retries, skip ops that failed 5+ times with non-transient errors until manual retry
+      const lastAttemptMs = parseTimeMs(op.lastAttemptAt || op.createdAt);
+      const autoHealCooldownElapsed = Date.now() - lastAttemptMs >= 120_000;
+      // Auto-heal stuck ("atki hui") entries every 2 minutes instead of stranding them forever
       if (
         !isManual &&
         !canAutoHealSizeError &&
@@ -1709,7 +1913,8 @@ export async function processPendingWritesQueue(
         (op.retryCount || 0) >= 5 &&
         op.lastError &&
         !isNeutralQueueNote(op.lastError) &&
-        !lowerErr.includes('timed out')
+        !lowerErr.includes('timed out') &&
+        !autoHealCooldownElapsed
       ) {
         continue;
       }
@@ -1727,7 +1932,8 @@ export async function processPendingWritesQueue(
           ) >
           10_000;
 
-      if (isKhataConflictOp || isDelayedInvDeltaOp) {
+      // Auto-heal: once a conflict op has failed >= 3 times, bypass server read deadlock & commit direct merge
+      if ((isKhataConflictOp || isDelayedInvDeltaOp) && (op.retryCount || 0) < 3) {
         conflictOps.push(op);
       } else {
         batchableOps.push(op);
@@ -1743,18 +1949,22 @@ export async function processPendingWritesQueue(
       delete baseData._pendingKhataTxs;
       delete baseData._saleInvDelta;
 
-      const rawData = await shrinkMediaFieldsUnderLimit(baseData);
+      const retries = op.retryCount || 0;
+      const targetImgMax = retries >= 3 ? 120_000 : retries >= 1 ? 240_000 : FIRESTORE_SAFE_IMAGE_MAX_BYTES;
+      const rawData = await shrinkMediaFieldsUnderLimit(baseData, targetImgMax);
       const segments = op.path.split('/').filter(Boolean);
       if (segments.length >= 4 && segments[2] === SUB_COLLECTIONS.MEDIA && typeof rawData.dataUrl === 'string') {
         const nextHash = computeMediaHash(rawData.dataUrl);
         if (nextHash) rawData.hash = nextHash;
       }
-      if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS) {
-        rawData.updatedAt = uploadNow;
+      // Preserve existing updatedAt timestamp on retries so already-saved docs don't trigger cross-device re-reads
+      if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS && !rawData.updatedAt) {
+        rawData.updatedAt = op.createdAt || uploadNow;
       }
       if (pendingKhataTxs.length > 0 && !Array.isArray(rawData.history)) {
         rawData.history = pendingKhataTxs;
-        rawData.lastUpdated = uploadNow;
+        if (!rawData.lastUpdated) rawData.lastUpdated = uploadNow;
+        rawData.updatedAt = uploadNow;
       }
       const deleteFields = rawData._deleteFields;
       const deleteNestedSettings = rawData._deleteNestedSettingsFields;
@@ -1894,6 +2104,7 @@ export async function processPendingWritesQueue(
               failedUpdates.push({
                 ...op,
                 retryCount: (op.retryCount || 0) + 1,
+                lastAttemptAt: new Date().toISOString(),
                 lastError: errMsg,
               });
               setLastCloudError(`Cloud sync error (${op.path}): ${errMsg}`);
@@ -1914,6 +2125,7 @@ export async function processPendingWritesQueue(
             {
               ...op,
               retryCount: (op.retryCount || 0) + 1,
+              lastAttemptAt: new Date().toISOString(),
               lastError: errMsg,
             },
           ]);
@@ -1946,8 +2158,8 @@ export async function processPendingWritesQueue(
         delete rawData._pendingKhataTxs;
         delete rawData._saleInvDelta;
 
-        if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS) {
-          rawData.updatedAt = uploadNow;
+        if (segments.length >= 4 && segments[2] !== SUB_COLLECTIONS.USERS && !rawData.updatedAt) {
+          rawData.updatedAt = op.createdAt || uploadNow;
         }
 
         let finalPayload: Record<string, unknown> = rawData;
@@ -2059,7 +2271,9 @@ export async function processPendingWritesQueue(
 
         if (extraReads > 0) recordCloudRead(extraReads);
 
-        finalPayload = await shrinkMediaFieldsUnderLimit(finalPayload);
+        const retries = op.retryCount || 0;
+        const targetImgMax = retries >= 3 ? 120_000 : retries >= 1 ? 240_000 : FIRESTORE_SAFE_IMAGE_MAX_BYTES;
+        finalPayload = await shrinkMediaFieldsUnderLimit(finalPayload, targetImgMax);
         const deleteFields = finalPayload._deleteFields;
         const deleteNestedSettings = finalPayload._deleteNestedSettingsFields;
         delete finalPayload._deleteFields;
@@ -2083,6 +2297,7 @@ export async function processPendingWritesQueue(
             {
               ...op,
               retryCount: op.retryCount || 0,
+              lastAttemptAt: new Date().toISOString(),
               lastError: 'Cloud connection refreshed — retrying sync',
             },
           ]);
@@ -2093,6 +2308,7 @@ export async function processPendingWritesQueue(
           {
             ...op,
             retryCount: (op.retryCount || 0) + 1,
+            lastAttemptAt: new Date().toISOString(),
             lastError: errMsg,
           },
         ]);
@@ -2490,6 +2706,17 @@ async function offloadInlineFieldsToMedia(
       if (uploadedHashes[spec.mediaDocId] !== hash) {
         uploadedHashes[spec.mediaDocId] = hash;
         hashMapChanged = true;
+        try {
+          const idb = await getIDB();
+          await idb.put(IDB_MEDIA_CACHE_STORE, {
+            id: `${storeId}_${spec.mediaDocId}`,
+            dataUrl: safeVal,
+            hash,
+            updatedAt: new Date().toISOString(),
+          });
+        } catch {
+          // ignore media cache write failure
+        }
         await executeDocWriteOrQueue({
           op: 'set',
           path: `${STORES_COLLECTION}/${storeId}/${SUB_COLLECTIONS.MEDIA}/${spec.mediaDocId}`,
@@ -2520,13 +2747,41 @@ async function offloadInlineFieldsToMedia(
   return next;
 }
 
+const missingMediaCooldownMap = new Map<string, number>();
+
 export async function fetchMediaDocIfMissing(
   storeId: string,
   mediaDocId: string,
   expectedHash?: string
 ): Promise<string | null> {
-  if (!mediaDocId || getQuotaExceededFlag()) return null;
+  if (!mediaDocId) return null;
   const safeStoreId = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const idbKey = `${safeStoreId}_${mediaDocId}`;
+
+  // 1. Check persistent IndexedDB media_cache FIRST (0 Firestore reads across refreshes & logins)
+  try {
+    const idb = await getIDB();
+    const cached = (await idb.get(IDB_MEDIA_CACHE_STORE, idbKey)) as
+      | { id: string; dataUrl?: string; hash?: string }
+      | undefined;
+    if (
+      cached &&
+      typeof cached.dataUrl === 'string' &&
+      cached.dataUrl.length > 0 &&
+      (!expectedHash || cached.hash === expectedHash)
+    ) {
+      return cached.dataUrl;
+    }
+  } catch {
+    // ignore IDB cache read error and fall back
+  }
+
+  if (getQuotaExceededFlag()) return null;
+  const missAt = missingMediaCooldownMap.get(idbKey) || 0;
+  if (missAt > 0 && Date.now() - missAt < 15 * 60 * 1000) {
+    return null;
+  }
+
   const cacheKey = `${safeStoreId}/${mediaDocId}/${expectedHash || ''}`;
   const existing = inFlightMediaFetchMap.get(cacheKey);
   if (existing) return existing;
@@ -2538,17 +2793,32 @@ export async function fetchMediaDocIfMissing(
       const ref = doc(db, STORES_COLLECTION, safeStoreId, SUB_COLLECTIONS.MEDIA, mediaDocId);
       const snap = await getDoc(ref);
       if (!snap.metadata?.fromCache) recordCloudRead(estimateReadUnits(snap.exists() ? snap.data() : {}));
-      if (!snap.exists()) return null;
+      if (!snap.exists()) {
+        missingMediaCooldownMap.set(idbKey, Date.now());
+        return null;
+      }
       const dataUrl = snap.data()?.dataUrl;
       if (typeof dataUrl === 'string' && dataUrl.length > 0) {
         const uploadedHashes = getUploadedMediaHashesMap(safeStoreId);
-        const h = snap.data()?.hash || computeMediaHash(dataUrl);
+        const h = String(snap.data()?.hash || computeMediaHash(dataUrl) || '');
         if (h) {
-          uploadedHashes[mediaDocId] = String(h);
+          uploadedHashes[mediaDocId] = h;
           saveUploadedMediaHashesMap(safeStoreId, uploadedHashes);
+        }
+        try {
+          const idb = await getIDB();
+          await idb.put(IDB_MEDIA_CACHE_STORE, {
+            id: idbKey,
+            dataUrl,
+            hash: h,
+            updatedAt: new Date().toISOString(),
+          });
+        } catch {
+          // ignore IDB media cache put failure
         }
         return dataUrl;
       }
+      missingMediaCooldownMap.set(idbKey, Date.now());
       return null;
     } catch (err) {
       if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'read');
@@ -2567,7 +2837,8 @@ export async function fetchMediaDocIfMissing(
 }
 
 export async function fetchBrandLogosIfMissing(
-  storeId?: string
+  storeId?: string,
+  expectedHash?: string
 ): Promise<{
   logo?: string;
   shopLogo?: string;
@@ -2575,9 +2846,42 @@ export async function fetchBrandLogosIfMissing(
   loginPageLogo?: string;
   brandLogosHash?: string;
 } | null> {
+  const safeStoreId = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const idbKey = `${safeStoreId}_BRAND_LOGOS`;
+
+  try {
+    const idb = await getIDB();
+    const cached = (await idb.get(IDB_MEDIA_CACHE_STORE, idbKey)) as
+      | {
+          id: string;
+          logo?: string;
+          shopLogo?: string;
+          invoiceLogo?: string;
+          loginPageLogo?: string;
+          brandLogosHash?: string;
+        }
+      | undefined;
+    if (
+      cached &&
+      (!expectedHash || cached.brandLogosHash === expectedHash) &&
+      (cached.logo || cached.shopLogo || cached.invoiceLogo || cached.loginPageLogo)
+    ) {
+      return {
+        logo: cached.logo,
+        shopLogo: cached.shopLogo,
+        invoiceLogo: cached.invoiceLogo,
+        loginPageLogo: cached.loginPageLogo,
+        brandLogosHash: cached.brandLogosHash,
+      };
+    }
+  } catch {
+    // ignore
+  }
+
   if (getQuotaExceededFlag()) return null;
   if (inFlightBrandLogosFetch) return inFlightBrandLogosFetch;
-  const safeStoreId = toValidFirestoreDocId(storeId || currentActiveStoreId || DEFAULT_STORE_ID, 'STR');
+  const missAt = missingMediaCooldownMap.get(idbKey) || 0;
+  if (missAt > 0 && Date.now() - missAt < 15 * 60 * 1000) return null;
 
   inFlightBrandLogosFetch = (async () => {
     try {
@@ -2586,15 +2890,29 @@ export async function fetchBrandLogosIfMissing(
       const ref = doc(db, STORES_COLLECTION, safeStoreId, SUB_COLLECTIONS.MEDIA, 'BRAND_LOGOS');
       const snap = await getDoc(ref);
       if (!snap.metadata?.fromCache) recordCloudRead(estimateReadUnits(snap.exists() ? snap.data() : {}));
-      if (!snap.exists()) return null;
+      if (!snap.exists()) {
+        missingMediaCooldownMap.set(idbKey, Date.now());
+        return null;
+      }
       const d = snap.data() as Record<string, unknown>;
-      return {
+      const result = {
         logo: typeof d.logo === 'string' ? d.logo : undefined,
         shopLogo: typeof d.shopLogo === 'string' ? d.shopLogo : undefined,
         invoiceLogo: typeof d.invoiceLogo === 'string' ? d.invoiceLogo : undefined,
         loginPageLogo: typeof d.loginPageLogo === 'string' ? d.loginPageLogo : undefined,
         brandLogosHash: typeof d.brandLogosHash === 'string' ? d.brandLogosHash : undefined,
       };
+      try {
+        const idb = await getIDB();
+        await idb.put(IDB_MEDIA_CACHE_STORE, {
+          id: idbKey,
+          ...result,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch {
+        // ignore
+      }
+      return result;
     } catch (err) {
       if (isQuotaError(err)) setQuotaExceededFlag(true, err, 'read');
       return null;
@@ -3835,7 +4153,10 @@ export async function loadAppDataFromFirestoreWithMeta(
       fetchSubSnap(heavySubQuery(SUB_COLLECTIONS.KHATA)),
       fetchSubSnap(lightSubQuery(SUB_COLLECTIONS.EXPENSES)),
       fetchSubSnap(activitiesQuery).catch(() =>
-        fetchSubSnap(collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES), true)
+        fetchSubSnap(
+          query(collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.ACTIVITIES), limit(25)),
+          true
+        )
       ),
       isFullSnapshot
         ? fetchSubSnap(collection(db, STORES_COLLECTION, storeId, SUB_COLLECTIONS.USERS), true)
@@ -3965,6 +4286,7 @@ export async function loadAppDataFromFirestoreWithMeta(
 
     if (fromServer || anySubFromServer) {
       fromServer = true;
+      writePersistedLastParityAt(storeId, Date.now());
       if (maxServerDocMs > 0) {
         setStoreSyncBaselineIso(storeId, new Date(maxServerDocMs).toISOString());
       } else if (isFullSnapshot) {
@@ -4967,7 +5289,7 @@ export function mergeAppData(local: AppData, remote: Partial<AppData>): AppData 
     return tA >= tB ? a : b;
   };
 
-  return {
+  const mergedResult: AppData = {
     ...local,
     ...remote,
     currentUser: local.currentUser ?? remote.currentUser,
@@ -5108,6 +5430,9 @@ export function mergeAppData(local: AppData, remote: Partial<AppData>): AppData 
       act => act.updatedAt || act.timestamp
     ),
   };
+  return canonicalizeUsedCategoriesData(
+    mergedResult
+  ).nextData as AppData;
 }
 
 // ==================== MANUAL RECOVERY UTILITY (RESPECTS TOMBSTONES) ====================
@@ -5410,13 +5735,17 @@ export async function enqueuePreservedLocalSalesIfMissingFromCloud(
     lastError: string;
   }> = [];
 
+  const pendingList = await getPendingWrites().catch(() => [] as PendingWriteOp[]);
+  const pendingPaths = new Set(pendingList.map(op => op.path));
   const now = new Date().toISOString();
   for (const sale of missingSales) {
     const saleDocId = toValidFirestoreDocId(sale.invNo, 'INV');
+    const salePath = `${STORES_COLLECTION}/${sid}/${SUB_COLLECTIONS.SALES}/${saleDocId}`;
+    if (pendingPaths.has(salePath)) continue;
     entries.push({
       op: 'set',
-      path: `${STORES_COLLECTION}/${sid}/${SUB_COLLECTIONS.SALES}/${saleDocId}`,
-      data: sanitizeForFirestore({ ...sale, updatedAt: now }) as Record<string, unknown>,
+      path: salePath,
+      data: sanitizeForFirestore({ ...sale, updatedAt: sale.updatedAt || sale.date || now }) as Record<string, unknown>,
       merge: true,
       lastError: 'Recovered offline sale queued for cloud sync',
     });
@@ -5427,9 +5756,11 @@ export async function enqueuePreservedLocalSalesIfMissingFromCloud(
     const rInv = remoteInvMap.get(inv.id);
     if (rInv && parseTimeMs(inv.updatedAt || inv.createdAt) > parseTimeMs(rInv.updatedAt || rInv.createdAt)) {
       const invId = toValidFirestoreDocId(inv.id, 'STK');
+      const invPath = `${STORES_COLLECTION}/${sid}/${SUB_COLLECTIONS.INVENTORY}/${invId}`;
+      if (pendingPaths.has(invPath)) continue;
       entries.push({
         op: 'set',
-        path: `${STORES_COLLECTION}/${sid}/${SUB_COLLECTIONS.INVENTORY}/${invId}`,
+        path: invPath,
         data: sanitizeForFirestore({
           qty: inv.qty,
           imeis: inv.imeis || [],
@@ -5443,8 +5774,10 @@ export async function enqueuePreservedLocalSalesIfMissingFromCloud(
     }
   }
 
-  await enqueuePendingWritesBatch(entries, true);
-  processPendingWritesQueue().catch(() => {});
+  if (entries.length > 0) {
+    await enqueuePendingWritesBatch(entries, true);
+    processPendingWritesQueue().catch(() => {});
+  }
 }
 
 // ==================== STARTUP INITIALIZATION ====================
@@ -6072,8 +6405,8 @@ export interface CloudParityReconcileResult {
   skippedReason?: string;
 }
 
-const PARITY_COOLDOWN_MS = 20 * 60 * 1000;
-const PARITY_SIG_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const PARITY_COOLDOWN_MS = 60 * 60 * 1000;
+const PARITY_SIG_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const PARITY_LAST_AT_PREFIX = 'MOBILE_POS_PARITY_LAST_AT_';
 const PARITY_SIG_MAP_PREFIX = 'MOBILE_POS_PARITY_SIG_';
 const inFlightParityByStore = new Map<string, Promise<CloudParityReconcileResult>>();
@@ -6260,6 +6593,9 @@ export async function reconcileStoreWithCloudParity(
         return noOp('quota_exceeded_after_flush');
       }
       const remainingPendingOps = await getPendingWrites().catch(() => [] as PendingWriteOp[]);
+      if (!options?.force && remainingPendingOps.length > 0) {
+        return noOp('pending_queue_active');
+      }
       const remainingPendingPaths = new Set(remainingPendingOps.map(op => op.path));
       const pendingSubCols = new Set(
         remainingPendingOps
@@ -6469,12 +6805,17 @@ export async function reconcileStoreWithCloudParity(
         : Date.now() - 7 * 24 * 60 * 60 * 1000;
       const deltaWindowIso = new Date(Math.max(0, deltaWindowMs)).toISOString();
 
-      // Step D: Reconcile mismatched collections using bounded queries (or zero-read upload if cloudCount === 0)
+      // Step D: Reconcile mismatched collections (background checks avoid multi-collection reads unless cloudCount === 0 or explicit manual sync)
       for (const entry of specsToReconcile) {
         const { spec, cloudCount } = entry;
         if ((typeof navigator !== 'undefined' && !navigator.onLine) || getQuotaExceededFlag()) {
           hadReadError = true;
           break;
+        }
+        if (!options?.force && !allowFullScan && cloudCount > 0) {
+          const localSize = localMapBySpec.get(spec.key)?.size || 0;
+          sigMap.set(spec.key, { sig: `${cloudCount}:${localSize}`, at: Date.now() });
+          continue;
         }
         checkedCollections++;
 
@@ -6566,11 +6907,12 @@ export async function reconcileStoreWithCloudParity(
 
           if (!cloudItem) {
             if (!boundedMode || localMs >= deltaWindowMs) {
+              const stableTs = spec.getTime(localItem) || nowIso;
               toUpload.push({
                 docId,
                 path: docPath,
-                payload: { ...localItem, updatedAt: nowIso },
-                localMergedItem: { ...localItem, updatedAt: nowIso },
+                payload: { ...localItem, updatedAt: stableTs },
+                localMergedItem: { ...localItem, updatedAt: stableTs },
               });
             }
             continue;

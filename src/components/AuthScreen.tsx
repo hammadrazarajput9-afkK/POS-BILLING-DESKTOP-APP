@@ -20,6 +20,7 @@ import { UserAccount, UserRole, ShopSettings } from '../types';
 import { useToast } from './Toast';
 import { generateTotpSetup, verifyTotpCode, TotpSetupResult } from '../utils/totp';
 import { saveUserToFirestore, fetchLiveUsersFromFirestore } from '../utils/storage';
+import { getQuotaExceededFlag } from '../utils/firebase';
 
 interface AuthScreenProps {
   existingUsers: UserAccount[];
@@ -59,7 +60,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     } catch {
       // ignore
     }
-    if (recentlySynced) {
+    if (recentlySynced || getQuotaExceededFlag()) {
       return () => {
         isMounted = false;
       };

@@ -256,16 +256,34 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
   const archivedCount = archivedUsedEntries.length;
 
   const usedCategoryList = useMemo(() => {
-    const catSet = new Set<string>();
+    const map = new Map<string, string>();
+    const normalizeKey = (s?: string) =>
+      String(s || '')
+        .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+        .replace(/[\s\u00A0]+/g, ' ')
+        .trim()
+        .toLowerCase();
+    const cleanLabel = (s?: string) =>
+      String(s || '')
+        .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+        .replace(/[\s\u00A0]+/g, ' ')
+        .trim();
+
     categories.forEach(c => {
       if (isUsedCategory(c)) {
-        catSet.add(c);
+        const cleaned = cleanLabel(c);
+        const key = normalizeKey(cleaned);
+        if (cleaned && !map.has(key)) map.set(key, cleaned);
       }
     });
     allUsedItems.forEach(i => {
-      if (i.category) catSet.add(i.category);
+      if (i.category) {
+        const cleaned = cleanLabel(i.category);
+        const key = normalizeKey(cleaned);
+        if (cleaned && !map.has(key)) map.set(key, cleaned);
+      }
     });
-    return Array.from(catSet);
+    return Array.from(map.values());
   }, [categories, allUsedItems]);
 
   // Top KPI totals across active used stock
@@ -379,14 +397,22 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
     );
   }, [allUsedEntries]);
 
+  const normUsedCat = (s?: string) =>
+    String(s || '')
+      .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
+      .replace(/[\s\u00A0]+/g, ' ')
+      .trim()
+      .toLowerCase();
+
   const filteredCustomerGroups = useMemo(() => {
+    const filterKey = normUsedCat(categoryFilter);
     const base =
       categoryFilter === 'ALL'
         ? customerDirectory
         : customerDirectory
             .map(group => {
               const matchingEntries = group.entries.filter(
-                e => (e.item.category || '').toLowerCase() === categoryFilter.toLowerCase()
+                e => normUsedCat(e.item.category) === filterKey
               );
               if (matchingEntries.length === 0) return null;
               return {
@@ -420,13 +446,14 @@ export const UsedMobilesModal: React.FC<UsedMobilesModalProps> = ({
 
   const filteredEntries = useMemo(() => {
     const source = subTab === 'archived' ? archivedUsedEntries : activeUsedEntries;
+    const filterKey = normUsedCat(categoryFilter);
     const base = source.filter(entry => {
       if (subTab === 'repairable' && !entry.repairable) return false;
       if (subTab === 'low' && entry.qty > 1) return false;
 
       if (
         categoryFilter !== 'ALL' &&
-        (entry.item.category || '').toLowerCase() !== categoryFilter.toLowerCase()
+        normUsedCat(entry.item.category) !== filterKey
       ) {
         return false;
       }

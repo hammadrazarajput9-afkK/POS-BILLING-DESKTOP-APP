@@ -181,110 +181,114 @@ export const MobileHomeLauncher: React.FC<MobileHomeLauncherProps> = React.memo(
     <div className="relative h-full w-full flex flex-col justify-between gap-2.5 overflow-y-auto select-none px-1.5 py-2 pb-20">
 
       {/* Section 1: Quick Actions (Sale, Party, Khata, Daily Closing) */}
-      <div className="relative z-10 space-y-1.5 shrink-0">
-        <div className="flex items-center justify-between px-1.5">
-          <span className="text-[11px] font-extrabold tracking-wider uppercase text-slate-500/90 dark:text-neutral-400">
-            Quick Actions
-          </span>
-        </div>
+      {(() => {
+        const quickActionCount = [
+          effectivePerms.canCreateSale,
+          effectivePerms.canManagePurchases,
+          effectivePerms.canManageKhata,
+          effectivePerms.canManageDailyClosing,
+        ].filter(Boolean).length;
+        if (quickActionCount === 0) return null;
+        const quickActionGridCols =
+          quickActionCount >= 4
+            ? 'grid-cols-4 gap-2'
+            : quickActionCount === 3
+            ? 'grid-cols-3 gap-2.5'
+            : quickActionCount === 2
+            ? 'grid-cols-2 gap-3 max-w-[260px]'
+            : 'grid-cols-1 max-w-[120px]';
 
-        <div className="grid grid-cols-2 gap-2.5">
-          {/* 1. Sale (POS & Billing) */}
-          {effectivePerms.canCreateSale && (
-            <button
-              type="button"
-              onClick={() => onSelectTab('pos')}
-              className="ios-liquid-hero ios-liquid-sheen-layer relative overflow-hidden bg-gradient-to-br from-blue-500/88 via-blue-600/82 to-indigo-700/90 text-white rounded-[22px] px-3 py-2.5 flex items-center gap-2.5 h-[60px] text-left cursor-pointer"
-            >
-              <div
-                className="absolute -right-5 -bottom-5 w-24 h-24 rounded-full pointer-events-none"
-                style={{ background: 'radial-gradient(circle, rgba(255,255,255,0.22) 0%, transparent 70%)' }}
-              />
-              <div className="w-9 h-9 rounded-[14px] bg-white/22 border border-white/35 flex items-center justify-center shrink-0 shadow-inner">
-                <ShoppingCart className="w-4.5 h-4.5 text-white" />
-              </div>
-              <div className="min-w-0 flex-1 relative z-10">
-                <span className="block text-[13px] font-black leading-tight tracking-tight truncate">
-                  Sale
-                </span>
-                <span className="block text-[10px] font-semibold text-blue-50/90 truncate mt-0.5">
-                  POS &amp; Billing
-                </span>
-              </div>
-              <ChevronRight className="w-3.5 h-3.5 text-white/75 shrink-0 relative z-10" />
-            </button>
-          )}
+        return (
+          <div className="relative z-10 space-y-1.5 shrink-0">
+            <div className="flex items-center justify-between px-1.5">
+              <span className="text-[11px] font-extrabold tracking-wider uppercase text-slate-500/90 dark:text-neutral-400">
+                Quick Actions
+              </span>
+            </div>
 
-          {/* 2. Party (Stock Inward) */}
-          {effectivePerms.canManagePurchases && (
-            <button
-              type="button"
-              onClick={() => onSelectTab('purchases')}
-              className="ios-liquid-glass relative overflow-hidden rounded-[22px] px-3 py-2.5 flex items-center gap-2.5 h-[60px] text-left cursor-pointer"
-            >
-              <div className="absolute inset-0 bg-gradient-to-br from-amber-400/18 via-transparent to-transparent pointer-events-none" />
-              <div className="w-9 h-9 rounded-[14px] bg-gradient-to-br from-amber-400/90 to-orange-500/95 text-white border border-white/40 shadow-md shadow-amber-500/25 flex items-center justify-center shrink-0 relative z-10">
-                <Truck className="w-4.5 h-4.5 text-white" />
-              </div>
-              <div className="min-w-0 flex-1 relative z-10">
-                <span className="block text-[13px] font-black text-slate-900 dark:text-white leading-tight tracking-tight truncate">
-                  Party
-                </span>
-                <span className="block text-[10px] font-semibold text-slate-600/90 dark:text-neutral-400 truncate mt-0.5">
-                  Stock Inward
-                </span>
-              </div>
-              <ChevronRight className="w-3.5 h-3.5 text-amber-600/75 shrink-0 relative z-10" />
-            </button>
-          )}
+            <div className={`grid ${quickActionGridCols}`}>
+              {/* 1. Sale (POS & Billing) */}
+              {effectivePerms.canCreateSale && (
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('pos')}
+                  className="ios-liquid-hero ios-liquid-sheen-layer aspect-square relative overflow-hidden bg-gradient-to-br from-blue-500/90 via-blue-600/86 to-indigo-700/92 text-white rounded-[20px] p-1.5 sm:p-2 flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer"
+                >
+                  <div
+                    className="absolute -right-4 -bottom-4 w-20 h-20 rounded-full pointer-events-none"
+                    style={{ background: 'radial-gradient(circle, rgba(255,255,255,0.24) 0%, transparent 70%)' }}
+                  />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-[13px] bg-white/22 border border-white/35 flex items-center justify-center shrink-0 shadow-inner relative z-10">
+                    <ShoppingCart className="w-4.5 h-4.5 text-white" />
+                  </div>
+                  <div className="min-w-0 w-full relative z-10">
+                    <span className="block text-[11px] sm:text-xs font-black leading-tight tracking-tight truncate">
+                      Sale
+                    </span>
+                  </div>
+                </button>
+              )}
 
-          {/* 3. Khata (Customer & Party Ledger) */}
-          {effectivePerms.canManageKhata && (
-            <button
-              type="button"
-              onClick={() => onSelectTab('khata')}
-              className="ios-liquid-glass relative overflow-hidden rounded-[22px] px-3 py-2.5 flex items-center gap-2.5 h-[60px] text-left cursor-pointer"
-            >
-              <div className="absolute inset-0 bg-gradient-to-br from-emerald-400/18 via-transparent to-transparent pointer-events-none" />
-              <div className="w-9 h-9 rounded-[14px] bg-gradient-to-br from-emerald-400/90 to-teal-600/95 text-white border border-white/40 shadow-md shadow-emerald-500/25 flex items-center justify-center shrink-0 relative z-10">
-                <BookOpen className="w-4.5 h-4.5 text-white" />
-              </div>
-              <div className="min-w-0 flex-1 relative z-10">
-                <span className="block text-[13px] font-black text-slate-900 dark:text-white leading-tight tracking-tight truncate">
-                  Khata
-                </span>
-                <span className="block text-[10px] font-semibold text-slate-600/90 dark:text-neutral-400 truncate mt-0.5">
-                  Party Ledger
-                </span>
-              </div>
-              <ChevronRight className="w-3.5 h-3.5 text-emerald-600/75 shrink-0 relative z-10" />
-            </button>
-          )}
+              {/* 2. Party (Stock Inward) */}
+              {effectivePerms.canManagePurchases && (
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('purchases')}
+                  className="ios-liquid-glass aspect-square relative overflow-hidden rounded-[20px] p-1.5 sm:p-2 flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer"
+                >
+                  <div className="absolute inset-0 bg-gradient-to-br from-amber-400/20 via-transparent to-transparent pointer-events-none" />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-[13px] bg-gradient-to-br from-amber-400/90 to-orange-500/95 text-white border border-white/40 shadow-md shadow-amber-500/25 flex items-center justify-center shrink-0 relative z-10">
+                    <Truck className="w-4.5 h-4.5 text-white" />
+                  </div>
+                  <div className="min-w-0 w-full relative z-10">
+                    <span className="block text-[11px] sm:text-xs font-black text-slate-900 dark:text-white leading-tight tracking-tight truncate">
+                      Party
+                    </span>
+                  </div>
+                </button>
+              )}
 
-          {/* 4. Daily Closing (Cash & Digital Tally) */}
-          {effectivePerms.canManageDailyClosing && (
-            <button
-              type="button"
-              onClick={() => onSelectTab('dailyClosing')}
-              className="ios-liquid-glass relative overflow-hidden rounded-[22px] px-3 py-2.5 flex items-center gap-2.5 h-[60px] text-left cursor-pointer"
-            >
-              <div className="absolute inset-0 bg-gradient-to-br from-indigo-400/18 via-transparent to-transparent pointer-events-none" />
-              <div className="w-9 h-9 rounded-[14px] bg-gradient-to-br from-indigo-400/90 to-purple-600/95 text-white border border-white/40 shadow-md shadow-indigo-500/25 flex items-center justify-center shrink-0 relative z-10">
-                <Calculator className="w-4.5 h-4.5 text-white" />
-              </div>
-              <div className="min-w-0 flex-1 relative z-10">
-                <span className="block text-[13px] font-black text-slate-900 dark:text-white leading-tight tracking-tight truncate">
-                  Daily Closing
-                </span>
-                <span className="block text-[10px] font-semibold text-slate-600/90 dark:text-neutral-400 truncate mt-0.5">
-                  Cash &amp; Digital
-                </span>
-              </div>
-              <ChevronRight className="w-3.5 h-3.5 text-indigo-600/75 shrink-0 relative z-10" />
-            </button>
-          )}
-        </div>
-      </div>
+              {/* 3. Khata (Customer & Party Ledger) */}
+              {effectivePerms.canManageKhata && (
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('khata')}
+                  className="ios-liquid-glass aspect-square relative overflow-hidden rounded-[20px] p-1.5 sm:p-2 flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer"
+                >
+                  <div className="absolute inset-0 bg-gradient-to-br from-emerald-400/20 via-transparent to-transparent pointer-events-none" />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-[13px] bg-gradient-to-br from-emerald-400/90 to-teal-600/95 text-white border border-white/40 shadow-md shadow-emerald-500/25 flex items-center justify-center shrink-0 relative z-10">
+                    <BookOpen className="w-4.5 h-4.5 text-white" />
+                  </div>
+                  <div className="min-w-0 w-full relative z-10">
+                    <span className="block text-[11px] sm:text-xs font-black text-slate-900 dark:text-white leading-tight tracking-tight truncate">
+                      Khata
+                    </span>
+                  </div>
+                </button>
+              )}
+
+              {/* 4. Daily Closing (Cash & Digital Tally) */}
+              {effectivePerms.canManageDailyClosing && (
+                <button
+                  type="button"
+                  onClick={() => onSelectTab('dailyClosing')}
+                  className="ios-liquid-glass aspect-square relative overflow-hidden rounded-[20px] p-1.5 sm:p-2 flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer"
+                >
+                  <div className="absolute inset-0 bg-gradient-to-br from-indigo-400/20 via-transparent to-transparent pointer-events-none" />
+                  <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-[13px] bg-gradient-to-br from-indigo-400/90 to-purple-600/95 text-white border border-white/40 shadow-md shadow-indigo-500/25 flex items-center justify-center shrink-0 relative z-10">
+                    <Calculator className="w-4.5 h-4.5 text-white" />
+                  </div>
+                  <div className="min-w-0 w-full relative z-10">
+                    <span className="block text-[11px] sm:text-xs font-black text-slate-900 dark:text-white leading-tight tracking-tight truncate">
+                      Closing
+                    </span>
+                  </div>
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Used Mobile Box (Opens full screen inventory view of used mobiles + Add shortcut) */}
       {effectivePerms.canViewUsedMobiles !== false && (

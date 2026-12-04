@@ -43,6 +43,8 @@ import {
   getActiveSoldImeiMap,
   isUsedCategory,
   resolveUsedCategoryName,
+  cleanCategoryDisplayName,
+  normalizeCategoryKey,
   validatePriceHierarchy,
   MAX_SINGLE_IMEI_LENGTH,
 } from '../utils/imeiManager';
@@ -166,7 +168,11 @@ export const getLastSelectedCategory = (categories: string[]): string => {
   try {
     const saved = localStorage.getItem(LAST_SELECTED_CAT_KEY);
     if (saved && categories) {
-      const match = categories.find(c => c.trim().toLowerCase() === saved.trim().toLowerCase());
+      if (isUsedCategory(saved)) {
+        return resolveUsedCategoryName(categories, saved);
+      }
+      const targetKey = normalizeCategoryKey(saved);
+      const match = categories.find(c => normalizeCategoryKey(c) === targetKey);
       if (match) return match;
     }
   } catch {
@@ -374,6 +380,8 @@ export const StockModal: React.FC<StockModalProps> = ({
   const [color, setColor] = useState('');
   const [itemNote, setItemNote] = useState('');
   const [itemCondition, setItemCondition] = useState('');
+  const [itemRepairCost, setItemRepairCost] = useState<number | ''>('');
+  const [itemRepairNote, setItemRepairNote] = useState('');
   const [purchasedFrom, setPurchasedFrom] = useState('');
   const [purchasedPhone, setPurchasedPhone] = useState('');
   const [purchasedCustomerImage, setPurchasedCustomerImage] = useState('');
@@ -530,12 +538,14 @@ export const StockModal: React.FC<StockModalProps> = ({
         // Clean base name without parenthetical specs or color (e.g. "Infinix Note 40 (Black)" -> "Infinix Note 40")
         const cleanBaseName = editItem.name.replace(/\s*\([^)]*\)\s*$/, '').trim();
         setName(cleanBaseName || editItem.name);
-        const cleanCat = (editItem.category || '').trim();
+        const cleanCat = cleanCategoryDisplayName(editItem.category);
+        const cleanCatKey = normalizeCategoryKey(cleanCat);
         const resolvedEditCategory =
           !cleanCat
             ? categories[0] || ''
-            : categories.find(c => c === cleanCat) ||
-              categories.find(c => c.trim().toLowerCase() === cleanCat.toLowerCase()) ||
+            : (isUsedCategory(cleanCat) ? resolveUsedCategoryName(categories, cleanCat) : undefined) ||
+              categories.find(c => c === cleanCat) ||
+              categories.find(c => normalizeCategoryKey(c) === cleanCatKey) ||
               (isKeypadCategory(cleanCat) ? categories.find(c => isKeypadCategory(c)) : undefined) ||
               (isAndroidCategory(cleanCat) ? categories.find(c => isAndroidCategory(c)) : undefined) ||
               cleanCat;
@@ -550,6 +560,14 @@ export const StockModal: React.FC<StockModalProps> = ({
         setColor(editItem.color || '');
         setItemNote(editItem.note || '');
         setItemCondition(editItem.condition || '');
+        setItemRepairCost(
+          editItem.repairCost !== undefined
+            ? editItem.repairCost
+            : editItem.usedPurchaseHistory?.[0]?.repairCost !== undefined
+            ? editItem.usedPurchaseHistory[0].repairCost
+            : ''
+        );
+        setItemRepairNote(editItem.repairNote || editItem.usedPurchaseHistory?.[0]?.repairNote || '');
         setPurchasedFrom(editItem.purchasedFrom || '');
         setPurchasedPhone(editItem.purchasedPhone || '');
         setPurchasedCustomerImage(editItem.purchasedCustomerImage || '');
@@ -599,6 +617,13 @@ export const StockModal: React.FC<StockModalProps> = ({
                 ...v,
                 note: v.note || '',
                 condition: v.condition || editItem.condition || '',
+                repairCost:
+                  v.repairCost !== undefined
+                    ? v.repairCost
+                    : editItem.repairCost !== undefined
+                    ? editItem.repairCost
+                    : '',
+                repairNote: v.repairNote || editItem.repairNote || '',
                 costPrice: v.autoCostPrice && !(Number(v.costPrice) > 0) ? '' : v.costPrice,
                 wholesalePrice:
                   v.autoWholesalePrice && !(Number(v.wholesalePrice) > 0)
@@ -628,6 +653,8 @@ export const StockModal: React.FC<StockModalProps> = ({
             color: editItem.color || parenColor || '',
             note: editItem.note || '',
             condition: editItem.condition || '',
+            repairCost: editItem.repairCost !== undefined ? editItem.repairCost : '',
+            repairNote: editItem.repairNote || '',
             costPrice: editItem.costPrice,
             wholesalePrice: editItem.wholesalePrice !== undefined ? editItem.wholesalePrice : '',
             salePrice: editItem.salePrice,
@@ -642,7 +669,8 @@ export const StockModal: React.FC<StockModalProps> = ({
         const resolvedInitialCat = initialCategory
           ? isUsedCategory(initialCategory)
             ? resolveUsedCategoryName(categories, initialCategory)
-            : categories.find(c => c.trim().toLowerCase() === initialCategory.trim().toLowerCase()) || initialCategory
+            : categories.find(c => normalizeCategoryKey(c) === normalizeCategoryKey(initialCategory)) ||
+              cleanCategoryDisplayName(initialCategory)
           : getLastSelectedCategory(categories);
         setUsedModelSuggestOpen(false);
         const hasMeaningfulDraft = Boolean(
@@ -665,6 +693,8 @@ export const StockModal: React.FC<StockModalProps> = ({
         setColor('');
         setItemNote(draftData.note || '');
         setItemCondition('');
+        setItemRepairCost('');
+        setItemRepairNote('');
         setPurchasedFrom(hasMeaningfulDraft ? draftData.purchasedFrom || '' : '');
         setPurchasedPhone(hasMeaningfulDraft ? draftData.purchasedPhone || '' : '');
         setPurchasedCustomerImage(hasMeaningfulDraft ? draftData.purchasedCustomerImage || '' : '');
@@ -1384,15 +1414,16 @@ export const StockModal: React.FC<StockModalProps> = ({
 
   const handleSaveNewCategory = (e: React.MouseEvent) => {
     e.preventDefault();
-    const trimmed = newCategoryName.trim();
+    const trimmed = cleanCategoryDisplayName(newCategoryName);
     if (!trimmed) {
       showToast('Please enter category name', 'warning');
       return;
     }
 
-    if (categories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+    const existingMatch = categories.find(c => normalizeCategoryKey(c) === normalizeCategoryKey(trimmed));
+    if (existingMatch) {
       showToast('Category already exists', 'info');
-      handleSelectCategory(trimmed);
+      handleSelectCategory(existingMatch);
       setIsCreatingCategory(false);
       setNewCategoryName('');
       return;
@@ -1407,7 +1438,7 @@ export const StockModal: React.FC<StockModalProps> = ({
 
   const handleSaveEditedCategory = (e: React.MouseEvent | React.KeyboardEvent) => {
     e.preventDefault();
-    const trimmed = editCategoryName.trim();
+    const trimmed = cleanCategoryDisplayName(editCategoryName);
     if (!trimmed) {
       showToast('Category name cannot be empty', 'warning');
       return;
@@ -1416,7 +1447,13 @@ export const StockModal: React.FC<StockModalProps> = ({
       setIsEditingCategory(false);
       return;
     }
-    if (categories.some(c => c.toLowerCase() === trimmed.toLowerCase() && c.toLowerCase() !== category.toLowerCase())) {
+    if (
+      categories.some(
+        c =>
+          normalizeCategoryKey(c) === normalizeCategoryKey(trimmed) &&
+          normalizeCategoryKey(c) !== normalizeCategoryKey(category)
+      )
+    ) {
       showToast('Category already exists', 'info');
       return;
     }
@@ -1468,17 +1505,21 @@ export const StockModal: React.FC<StockModalProps> = ({
       }
     }
 
-    // Ensure selected category only creates in DB on explicit save if no case-insensitive match exists
-    const matchedDbCategory = categories.find(
-      c => c.trim().toLowerCase() === (category || '').trim().toLowerCase()
-    );
-    const finalCategory = matchedDbCategory || (isUsedCategory(category) ? resolveUsedCategoryName(categories, category) : category.trim());
+    // Ensure selected category only creates in DB on explicit save if no normalized match exists
+    const cleanSelectedCat = cleanCategoryDisplayName(category);
+    const matchedDbCategory = isUsedCategory(cleanSelectedCat)
+      ? categories.find(c => isUsedCategory(c) && normalizeCategoryKey(c) === normalizeCategoryKey(cleanSelectedCat)) ||
+        resolveUsedCategoryName(categories, cleanSelectedCat)
+      : categories.find(c => normalizeCategoryKey(c) === normalizeCategoryKey(cleanSelectedCat));
+    const finalCategory =
+      matchedDbCategory ||
+      (isUsedCategory(cleanSelectedCat) ? resolveUsedCategoryName(categories, cleanSelectedCat) : cleanSelectedCat);
     if (
       finalCategory &&
       !categories.some(c =>
         isUsedCategory(finalCategory)
           ? isUsedCategory(c)
-          : c.trim().toLowerCase() === finalCategory.toLowerCase()
+          : normalizeCategoryKey(c) === normalizeCategoryKey(finalCategory)
       )
     ) {
       onAddCategory(finalCategory);
@@ -1671,29 +1712,40 @@ export const StockModal: React.FC<StockModalProps> = ({
         synchronizedVariants.some(v => v.condition === 'Repairable');
 
       const purchaseTimestamp = new Date().toISOString();
-      const buildUsedHistoryRecordsForVariant = (v: MobileVariant): UsedPurchaseRecord[] => [
-        {
-          id: generateEntityId('UPR'),
-          variantId: v.id,
-          purchasedFrom: purchasedFrom.trim() || undefined,
-          purchasedPhone: purchasedPhone.trim() || undefined,
-          purchasedCnic: purchasedCnic.trim() || undefined,
-          purchasedCustomerImage: purchasedCustomerImage || undefined,
-          ram: isAndroid ? v.ram : undefined,
-          storage: isAndroid ? v.storage : undefined,
-          color: v.color?.trim() || undefined,
-          condition: v.condition?.trim() || itemCondition.trim() || undefined,
-          imei: (v.imeis || []).map(s => s.trim()).filter(Boolean).join(', ') || undefined,
-          costPrice: Number(v.costPrice) || 0,
-          wholesalePrice:
-            v.wholesalePrice !== '' && v.wholesalePrice !== undefined
-              ? Number(v.wholesalePrice)
-              : undefined,
-          salePrice: Number(v.salePrice) || 0,
-          note: v.note?.trim() || itemNote.trim() || undefined,
-          purchasedAt: purchaseTimestamp,
-        },
-      ];
+      const buildUsedHistoryRecordsForVariant = (v: MobileVariant): UsedPurchaseRecord[] => {
+        const vRepair =
+          v.repairCost !== '' && v.repairCost !== undefined
+            ? Number(v.repairCost) || 0
+            : itemRepairCost !== '' && itemRepairCost !== undefined
+            ? Number(itemRepairCost) || 0
+            : 0;
+        const vRepairNote = (v.repairNote || itemRepairNote || '').trim() || undefined;
+        return [
+          {
+            id: generateEntityId('UPR'),
+            variantId: v.id,
+            purchasedFrom: purchasedFrom.trim() || undefined,
+            purchasedPhone: purchasedPhone.trim() || undefined,
+            purchasedCnic: purchasedCnic.trim() || undefined,
+            purchasedCustomerImage: purchasedCustomerImage || undefined,
+            ram: isAndroid ? v.ram : undefined,
+            storage: isAndroid ? v.storage : undefined,
+            color: v.color?.trim() || undefined,
+            condition: v.condition?.trim() || itemCondition.trim() || undefined,
+            imei: (v.imeis || []).map(s => s.trim()).filter(Boolean).join(', ') || undefined,
+            costPrice: Number(v.costPrice) || 0,
+            wholesalePrice:
+              v.wholesalePrice !== '' && v.wholesalePrice !== undefined
+                ? Number(v.wholesalePrice)
+                : undefined,
+            salePrice: Number(v.salePrice) || 0,
+            note: v.note?.trim() || itemNote.trim() || undefined,
+            repairCost: vRepair > 0 ? vRepair : undefined,
+            repairNote: vRepairNote,
+            purchasedAt: purchaseTimestamp,
+          },
+        ];
+      };
 
       if (!editItem && isUsedCategory(finalCategory) && synchronizedVariants.length > 1) {
         // For Used Mobiles with multiple pieces, save each piece as an independent InventoryItem
@@ -1708,9 +1760,18 @@ export const StockModal: React.FC<StockModalProps> = ({
               : undefined;
           const vQty = Math.max(1, Number(v.qty) || 1);
           const vCond = v.condition?.trim() || itemCondition.trim() || undefined;
+          const vRepairCostVal =
+            v.repairCost !== '' && v.repairCost !== undefined
+              ? Number(v.repairCost) || 0
+              : itemRepairCost !== '' && itemRepairCost !== undefined
+              ? Number(itemRepairCost) || 0
+              : 0;
+          const vRepairNoteVal = (v.repairNote || itemRepairNote || '').trim() || undefined;
           const enrichedVariant: MobileVariant = {
             ...v,
             condition: vCond,
+            repairCost: vRepairCostVal > 0 ? vRepairCostVal : undefined,
+            repairNote: vRepairNoteVal,
             purchasedFrom: purchasedFrom.trim() || undefined,
             purchasedPhone: purchasedPhone.trim() || undefined,
             purchasedCnic: purchasedCnic.trim() || undefined,
@@ -1733,6 +1794,8 @@ export const StockModal: React.FC<StockModalProps> = ({
             color: v.color?.trim() || undefined,
             note: v.note?.trim() || itemNote.trim() || undefined,
             condition: vCond,
+            repairCost: vRepairCostVal > 0 ? vRepairCostVal : undefined,
+            repairNote: vRepairNoteVal,
             purchasedFrom: purchasedFrom.trim() || undefined,
             purchasedPhone: purchasedPhone.trim() || undefined,
             purchasedCustomerImage: purchasedCustomerImage || undefined,
@@ -1751,9 +1814,25 @@ export const StockModal: React.FC<StockModalProps> = ({
           'success'
         );
       } else {
+        const primaryRepairCost =
+          itemRepairCost !== '' && itemRepairCost !== undefined
+            ? Number(itemRepairCost) || 0
+            : synchronizedVariants.reduce((sum, v) => sum + (Number(v.repairCost) || 0), 0);
+        const primaryRepairNote =
+          itemRepairNote.trim() ||
+          synchronizedVariants.map(v => v.repairNote?.trim()).filter(Boolean).join('; ') ||
+          undefined;
         const singleUsedHistory: UsedPurchaseRecord[] | undefined = isUsedCategory(finalCategory)
           ? editItem?.usedPurchaseHistory && editItem.usedPurchaseHistory.length > 0
-            ? editItem.usedPurchaseHistory
+            ? editItem.usedPurchaseHistory.map((h, hIdx) =>
+                hIdx === 0
+                  ? {
+                      ...h,
+                      repairCost: primaryRepairCost > 0 ? primaryRepairCost : h.repairCost,
+                      repairNote: primaryRepairNote || h.repairNote,
+                    }
+                  : h
+              )
             : synchronizedVariants.flatMap(v => buildUsedHistoryRecordsForVariant(v))
           : editItem?.usedPurchaseHistory;
 
@@ -1773,11 +1852,17 @@ export const StockModal: React.FC<StockModalProps> = ({
           color: allColors || undefined,
           note: itemNote.trim() || synchronizedVariants[0]?.note?.trim() || undefined,
           condition: primaryCondition,
+          repairCost: primaryRepairCost > 0 ? primaryRepairCost : undefined,
+          repairNote: primaryRepairNote,
           purchasedFrom: purchasedFrom.trim() || undefined,
           purchasedPhone: purchasedPhone.trim() || undefined,
           purchasedCustomerImage: purchasedCustomerImage || undefined,
           purchasedCnic: purchasedCnic.trim() || undefined,
-          variants: synchronizedVariants,
+          variants: synchronizedVariants.map(v => ({
+            ...v,
+            repairCost: v.repairCost !== '' && v.repairCost !== undefined ? Number(v.repairCost) || 0 : undefined,
+            repairNote: v.repairNote?.trim() || undefined,
+          })),
           usedPurchaseHistory: singleUsedHistory,
         };
 
@@ -1909,9 +1994,19 @@ export const StockModal: React.FC<StockModalProps> = ({
         ? `${name.trim()} (${color.trim()})`
         : name.trim();
 
+      const singleRepairVal = itemRepairCost !== '' && itemRepairCost !== undefined ? Number(itemRepairCost) || 0 : 0;
+      const singleRepairNoteVal = itemRepairNote.trim() || undefined;
       const singleUsedHistory: UsedPurchaseRecord[] | undefined = isUsedCategory(finalCategory)
         ? editItem?.usedPurchaseHistory && editItem.usedPurchaseHistory.length > 0
-          ? editItem.usedPurchaseHistory
+          ? editItem.usedPurchaseHistory.map((h, hIdx) =>
+              hIdx === 0
+                ? {
+                    ...h,
+                    repairCost: singleRepairVal > 0 ? singleRepairVal : h.repairCost,
+                    repairNote: singleRepairNoteVal || h.repairNote,
+                  }
+                : h
+            )
           : [
               {
                 id: generateEntityId('UPR'),
@@ -1926,6 +2021,8 @@ export const StockModal: React.FC<StockModalProps> = ({
                 wholesalePrice: wholesale,
                 salePrice: sale,
                 note: itemNote.trim() || undefined,
+                repairCost: singleRepairVal > 0 ? singleRepairVal : undefined,
+                repairNote: singleRepairNoteVal,
                 purchasedAt: new Date().toISOString(),
               },
             ]
@@ -1949,6 +2046,8 @@ export const StockModal: React.FC<StockModalProps> = ({
           color: color.trim() || undefined,
           note: itemNote.trim() || undefined,
           condition: itemCondition.trim() || undefined,
+          repairCost: singleRepairVal > 0 ? singleRepairVal : undefined,
+          repairNote: singleRepairNoteVal,
           purchasedFrom: purchasedFrom.trim() || undefined,
           purchasedPhone: purchasedPhone.trim() || undefined,
           purchasedCustomerImage: purchasedCustomerImage || undefined,
@@ -2308,17 +2407,25 @@ export const StockModal: React.FC<StockModalProps> = ({
                   </div>
                 ) : (
                   (() => {
-                    const hasCiMatch = categories.some(
-                      c => c.trim().toLowerCase() === (category || '').trim().toLowerCase()
-                    );
+                    const dedupMap = new Map<string, string>();
+                    categories.forEach(c => {
+                      const cleaned = cleanCategoryDisplayName(c);
+                      if (!cleaned) return;
+                      const key = normalizeCategoryKey(cleaned);
+                      if (!dedupMap.has(key)) dedupMap.set(key, cleaned);
+                    });
+                    const uniqueCategories = Array.from(dedupMap.values());
+                    const selectedKey = normalizeCategoryKey(category);
                     const normalizedSelected =
-                      categories.find(
-                        c => c.trim().toLowerCase() === (category || '').trim().toLowerCase()
-                      ) || category;
+                      (isUsedCategory(category)
+                        ? uniqueCategories.find(c => isUsedCategory(c) && normalizeCategoryKey(c) === selectedKey) ||
+                          uniqueCategories.find(c => isUsedCategory(c))
+                        : uniqueCategories.find(c => normalizeCategoryKey(c) === selectedKey)) ||
+                      cleanCategoryDisplayName(category);
                     const modalCategories =
-                      normalizedSelected && !hasCiMatch
-                        ? [normalizedSelected, ...categories]
-                        : categories;
+                      normalizedSelected && !uniqueCategories.some(c => normalizeCategoryKey(c) === normalizeCategoryKey(normalizedSelected))
+                        ? [normalizedSelected, ...uniqueCategories]
+                        : uniqueCategories;
                     return (
                       <select
                         value={normalizedSelected}
@@ -2900,6 +3007,43 @@ export const StockModal: React.FC<StockModalProps> = ({
                             className="compact-mobile-input w-full bg-white border border-slate-200 rounded-lg px-2.5 h-8 text-xs font-medium text-slate-800 focus:outline-none focus:border-blue-600"
                           />
                         </div>
+
+                        {(isUsedCatSelected || v.condition === 'Repairable') && (
+                          <div className="sm:col-span-12 grid grid-cols-1 sm:grid-cols-12 gap-2 bg-rose-50/55 px-2.5 py-2 rounded-lg border border-rose-200/75">
+                            <div className="sm:col-span-4">
+                              <label className="flex items-center gap-1 font-bold text-rose-800 mb-0.5 text-[10px]">
+                                <Wrench className="w-3 h-3 text-rose-600 shrink-0" />
+                                Extra Repair Kharch ({currency})
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={v.repairCost !== undefined && v.repairCost !== '' ? v.repairCost : ''}
+                                onChange={e =>
+                                  handleUpdateVariantField(
+                                    vIdx,
+                                    'repairCost',
+                                    e.target.value === '' ? '' : Math.max(0, Number(e.target.value))
+                                  )
+                                }
+                                placeholder="0"
+                                className="compact-mobile-input w-full bg-white border border-rose-200 rounded-lg px-2.5 h-8 text-xs font-bold text-rose-900 tabular-nums focus:outline-none focus:border-rose-500"
+                              />
+                            </div>
+                            <div className="sm:col-span-8">
+                              <label className="flex items-center gap-1 font-bold text-rose-800 mb-0.5 text-[10px]">
+                                Repair Details / Parts Note (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={v.repairNote || ''}
+                                onChange={e => handleUpdateVariantField(vIdx, 'repairNote', e.target.value)}
+                                placeholder="e.g. Panel replaced, battery/charging IC repair..."
+                                className="compact-mobile-input w-full bg-white border border-rose-200 rounded-lg px-2.5 h-8 text-xs font-medium text-slate-800 focus:outline-none focus:border-rose-500"
+                              />
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       {/* STRICT 1-IMEI-PER-BOX DYNAMIC GRID */}
@@ -3185,6 +3329,39 @@ export const StockModal: React.FC<StockModalProps> = ({
                     className="compact-mobile-input w-full bg-white border border-slate-200 rounded-lg px-2.5 h-8.5 text-xs font-medium text-slate-800 focus:outline-none focus:border-blue-600"
                   />
                 </div>
+
+                {(isUsedCatSelected || itemCondition === 'Repairable') && (
+                  <div className="sm:col-span-12 grid grid-cols-1 sm:grid-cols-12 gap-2 bg-rose-50/55 px-2.5 py-2 rounded-xl border border-rose-200/75">
+                    <div className="sm:col-span-4">
+                      <label className="flex items-center gap-1 font-bold text-rose-800 mb-0.5 text-[10px]">
+                        <Wrench className="w-3 h-3 text-rose-600 shrink-0" />
+                        Extra Repair Kharch ({currency})
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={itemRepairCost !== undefined && itemRepairCost !== '' ? itemRepairCost : ''}
+                        onChange={e =>
+                          setItemRepairCost(e.target.value === '' ? '' : Math.max(0, Number(e.target.value)))
+                        }
+                        placeholder="0"
+                        className="compact-mobile-input w-full bg-white border border-rose-200 rounded-lg px-2.5 h-8.5 text-xs font-bold text-rose-900 tabular-nums focus:outline-none focus:border-rose-500"
+                      />
+                    </div>
+                    <div className="sm:col-span-8">
+                      <label className="flex items-center gap-1 font-bold text-rose-800 mb-0.5 text-[10px]">
+                        Repair Details / Parts Note (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={itemRepairNote}
+                        onChange={e => setItemRepairNote(e.target.value)}
+                        placeholder="e.g. Panel replaced, battery/charging IC repair..."
+                        className="compact-mobile-input w-full bg-white border border-rose-200 rounded-lg px-2.5 h-8.5 text-xs font-medium text-slate-800 focus:outline-none focus:border-rose-500"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* If editing and stock quantity is modified, display structured Stock Adjustment audit selector */}

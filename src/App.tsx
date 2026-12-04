@@ -63,17 +63,19 @@ import {
   hasPendingWriteForCollectionDoc,
   clearOfflineSaleJournal,
   enqueuePreservedLocalSalesIfMissingFromCloud,
+  pruneAndDeduplicatePendingWrites,
   toValidFirestoreDocId,
   CollectionDeltaEvent,
   DEFAULT_STORE_ID,
 } from './utils/storage';
-import { getQuotaExceededFlag } from './utils/firebase';
+import { getQuotaExceededFlag, getDailyCloudUsage } from './utils/firebase';
 import {
   recordImeisReversed,
   recordImeisAvailable,
   diffChangedImeiRecords,
   isUsedCategory,
   resolveUsedCategoryName,
+  canonicalizeUsedCategoriesData,
   extractItemImeis,
   getActiveSoldImeiMap,
   repairSoldImeiConsistency,
@@ -314,119 +316,153 @@ function AppContent() {
     return computeMediaHash(entries.map(([k, v]) => `${k}:${v}`).join('|'));
   }, []);
 
+  const isHydratingMediaRef = useRef(false);
+
   const hydrateMissingMediaInBackground = useCallback(
     (snapshotData: AppData, storeId = DEFAULT_STORE_ID) => {
+      if (isHydratingMediaRef.current) return;
       if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
 
-      const remoteBrandHash = snapshotData.settings?.brandLogosHash;
-      if (remoteBrandHash && computeLocalBrandLogosHash(snapshotData.settings) !== remoteBrandHash) {
-        fetchBrandLogosIfMissing(storeId)
-          .then(logos => {
-            if (!logos) return;
-            setData(prev => ({
-              ...prev,
-              settings: {
-                ...prev.settings,
-                ...(logos.logo ? { logo: logos.logo } : {}),
-                ...(logos.shopLogo ? { shopLogo: logos.shopLogo } : {}),
-                ...(logos.invoiceLogo ? { invoiceLogo: logos.invoiceLogo } : {}),
-                ...(logos.loginPageLogo ? { loginPageLogo: logos.loginPageLogo } : {}),
-                ...(logos.brandLogosHash ? { brandLogosHash: logos.brandLogosHash } : {}),
-              },
-            }));
-          })
-          .catch(() => {});
-      }
+      isHydratingMediaRef.current = true;
+      (async () => {
+        try {
+          const remoteBrandHash = snapshotData.settings?.brandLogosHash;
+          if (remoteBrandHash && computeLocalBrandLogosHash(snapshotData.settings) !== remoteBrandHash) {
+            const logos = await fetchBrandLogosIfMissing(storeId, remoteBrandHash).catch(() => null);
+            if (logos) {
+              setData(prev => ({
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  ...(logos.logo ? { logo: logos.logo } : {}),
+                  ...(logos.shopLogo ? { shopLogo: logos.shopLogo } : {}),
+                  ...(logos.invoiceLogo ? { invoiceLogo: logos.invoiceLogo } : {}),
+                  ...(logos.loginPageLogo ? { loginPageLogo: logos.loginPageLogo } : {}),
+                  ...(logos.brandLogosHash ? { brandLogosHash: logos.brandLogosHash } : {}),
+                },
+              }));
+            }
+          }
 
-      const fetchAndPatch = (
-        colKey: 'inventory' | 'khata' | 'expenses' | 'supplierPurchases',
-        idKey: string,
-        itemId: string,
-        field: 'image' | 'purchasedCustomerImage' | 'invoiceImage',
-        mediaId: string,
-        expectedHash?: string
-      ) => {
-        fetchMediaDocIfMissing(storeId, mediaId, expectedHash)
-          .then(dataUrl => {
-            if (!dataUrl) return;
+          type HydrationTask = {
+            colKey: 'inventory' | 'khata' | 'expenses' | 'supplierPurchases';
+            idKey: string;
+            itemId: string;
+            field: 'image' | 'purchasedCustomerImage' | 'invoiceImage';
+            mediaId: string;
+            expectedHash?: string;
+          };
+          const tasks: HydrationTask[] = [];
+
+          (snapshotData.inventory || []).forEach(item => {
+            if (
+              item.imageMediaId &&
+              (!item.image || (item.imageHash && computeMediaHash(item.image) !== item.imageHash))
+            ) {
+              tasks.push({
+                colKey: 'inventory',
+                idKey: 'id',
+                itemId: item.id,
+                field: 'image',
+                mediaId: item.imageMediaId,
+                expectedHash: item.imageHash,
+              });
+            }
+            if (
+              item.purchasedCustomerImageMediaId &&
+              (!item.purchasedCustomerImage ||
+                (item.purchasedCustomerImageHash &&
+                  computeMediaHash(item.purchasedCustomerImage) !== item.purchasedCustomerImageHash))
+            ) {
+              tasks.push({
+                colKey: 'inventory',
+                idKey: 'id',
+                itemId: item.id,
+                field: 'purchasedCustomerImage',
+                mediaId: item.purchasedCustomerImageMediaId,
+                expectedHash: item.purchasedCustomerImageHash,
+              });
+            }
+          });
+
+          (snapshotData.khata || []).forEach(cust => {
+            if (
+              cust.imageMediaId &&
+              (!cust.image || (cust.imageHash && computeMediaHash(cust.image) !== cust.imageHash))
+            ) {
+              tasks.push({
+                colKey: 'khata',
+                idKey: 'id',
+                itemId: cust.id,
+                field: 'image',
+                mediaId: cust.imageMediaId,
+                expectedHash: cust.imageHash,
+              });
+            }
+          });
+
+          (snapshotData.expenses || []).forEach(exp => {
+            if (
+              exp.imageMediaId &&
+              (!exp.image || (exp.imageHash && computeMediaHash(exp.image) !== exp.imageHash))
+            ) {
+              tasks.push({
+                colKey: 'expenses',
+                idKey: 'id',
+                itemId: exp.id,
+                field: 'image',
+                mediaId: exp.imageMediaId,
+                expectedHash: exp.imageHash,
+              });
+            }
+          });
+
+          (snapshotData.supplierPurchases || []).forEach(pur => {
+            const pid = pur.id || pur.billNo;
+            if (
+              pid &&
+              pur.invoiceImageMediaId &&
+              (!pur.invoiceImage ||
+                (pur.invoiceImageHash && computeMediaHash(pur.invoiceImage) !== pur.invoiceImageHash))
+            ) {
+              tasks.push({
+                colKey: 'supplierPurchases',
+                idKey: 'id',
+                itemId: pid,
+                field: 'invoiceImage',
+                mediaId: pur.invoiceImageMediaId,
+                expectedHash: pur.invoiceImageHash,
+              });
+            }
+          });
+
+          const startReadUnits = getDailyCloudUsage().readsToday;
+          for (const task of tasks) {
+            if (getQuotaExceededFlag() || (typeof navigator !== 'undefined' && !navigator.onLine)) break;
+            // Cap live server media reads per pass to avoid quota spikes on login/refresh (IDB cache hits cost 0 units)
+            if (getDailyCloudUsage().readsToday - startReadUnits >= 60) break;
+
+            const dataUrl = await fetchMediaDocIfMissing(storeId, task.mediaId, task.expectedHash).catch(() => null);
+            if (!dataUrl) continue;
             setData(prev => {
-              const arr = (prev as any)[colKey];
+              const arr = (prev as any)[task.colKey];
               if (!Array.isArray(arr)) return prev;
               let touched = false;
               const nextArr = arr.map((row: any) => {
-                const rowId = row?.[idKey] || (colKey === 'supplierPurchases' ? row?.billNo : undefined);
-                if (rowId === itemId && row?.[field] !== dataUrl) {
+                const rowId = row?.[task.idKey] || (task.colKey === 'supplierPurchases' ? row?.billNo : undefined);
+                if (rowId === task.itemId && row?.[task.field] !== dataUrl) {
                   touched = true;
-                  return { ...row, [field]: dataUrl };
+                  return { ...row, [task.field]: dataUrl };
                 }
                 return row;
               });
-              return touched ? { ...prev, [colKey]: nextArr } : prev;
+              return touched ? { ...prev, [task.colKey]: nextArr } : prev;
             });
-          })
-          .catch(() => {});
-      };
-
-      (snapshotData.inventory || []).forEach(item => {
-        if (
-          item.imageMediaId &&
-          (!item.image || (item.imageHash && computeMediaHash(item.image) !== item.imageHash))
-        ) {
-          fetchAndPatch('inventory', 'id', item.id, 'image', item.imageMediaId, item.imageHash);
+          }
+        } finally {
+          isHydratingMediaRef.current = false;
         }
-        if (
-          item.purchasedCustomerImageMediaId &&
-          (!item.purchasedCustomerImage ||
-            (item.purchasedCustomerImageHash &&
-              computeMediaHash(item.purchasedCustomerImage) !== item.purchasedCustomerImageHash))
-        ) {
-          fetchAndPatch(
-            'inventory',
-            'id',
-            item.id,
-            'purchasedCustomerImage',
-            item.purchasedCustomerImageMediaId,
-            item.purchasedCustomerImageHash
-          );
-        }
-      });
-
-      (snapshotData.khata || []).forEach(cust => {
-        if (
-          cust.imageMediaId &&
-          (!cust.image || (cust.imageHash && computeMediaHash(cust.image) !== cust.imageHash))
-        ) {
-          fetchAndPatch('khata', 'id', cust.id, 'image', cust.imageMediaId, cust.imageHash);
-        }
-      });
-
-      (snapshotData.expenses || []).forEach(exp => {
-        if (
-          exp.imageMediaId &&
-          (!exp.image || (exp.imageHash && computeMediaHash(exp.image) !== exp.imageHash))
-        ) {
-          fetchAndPatch('expenses', 'id', exp.id, 'image', exp.imageMediaId, exp.imageHash);
-        }
-      });
-
-      (snapshotData.supplierPurchases || []).forEach(pur => {
-        const pid = pur.id || pur.billNo;
-        if (
-          pid &&
-          pur.invoiceImageMediaId &&
-          (!pur.invoiceImage ||
-            (pur.invoiceImageHash && computeMediaHash(pur.invoiceImage) !== pur.invoiceImageHash))
-        ) {
-          fetchAndPatch(
-            'supplierPurchases',
-            'id',
-            pid,
-            'invoiceImage',
-            pur.invoiceImageMediaId,
-            pur.invoiceImageHash
-          );
-        }
-      });
+      })();
     },
     [computeLocalBrandLogosHash]
   );
@@ -437,11 +473,13 @@ function AppContent() {
     setActiveStoreId(DEFAULT_STORE_ID);
 
     migrateAndInitializeData(updatedData => {
+      const canonicalized = canonicalizeUsedCategoriesData(updatedData);
+      const cleanData = canonicalized.changed ? canonicalized.nextData : updatedData;
       setData(prev => {
         const activeSessionUser = getSavedSessionUser();
         if (!activeSessionUser) {
           return {
-            ...updatedData,
+            ...cleanData,
             currentUser: undefined,
             currentRole: 'admin',
           };
@@ -451,14 +489,15 @@ function AppContent() {
             ? prev.currentUser
             : activeSessionUser;
         return {
-          ...updatedData,
+          ...cleanData,
           currentUser: activeUser,
           currentRole: activeUser.role || 'admin',
         };
       });
       isInitialSyncDoneRef.current = true;
+      pruneAndDeduplicatePendingWrites(cleanData).catch(() => {});
       if (sessionUser) {
-        hydrateMissingMediaInBackground(updatedData, DEFAULT_STORE_ID);
+        hydrateMissingMediaInBackground(cleanData, DEFAULT_STORE_ID);
       }
     }, DEFAULT_STORE_ID, {
       skipCloudIfUnauthenticated: !sessionUser,
@@ -638,15 +677,19 @@ function AppContent() {
       reconcileStoreWithCloudParity(dataRef.current, activeSid)
         .then(res => {
           if (cancelled || !res.changed) return;
+          const canonRes = canonicalizeUsedCategoriesData(res.data);
+          const cleanResData = canonRes.changed ? canonRes.nextData : res.data;
           setData(prev => {
-            const merged = mergeAppData(prev, res.data);
+            const merged = mergeAppData(prev, cleanResData);
             return {
               ...merged,
               currentUser: prev.currentUser,
               currentRole: prev.currentRole || prev.currentUser?.role || 'admin',
             };
           });
-          hydrateMissingMediaInBackground(res.data, activeSid);
+          if (res.downloadedCount > 0) {
+            hydrateMissingMediaInBackground(cleanResData, activeSid);
+          }
           if (res.uploadedCount > 0 || res.downloadedCount > 0) {
             const parts: string[] = [];
             if (res.uploadedCount > 0) parts.push(`${res.uploadedCount} uploaded`);
@@ -4163,6 +4206,7 @@ function AppContent() {
                             activeStoreId
                           ).catch(() => {});
                         }
+                        pruneAndDeduplicatePendingWrites(preMerged).catch(() => {});
                       }
                     } catch (err) {
                       console.warn('Background remote load on auth notice:', err);

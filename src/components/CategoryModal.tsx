@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Tag, Plus, Trash2, ShieldAlert, CheckCircle2, X, Lock, Edit2, Check } from 'lucide-react';
 import { InventoryItem } from '../types';
 import { useToast } from './Toast';
+import { cleanCategoryDisplayName, normalizeCategoryKey } from '../utils/imeiManager';
 
 interface CategoryModalProps {
   isOpen: boolean;
@@ -42,12 +43,12 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = newCatName.trim();
+    const trimmed = cleanCategoryDisplayName(newCatName);
     if (!trimmed) {
       showToast('Category name cannot be empty', 'warning');
       return;
     }
-    if (categories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+    if (categories.some(c => normalizeCategoryKey(c) === normalizeCategoryKey(trimmed))) {
       showToast('This category already exists', 'info');
       return;
     }
@@ -69,16 +70,22 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
   };
 
   const handleSaveRename = (oldCat: string) => {
-    const trimmed = editCatName.trim();
+    const trimmed = cleanCategoryDisplayName(editCatName);
     if (!trimmed) {
       showToast('Category name cannot be empty', 'warning');
       return;
     }
-    if (trimmed === oldCat) {
+    if (trimmed === cleanCategoryDisplayName(oldCat)) {
       setEditingCat(null);
       return;
     }
-    if (categories.some(c => c.toLowerCase() === trimmed.toLowerCase() && c.toLowerCase() !== oldCat.toLowerCase())) {
+    if (
+      categories.some(
+        c =>
+          normalizeCategoryKey(c) === normalizeCategoryKey(trimmed) &&
+          normalizeCategoryKey(c) !== normalizeCategoryKey(oldCat)
+      )
+    ) {
       showToast('This category name already exists', 'info');
       return;
     }
@@ -142,8 +149,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
             </div>
           ) : (
             categories.map(cat => {
+              const catNorm = normalizeCategoryKey(cat);
               const matchingItems = inventory.filter(
-                i => i.category.toLowerCase() === cat.toLowerCase()
+                i => normalizeCategoryKey(i.category) === catNorm
               );
               const productCount = matchingItems.length;
               const pieceCount = matchingItems

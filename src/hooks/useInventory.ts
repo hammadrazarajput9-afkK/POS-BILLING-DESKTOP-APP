@@ -6,7 +6,7 @@ import {
   StockAdjustmentReason,
   ActivityLog,
 } from '../types';
-import { recordImeisAvailable, diffChangedImeiRecords, isUsedCategory, validatePriceHierarchy } from '../utils/imeiManager';
+import { recordImeisAvailable, diffChangedImeiRecords, isUsedCategory, validatePriceHierarchy, cleanCategoryDisplayName, normalizeCategoryKey } from '../utils/imeiManager';
 import {
   saveInventoryItemToFirestore,
   deleteInventoryItemFromFirestore,
@@ -692,15 +692,15 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
   };
 
   const handleAddCategory = (catName: string) => {
-    const trimmed = catName.trim();
+    const trimmed = cleanCategoryDisplayName(catName);
     if (!trimmed) return;
-    const lowerKey = trimmed.toLowerCase().replace(/\s+/g, ' ');
-    if (data.categories.some(c => c.trim().toLowerCase().replace(/\s+/g, ' ') === lowerKey)) return;
+    const lowerKey = normalizeCategoryKey(trimmed);
+    if (data.categories.some(c => normalizeCategoryKey(c) === lowerKey)) return;
 
     const now = getMonotonicCategoryTs(data.categoriesUpdatedAt);
     const updatedCategories = [...data.categories, trimmed];
     setData(prev => {
-      if (prev.categories.some(c => c.trim().toLowerCase().replace(/\s+/g, ' ') === lowerKey)) {
+      if (prev.categories.some(c => normalizeCategoryKey(c) === lowerKey)) {
         return prev;
       }
       const nextTs = getMonotonicCategoryTs(prev.categoriesUpdatedAt);
@@ -724,15 +724,15 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
   };
 
   const handleDeleteCategory = (catName: string): boolean => {
-    const targetLower = catName.trim().toLowerCase().replace(/\s+/g, ' ');
+    const targetLower = normalizeCategoryKey(catName);
     const nextTs = getMonotonicCategoryTs(data.categoriesUpdatedAt);
     const updatedCategories = data.categories.filter(
-      c => c.trim().toLowerCase().replace(/\s+/g, ' ') !== targetLower
+      c => normalizeCategoryKey(c) !== targetLower
     );
 
     try {
       const lastCat = localStorage.getItem('mobile_pos_last_selected_category');
-      if (lastCat && lastCat.trim().toLowerCase().replace(/\s+/g, ' ') === targetLower) {
+      if (lastCat && normalizeCategoryKey(lastCat) === targetLower) {
         localStorage.removeItem('mobile_pos_last_selected_category');
       }
     } catch {
@@ -746,7 +746,7 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
         lastModified: ts,
         categoriesUpdatedAt: ts,
         categories: (prev.categories || []).filter(
-          c => c.trim().toLowerCase().replace(/\s+/g, ' ') !== targetLower
+          c => normalizeCategoryKey(c) !== targetLower
         ),
       };
     });
@@ -764,8 +764,8 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
   };
 
   const handleRenameCategory = (oldName: string, newName: string): boolean => {
-    const cleanOld = oldName.trim();
-    const cleanNew = newName.trim();
+    const cleanOld = cleanCategoryDisplayName(oldName);
+    const cleanNew = cleanCategoryDisplayName(newName);
     if (!cleanOld || !cleanNew) {
       showToast('Category name cannot be empty', 'warning');
       return false;
@@ -773,37 +773,46 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
     if (cleanOld === cleanNew) {
       return true;
     }
-    if (data.categories.some(c => c.toLowerCase() === cleanNew.toLowerCase() && c.toLowerCase() !== cleanOld.toLowerCase())) {
+    const oldKey = normalizeCategoryKey(cleanOld);
+    const newKey = normalizeCategoryKey(cleanNew);
+    if (data.categories.some(c => normalizeCategoryKey(c) === newKey && normalizeCategoryKey(c) !== oldKey)) {
       showToast(`Category "${cleanNew}" already exists`, 'warning');
       return false;
     }
 
     const now = getMonotonicCategoryTs(data.categoriesUpdatedAt);
-    const updatedCategories = (data.categories || []).map(c =>
-      c.toLowerCase() === cleanOld.toLowerCase() ? cleanNew : c
+    const mappedCats = (data.categories || []).map(c =>
+      normalizeCategoryKey(c) === oldKey ? cleanNew : cleanCategoryDisplayName(c) || c
     );
-    if (!updatedCategories.some(c => c.toLowerCase() === cleanNew.toLowerCase())) {
+    const seenRename = new Set<string>();
+    const updatedCategories = mappedCats.filter(c => {
+      const k = normalizeCategoryKey(c);
+      if (!k || seenRename.has(k)) return false;
+      seenRename.add(k);
+      return true;
+    });
+    if (!updatedCategories.some(c => normalizeCategoryKey(c) === newKey)) {
       updatedCategories.push(cleanNew);
     }
 
     const updatedInventoryToSync: InventoryItem[] = [];
     (data.inventory || []).forEach(item => {
-      if ((item.category || '').trim().toLowerCase() === cleanOld.toLowerCase()) {
+      if (normalizeCategoryKey(item.category) === oldKey) {
         updatedInventoryToSync.push({ ...item, category: cleanNew, updatedAt: now });
       }
     });
 
     const updatedImeisToSync = (data.imeiRecords || [])
-      .filter(rec => (rec.category || '').trim().toLowerCase() === cleanOld.toLowerCase())
+      .filter(rec => normalizeCategoryKey(rec.category) === oldKey)
       .map(rec => ({ ...rec, category: cleanNew, updatedAt: now }));
 
     const updatedPurchasesToSync = (data.supplierPurchases || [])
-      .filter(pur => (pur.items || []).some(pi => (pi.category || '').trim().toLowerCase() === cleanOld.toLowerCase()))
+      .filter(pur => (pur.items || []).some(pi => normalizeCategoryKey(pi.category) === oldKey))
       .map(pur => ({
         ...pur,
         updatedAt: now,
         items: (pur.items || []).map(pi =>
-          (pi.category || '').trim().toLowerCase() === cleanOld.toLowerCase()
+          normalizeCategoryKey(pi.category) === oldKey
             ? { ...pi, category: cleanNew }
             : pi
         ),
@@ -815,22 +824,22 @@ export function useInventory({ data, setData, logActivity, showToast }: UseInven
       categoriesUpdatedAt: now,
       categories: updatedCategories,
       inventory: (prev.inventory || []).map(item =>
-        (item.category || '').trim().toLowerCase() === cleanOld.toLowerCase()
+        normalizeCategoryKey(item.category) === oldKey
           ? { ...item, category: cleanNew, updatedAt: now }
           : item
       ),
       imeiRecords: (prev.imeiRecords || []).map(rec =>
-        (rec.category || '').trim().toLowerCase() === cleanOld.toLowerCase()
+        normalizeCategoryKey(rec.category) === oldKey
           ? { ...rec, category: cleanNew, updatedAt: now }
           : rec
       ),
       supplierPurchases: (prev.supplierPurchases || []).map(pur => ({
         ...pur,
-        updatedAt: (pur.items || []).some(pi => (pi.category || '').trim().toLowerCase() === cleanOld.toLowerCase())
+        updatedAt: (pur.items || []).some(pi => normalizeCategoryKey(pi.category) === oldKey)
           ? now
           : pur.updatedAt,
         items: (pur.items || []).map(pi =>
-          (pi.category || '').trim().toLowerCase() === cleanOld.toLowerCase()
+          normalizeCategoryKey(pi.category) === oldKey
             ? { ...pi, category: cleanNew }
             : pi
         ),
