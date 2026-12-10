@@ -229,45 +229,76 @@ interface ModelResolution {
   sources: Array<{ title: string; uri: string }>;
 }
 
+let googleSearchCooldownUntil = 0;
+
 async function sleepMs(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isRetryableGeminiError(err: any): boolean {
+function isQuotaError(err: any): boolean {
   const msg = String(err?.message || err || '').toLowerCase();
   const status = Number(err?.status || err?.code || 0);
   return (
-    status === 503 ||
     status === 429 ||
-    status === 502 ||
-    status === 504 ||
-    msg.includes('503') ||
     msg.includes('429') ||
-    msg.includes('unavailable') ||
-    msg.includes('high demand') ||
-    msg.includes('overloaded') ||
     msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
     msg.includes('rate limit')
   );
 }
 
-function formatReadableGeminiError(err: any): string {
+function isTransientOverloadError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  const status = Number(err?.status || err?.code || 0);
+  return (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded')
+  );
+}
+
+function formatReadableGeminiError(err: any): { status: number; message: string } {
   const raw = String(err?.message || err || '').trim();
+  if (isQuotaError(err)) {
+    return {
+      status: 429,
+      message:
+        'Gemini API quota limit poori ho gayi hai. Thori dair baad dobara try karein ya Settings > Secrets mein billing-enabled API key select karein.',
+    };
+  }
   try {
     const parsed = JSON.parse(raw);
     const innerMsg = parsed?.error?.message || parsed?.message;
-    const innerCode = parsed?.error?.code || parsed?.code;
+    const innerCode = Number(parsed?.error?.code || parsed?.code || 0);
     if (innerCode === 503 || String(innerMsg).toLowerCase().includes('high demand')) {
-      return 'AI server par abhi load zyada hai. 5–10 second baad dobara Scan karein.';
+      return {
+        status: 503,
+        message: 'AI server par abhi load zyada hai. 5–10 second baad dobara Scan karein.',
+      };
     }
-    if (innerMsg) return String(innerMsg);
+    if (innerMsg) {
+      return {
+        status: innerCode >= 400 && innerCode < 600 ? innerCode : 500,
+        message: String(innerMsg),
+      };
+    }
   } catch {
     // not JSON string
   }
   if (raw.toLowerCase().includes('high demand') || raw.includes('503')) {
-    return 'AI server par abhi load zyada hai. 5–10 second baad dobara Scan karein.';
+    return {
+      status: 503,
+      message: 'AI server par abhi load zyada hai. 5–10 second baad dobara Scan karein.',
+    };
   }
-  return raw || 'Failed to analyze box sticker and bill photos.';
+  return {
+    status: 500,
+    message: raw || 'Failed to analyze box sticker and bill photos.',
+  };
 }
 
 async function generateContentWithRetry(
@@ -277,28 +308,25 @@ async function generateContentWithRetry(
     config?: any;
   }
 ) {
-  const modelsToTry = ['gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
-  let lastError: any;
-
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const model = modelsToTry[i];
-    try {
-      return await ai.models.generateContent({
-        model,
-        contents: params.contents,
-        config: params.config,
-      });
-    } catch (err: any) {
-      lastError = err;
-      if (!isRetryableGeminiError(err) || i === modelsToTry.length - 1) {
-        throw err;
-      }
-      console.warn(`Gemini ${model} transient error (attempt ${i + 1}), retrying...`, err?.message || err);
-      await sleepMs(900 * (i + 1));
+  try {
+    return await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: params.contents,
+      config: params.config,
+    });
+  } catch (err: any) {
+    if (!isQuotaError(err) && !isTransientOverloadError(err)) {
+      throw err;
     }
+    if (isTransientOverloadError(err)) {
+      await sleepMs(1000);
+    }
+    return await ai.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: params.contents,
+      config: params.config,
+    });
   }
-
-  throw lastError;
 }
 
 async function extractStickersBatch(
@@ -549,7 +577,12 @@ async function resolveModelCodesWithSearch(
     '- If multiple distinct models share that code or the code is missing/ambiguous, set uncertain=true, list the possible marketing names in candidates[], and explain briefly in reason.';
 
   try {
-    const response = await generateContentWithRetry(ai, {
+    if (Date.now() < googleSearchCooldownUntil) {
+      throw new Error('SEARCH_COOLDOWN');
+    }
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }],
@@ -591,8 +624,10 @@ async function resolveModelCodesWithSearch(
         sources,
       });
     }
-  } catch (err) {
-    console.warn('Google Search grounding unavailable, attempting non-grounded lookup:', err);
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      googleSearchCooldownUntil = Date.now() + 5 * 60_000;
+    }
     try {
       const fallbackResp = await generateContentWithRetry(ai, {
         contents:
@@ -796,16 +831,17 @@ async function startServer() {
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
 
-      // Step 1: Extract sticker details & bill cost lines concurrently in focused batches
+      // Step 1: Extract sticker details & bill cost lines sequentially to avoid free-tier RPM spikes
       const stickerBatches: Array<Array<{ imageIndex: number; mimeType: string; data: string }>> = [];
       for (let i = 0; i < parsedStickers.length; i += 5) {
         stickerBatches.push(parsedStickers.slice(i, i + 5));
       }
 
-      const [stickerBatchResults, billItems] = await Promise.all([
-        Promise.all(stickerBatches.map(batch => extractStickersBatch(ai, batch))),
-        extractBillBatch(ai, parsedBills),
-      ]);
+      const stickerBatchResults: ExtractedSticker[][] = [];
+      for (const batch of stickerBatches) {
+        stickerBatchResults.push(await extractStickersBatch(ai, batch));
+      }
+      const billItems = await extractBillBatch(ai, parsedBills);
 
       const extractedStickers = stickerBatchResults
         .flat()
@@ -983,9 +1019,9 @@ async function startServer() {
         groupedRows,
       });
     } catch (err: any) {
-      console.error('Error in /api/inward/analyze-photos:', err);
-      return res.status(500).json({
-        error: formatReadableGeminiError(err),
+      const formattedErr = formatReadableGeminiError(err);
+      return res.status(formattedErr.status).json({
+        error: formattedErr.message,
       });
     }
   });
@@ -996,9 +1032,10 @@ async function startServer() {
 
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path.startsWith('/api/')) {
-      const status = Number(err?.status || err?.statusCode || 500);
+      const formattedErr = formatReadableGeminiError(err);
+      const status = Number(err?.status || err?.statusCode || formattedErr.status || 500);
       return res.status(status >= 400 && status < 600 ? status : 500).json({
-        error: formatReadableGeminiError(err),
+        error: formattedErr.message,
       });
     }
     return next(err);
