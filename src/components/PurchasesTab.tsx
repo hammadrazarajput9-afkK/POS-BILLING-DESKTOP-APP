@@ -67,6 +67,7 @@ import { SupplierAccountModal, SupplierAccountSummary } from './SupplierAccountM
 import { formatLedgerTimestamp, getInitials, cleanWhatsAppPhone } from '../utils/ledgerFormatters';
 import { buildMergedContactDirectory, matchContacts } from '../utils/phoneContacts';
 import { PhoneContactInput, useSavedPhoneContacts } from './PhoneContactInput';
+import { AiPhotoInwardModal } from './AiPhotoInwardModal';
 
 const normalizeSupplierKey = (name?: string): string =>
   (name || 'Unknown Supplier').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -270,6 +271,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
   const [isStockModalOpen, setIsStockModalOpen] = useState(false);
+  const [isAiPhotoInwardOpen, setIsAiPhotoInwardOpen] = useState(false);
   const [selectedPurchaseForView, setSelectedPurchaseForView] = useState<SupplierPurchase | null>(null);
   const [selectedPurchaseForSettlement, setSelectedPurchaseForSettlement] = useState<SupplierPurchase | null>(null);
   const [settlementAmount, setSettlementAmount] = useState<number | ''>('');
@@ -296,7 +298,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
   // Intercept hardware/navigation Back button for topmost PurchasesTab modals
   useEffect(() => {
     const handleHardwareBack = (e: Event) => {
-      if (isSearchScannerOpen || isScannerModalOpen || isStockModalOpen || purchaseToDelete) return;
+      if (isSearchScannerOpen || isScannerModalOpen || isStockModalOpen || isAiPhotoInwardOpen || purchaseToDelete) return;
       if (document.body.dataset.supplierSettleOpen === '1') return;
       if (zoomImage) {
         e.preventDefault();
@@ -335,6 +337,7 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
     isSearchScannerOpen,
     isScannerModalOpen,
     isStockModalOpen,
+    isAiPhotoInwardOpen,
     purchaseToDelete,
     zoomImage,
     purchaseToReverse,
@@ -2814,6 +2817,15 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
 
                   <button
                     type="button"
+                    onClick={() => setIsAiPhotoInwardOpen(true)}
+                    className="h-9 inline-flex items-center gap-1 px-3 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-violet-600/20 transition cursor-pointer shrink-0 active:scale-95"
+                    title="Scan box sticker photos, bill cost prices & party name with AI"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Photo AI</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleAddItemRow}
                     className="h-9 inline-flex items-center gap-1 px-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-blue-600/20 transition cursor-pointer shrink-0 active:scale-95"
                   >
@@ -4166,6 +4178,72 @@ const PurchasesTabComponent: React.FC<PurchasesTabProps> = ({
           allowCostEntry={true}
         />
       )}
+
+      {/* AI Photo Stock Inward Modal (Box Stickers + Bill Cost + Party Match) */}
+      <AiPhotoInwardModal
+        isOpen={isAiPhotoInwardOpen}
+        onClose={() => setIsAiPhotoInwardOpen(false)}
+        currency={currency}
+        categories={categories}
+        inventory={inventory}
+        purchases={purchases}
+        khata={appData?.khata || []}
+        imeiRecords={imeiRecords}
+        sales={sales}
+        salesReturns={salesReturns}
+        initialPartyName={partyName}
+        onApplyToInward={payload => {
+          if (payload.partyName) {
+            setPartyName(payload.partyName);
+          }
+          if (payload.partyPhone) {
+            setPartyPhone(payload.partyPhone);
+          }
+          if (payload.invoiceImage) {
+            setInvoiceImage(payload.invoiceImage);
+          }
+          setItems(prev => {
+            let next = [...prev];
+            for (const row of payload.rows) {
+              const existingIdx = next.findIndex(
+                i =>
+                  i.name.toLowerCase().trim() === row.name.toLowerCase().trim() &&
+                  (i.category || '').toLowerCase() === (row.category || '').toLowerCase() &&
+                  (i.ram || '').toLowerCase() === (row.ram || '').toLowerCase() &&
+                  (i.storage || '').toLowerCase() === (row.storage || '').toLowerCase() &&
+                  (i.color || '').toLowerCase() === (row.color || '').toLowerCase() &&
+                  Number(i.costPrice || 0) === Number(row.costPrice || 0)
+              );
+              if (existingIdx >= 0) {
+                const copy = [...next];
+                const existingImeisList =
+                  copy[existingIdx].imeis ||
+                  (copy[existingIdx].imei
+                    ? copy[existingIdx].imei.split(',').map(s => s.trim()).filter(Boolean)
+                    : []);
+                const mergedImeis = [...existingImeisList, ...row.imeis];
+                const newQty = (Number(copy[existingIdx].qty) || 0) + (Number(row.qty) || 1);
+                while (mergedImeis.length < newQty) mergedImeis.push('');
+                copy[existingIdx] = {
+                  ...copy[existingIdx],
+                  qty: newQty,
+                  imeis: mergedImeis.slice(0, newQty),
+                  imei: mergedImeis.slice(0, newQty).filter(Boolean).join(', '),
+                  fromInventory: copy[existingIdx].fromInventory || row.fromInventory,
+                };
+                next = copy;
+              } else {
+                next = [...next, row];
+              }
+            }
+            return next;
+          });
+          showToast(
+            `${payload.rows.length} product row(s) added from AI Photo Inward! Review & Save Bill.`,
+            'success'
+          );
+        }}
+      />
 
       {/* IMEI / Barcode Scanner for Stock Inward Search & Supplier Lookup */}
       <BarcodeScannerModal
