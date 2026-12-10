@@ -229,6 +229,78 @@ interface ModelResolution {
   sources: Array<{ title: string; uri: string }>;
 }
 
+async function sleepMs(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isRetryableGeminiError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  const status = Number(err?.status || err?.code || 0);
+  return (
+    status === 503 ||
+    status === 429 ||
+    status === 502 ||
+    status === 504 ||
+    msg.includes('503') ||
+    msg.includes('429') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit')
+  );
+}
+
+function formatReadableGeminiError(err: any): string {
+  const raw = String(err?.message || err || '').trim();
+  try {
+    const parsed = JSON.parse(raw);
+    const innerMsg = parsed?.error?.message || parsed?.message;
+    const innerCode = parsed?.error?.code || parsed?.code;
+    if (innerCode === 503 || String(innerMsg).toLowerCase().includes('high demand')) {
+      return 'AI server par abhi load zyada hai. 5–10 second baad dobara Scan karein.';
+    }
+    if (innerMsg) return String(innerMsg);
+  } catch {
+    // not JSON string
+  }
+  if (raw.toLowerCase().includes('high demand') || raw.includes('503')) {
+    return 'AI server par abhi load zyada hai. 5–10 second baad dobara Scan karein.';
+  }
+  return raw || 'Failed to analyze box sticker and bill photos.';
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  params: {
+    contents: any;
+    config?: any;
+  }
+) {
+  const modelsToTry = ['gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  let lastError: any;
+
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const model = modelsToTry[i];
+    try {
+      return await ai.models.generateContent({
+        model,
+        contents: params.contents,
+        config: params.config,
+      });
+    } catch (err: any) {
+      lastError = err;
+      if (!isRetryableGeminiError(err) || i === modelsToTry.length - 1) {
+        throw err;
+      }
+      console.warn(`Gemini ${model} transient error (attempt ${i + 1}), retrying...`, err?.message || err);
+      await sleepMs(900 * (i + 1));
+    }
+  }
+
+  throw lastError;
+}
+
 async function extractStickersBatch(
   ai: GoogleGenAI,
   batch: Array<{ imageIndex: number; mimeType: string; data: string }>
@@ -258,8 +330,7 @@ async function extractStickersBatch(
     });
   }
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateContentWithRetry(ai, {
     contents: parts,
     config: {
       responseMimeType: 'application/json',
@@ -379,8 +450,7 @@ async function extractBillBatch(
     });
   }
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateContentWithRetry(ai, {
     contents: parts,
     config: {
       responseMimeType: 'application/json',
@@ -479,8 +549,7 @@ async function resolveModelCodesWithSearch(
     '- If multiple distinct models share that code or the code is missing/ambiguous, set uncertain=true, list the possible marketing names in candidates[], and explain briefly in reason.';
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithRetry(ai, {
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }],
@@ -523,18 +592,71 @@ async function resolveModelCodesWithSearch(
       });
     }
   } catch (err) {
-    console.warn('Model search resolution failed, falling back to raw codes:', err);
-    for (const q of queries) {
-      const formatted = stripCompanyBrandAndUpper(q.rawModelText || q.modelCode, q.brand);
-      resultMap.set(q.queryKey, {
-        queryKey: q.queryKey,
-        officialFullName: q.rawModelText || q.modelCode,
-        formattedModelName: formatted,
-        uncertain: true,
-        candidates: formatted ? [formatted] : [],
-        reason: 'Web search could not confirm this model code automatically — please verify model name.',
-        sources: [],
+    console.warn('Google Search grounding unavailable, attempting non-grounded lookup:', err);
+    try {
+      const fallbackResp = await generateContentWithRetry(ai, {
+        contents:
+          'Identify the official smartphone marketing model names for these technical model codes if known with high confidence; otherwise keep modelCode and set uncertain=true:\n' +
+          queryLines,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                queryKey: { type: Type.STRING },
+                officialFullName: { type: Type.STRING },
+                uncertain: { type: Type.BOOLEAN },
+                candidates: { type: Type.ARRAY, items: { type: Type.STRING } },
+                reason: { type: Type.STRING },
+              },
+              required: ['queryKey', 'officialFullName', 'uncertain', 'candidates', 'reason'],
+            },
+          },
+        },
       });
+      const arr = extractJsonFromText(fallbackResp.text || '');
+      const list = Array.isArray(arr) ? arr : [];
+      for (const q of queries) {
+        const match = list.find((r: any) => String(r?.queryKey || '') === q.queryKey);
+        const rawOfficial = String(match?.officialFullName || q.rawModelText || q.modelCode || '').trim();
+        const formatted =
+          stripCompanyBrandAndUpper(rawOfficial, q.brand) ||
+          stripCompanyBrandAndUpper(q.modelCode, q.brand);
+        const rawCandidates: string[] = Array.isArray(match?.candidates)
+          ? match.candidates.map((c: any) => stripCompanyBrandAndUpper(String(c || ''), q.brand)).filter(Boolean)
+          : [];
+        const fallbackCode = stripCompanyBrandAndUpper(q.modelCode, q.brand);
+        const uniqueCandidates = Array.from(
+          new Set([formatted, ...rawCandidates, fallbackCode].filter(Boolean))
+        );
+        resultMap.set(q.queryKey, {
+          queryKey: q.queryKey,
+          officialFullName: rawOfficial,
+          formattedModelName: formatted,
+          uncertain: true,
+          candidates: uniqueCandidates,
+          reason:
+            String(match?.reason || '').trim() ||
+            'Live web search quota unavailable — please verify suggested model name.',
+          sources: [],
+        });
+      }
+      return resultMap;
+    } catch {
+      for (const q of queries) {
+        const formatted = stripCompanyBrandAndUpper(q.rawModelText || q.modelCode, q.brand);
+        resultMap.set(q.queryKey, {
+          queryKey: q.queryKey,
+          officialFullName: q.rawModelText || q.modelCode,
+          formattedModelName: formatted,
+          uncertain: true,
+          candidates: formatted ? [formatted] : [],
+          reason: 'Web search could not confirm this model code automatically — please verify model name.',
+          sources: [],
+        });
+      }
     }
   }
 
@@ -863,9 +985,23 @@ async function startServer() {
     } catch (err: any) {
       console.error('Error in /api/inward/analyze-photos:', err);
       return res.status(500).json({
-        error: err?.message || 'Failed to analyze box sticker and bill photos.',
+        error: formatReadableGeminiError(err),
       });
     }
+  });
+
+  app.all('/api/*', (_req, res) => {
+    return res.status(404).json({ error: 'API route not found.' });
+  });
+
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      const status = Number(err?.status || err?.statusCode || 500);
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: formatReadableGeminiError(err),
+      });
+    }
+    return next(err);
   });
 
   if (process.env.NODE_ENV !== 'production') {

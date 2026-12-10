@@ -274,9 +274,22 @@ export const AiPhotoInwardModal: React.FC<AiPhotoInwardModalProps> = ({
         }),
       });
 
-      const data = (await resp.json()) as AnalyzePhotosApiResponse & { error?: string };
-      if (!resp.ok) {
-        throw new Error(data?.error || 'Server could not analyze photos.');
+      const rawText = await resp.text();
+      let data: (AnalyzePhotosApiResponse & { error?: string }) | null = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        const trimmed = rawText.trim();
+        if (trimmed.startsWith('<')) {
+          throw new Error(
+            'Backend API server (/api/inward/analyze-photos) response nahi de raha (HTML page mila). App ko refresh karein ya full-stack server URL se open karein.'
+          );
+        }
+        throw new Error('Server se invalid response mila. Dobara try karein.');
+      }
+
+      if (!resp.ok || !data) {
+        throw new Error(data?.error || `Server error (${resp.status}). Dobara try karein.`);
       }
 
       setBillItemsSummary(Array.isArray(data.billItems) ? data.billItems : []);
